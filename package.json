@@ -18,6 +18,7 @@
     "win:restart": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/yep.ps1 restart-prod",
     "win:rebuild": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/yep.ps1 rebuild",
     "yep": "node yep.mjs",
+    "test:service-manager": "node --test scripts/service-manager.test.mjs",
     "dev": "node scripts/dev.js",
     "dev:8022": "node scripts/dev-8022.js",
     "dev:8022:replace": "node scripts/dev-8022.js --replace",
