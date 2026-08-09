@@ -775,7 +775,7 @@ export class Process {
   }
 
   /** 等待 provider 发出 init；若启动阶段退出则立即失败。 */
-  waitForInitialization(timeoutMs = 5000): Promise<void> {
+  waitForInitialization(timeoutMs = 20000): Promise<void> {
     if (this.initializationResolved) return Promise.resolve();
     if (this.initializationError)
       return Promise.reject(this.initializationError);

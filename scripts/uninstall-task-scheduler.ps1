@@ -15,5 +15,11 @@ if (-not $task) {
 Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null
 Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
 
+# Kill any server/bridge process the task may have left behind.
+Get-Process -Name node -ErrorAction SilentlyContinue | ForEach-Object {
+  $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)").CommandLine
+  if ($cmd -like "*cli.js*--port*") { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
+}
+
 Write-Host "==> Uninstalled Scheduled Task '$TaskName'." -ForegroundColor Green
-Write-Host "    Note: any already-running server/bridge processes were not killed." -ForegroundColor DarkGray
+Write-Host "    Any lingering server processes were stopped." -ForegroundColor DarkGray

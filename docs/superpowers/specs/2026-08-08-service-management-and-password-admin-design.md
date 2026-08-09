@@ -1,7 +1,7 @@
 # 跨平台服务管理与密码管理设计
 
 日期：2026-08-08
-状态：设计已口头确认，等待书面复核
+状态：需求与复用边界已确认，待按 Phase A/Phase B 计划实施
 实施优先级：Phase A 服务管理；Phase B 密码管理
 
 ## 1. 背景
@@ -16,8 +16,9 @@ Yep Anywhere 已有三类服务管理入口：跨平台 Node 分发器 `yep.mjs`
 
 ### Phase A：服务管理
 
-- Windows 和 macOS 使用同一个用户入口和同一套数字菜单。
+- Windows 和 macOS 使用同一个终端入口 `node yep.mjs` 和同一套数字菜单。
 - 自动识别当前平台，不要求普通用户选择操作系统。
+- 复用现有 `yep.mjs`、`scripts/yep.ps1`、`yep.sh` 以及现有 Scheduled Task/LaunchAgent 安装、卸载脚本；Phase A 不新增运行时脚本或辅助模块。
 - 生产服务默认监听 8022，由操作系统托管；关闭终端不影响生产服务。
 - 支持开发、生产服务分别启动、停止和重启。
 - 支持登录自启动开关和意外退出自愈。
@@ -38,11 +39,13 @@ Yep Anywhere 已有三类服务管理入口：跨平台 Node 分发器 `yep.mjs`
 ## 3. 非目标
 
 - 不开发独立桌面管理应用、浏览器服务管理页或原生 GUI。
+- 不提供双击启动器、桌面快捷方式、Windows `.cmd` 或 macOS `.command`；用户从终端执行统一入口。
 - 不将平台服务生命周期逻辑搬进 `yep.mjs`。
+- 不为了拆分代码新增 `contract.mjs`、PowerShell module 或 macOS helper；测试以一个专用测试文件覆盖现有入口和脚本。
 - 不支持浏览器远程重设管理员密码。
 - 不增加管理员登录会话、管理员 Cookie 或管理员注销按钮。
 - 不增加访问密码“重置”按钮。
-- 本轮只保证 Windows 与 macOS；其他平台应明确提示不受支持，不能默认当作 macOS。
+- 本轮只保证 Windows（Node.js 平台标识 `win32`）与 macOS（Node.js 平台标识 `darwin`）；Linux 等其他平台应明确提示“不受支持”并以非 0 状态退出，不能默认当作 macOS。
 
 ## 4. 总体架构
 
@@ -76,7 +79,9 @@ flowchart TD
 node yep.mjs
 ```
 
-该命令在 Windows 与 macOS 保持一致，并避免把日常服务管理绑定到 pnpm。项目可以额外提供薄启动器，例如 Windows 的 `.cmd` 和 macOS 的 `.command`，但启动器只调用 `node yep.mjs`，不得复制业务逻辑。
+该命令在 Windows 与 macOS 保持一致，并避免把日常服务管理绑定到 pnpm。
+
+本阶段只提供终端入口，不新增 `.cmd`、`.command`、桌面快捷方式或文件关联。`node yep.mjs` 是用户入口，`scripts/yep.ps1` 与 `yep.sh` 是内部平台引擎，不要求用户直接选择或调用。
 
 `pnpm run yep` 可以作为开发者兼容入口，但不再是 README 中唯一或首选入口。开发与重构建动作仍可依赖 pnpm；状态查询和已构建生产服务的启停不应依赖 pnpm。
 
@@ -140,7 +145,7 @@ Windows 与 macOS 必须使用相同的动作名、编号和退出码。
 - 任务动作运行绝对路径的 `node.exe` 与绝对路径的 Bundle CLI。
 - Bundle CLI 自身负责将未设置的 `NODE_ENV` 设为 `production`，安装脚本不得写入 Machine scope 环境变量。
 - 日志配置使用进程局部 CLI 参数、实例配置或受控启动参数，不能污染系统环境。
-- 登录触发、自愈与用户主动停止之间必须有明确状态；十分钟检查只能在“允许自愈”时启动服务。
+- Scheduled Task 只使用登录触发器和任务自身的失败重启设置，不使用每十分钟重复触发器。异常退出由失败重启处理；`Stop-ScheduledTask` 属于主动停止，不触发失败重启；若登录自启动仍开启，下次登录可再次启动。
 - `start-prod` 必须确认端口进程属于目标任务和 Bundle；端口被其他进程占用时应报冲突，不能宣称服务已运行。
 - `stop-prod` 和卸载脚本只能终止目标任务所拥有的进程，不能匹配所有包含 `cli.js --port` 的 Node 进程。
 - stdout/stderr 与应用日志路径必须与状态页面一致，启动早期错误也必须可诊断。
@@ -179,12 +184,18 @@ Windows 与 macOS 必须使用相同的动作名、编号和退出码。
 
 ### 5.8 Phase A 测试策略
 
-自动化测试：
+Phase A 只新增一个测试文件 `scripts/service-manager.test.mjs`，不新增测试 helper、PowerShell test module、Bash test helper、独立 CI workflow 或手工测试文档。该文件同时承担以下自动化测试：
 
 - Node 分发器平台识别、菜单映射、参数转发和退出码测试。
-- PowerShell/Bash 引擎的命令契约与 dry-run 测试。
+- 在 Windows 上黑盒调用 `scripts/yep.ps1`，在 macOS 上黑盒调用 `yep.sh`，验证相同命令契约和 dry-run 输出。
 - 端口冲突、错误进程身份、缺失依赖和缺失 Bundle 测试。
 - 自愈状态、主动停止状态和自启动状态转换测试。
+- Linux 等其他平台通过注入平台值验证明确报“不受支持”并返回非 0，不调用 `yep.sh`。
+
+测试分两层执行：
+
+1. 默认安全测试：不注册任务、不加载 LaunchAgent、不启停真实服务；覆盖纯契约、语法、help/status/logs、dry-run、退出码、端口冲突和不误杀。
+2. 显式隔离生命周期测试：只有设置 `YEP_SERVICE_MANAGER_LIFECYCLE_TEST=1` 时执行；强制使用隔离任务名/labels、18022 等隔离端口、`phase-a-test` profile 和临时数据目录，测试完成后只清理这些精确资源。
 
 Windows 隔离实测：
 
@@ -197,6 +208,8 @@ macOS 隔离实测：
 - 使用隔离 LaunchAgent labels、端口和 profile。
 - 执行与 Windows 相同的生命周期矩阵。
 - 验证主服务与两个 Bridge 均不会在主动停止后被 KeepAlive 意外拉起。
+
+测试命令、期望结果和实际证据直接记录在 Phase A 实施计划与测试输出中，不另建测试说明文档。Windows/macOS CI 复用现有 `.github/workflows/ci.yml` 增加矩阵 job，不新建 workflow 文件。
 
 ## 6. Phase B：密码管理详细设计
 

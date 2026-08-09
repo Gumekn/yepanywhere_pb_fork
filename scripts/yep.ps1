@@ -6,9 +6,9 @@
 #
 # How it maps to macOS:
 #   macOS yep.sh drives launchd (LaunchAgent) and uses lsof/ps/pkill.
-#   Windows yep.ps1 drives detached background processes (scripts/run-yepanywhere.ps1
-#   for prod, `pnpm dev` for dev) and a logon Scheduled Task
-#   (scripts/install-task-scheduler.ps1) for autostart.
+#   Windows yep.ps1 drives a Scheduled Task (YepAnywhereServer) that runs the
+#   bundled server directly (scripts/install-task-scheduler.ps1 creates it, with
+#   logon + self-heal triggers, S4U, hidden) and `pnpm dev` for dev mode.
 #
 # Port layout matches yep.sh exactly:
 #   Dev:    main 3400, maintenance 3401, Vite 3402
@@ -47,8 +47,11 @@ $ServerPort    = if ($env:YEP_DEPLOY_PORT) { $env:YEP_DEPLOY_PORT } else { "8022
 $CodexPort     = if ($env:YEP_CODEX_BRIDGE_PORT)  { $env:YEP_CODEX_BRIDGE_PORT }  else { "4510" }
 $ClaudePort    = if ($env:YEP_CLAUDE_BRIDGE_PORT) { $env:YEP_CLAUDE_BRIDGE_PORT } else { "4520" }
 
-$TaskName = "YepAnywhereServer"
-$LogDir   = if ($env:YEP_LAUNCHD_LOG_DIR) { $env:YEP_LAUNCHD_LOG_DIR } else { Join-Path $env:USERPROFILE ".yep-anywhere/logs" }
+$TaskName = if ($env:YEP_TASK_NAME) { $env:YEP_TASK_NAME } else { "YepAnywhereServer" }
+$Profile = if ($env:YEP_ANYWHERE_PROFILE) { $env:YEP_ANYWHERE_PROFILE } else { "default" }
+$DataDir = if ($env:YEP_ANYWHERE_DATA_DIR) { $env:YEP_ANYWHERE_DATA_DIR } else { Join-Path $env:USERPROFILE ".yep-anywhere" }
+$LogDir = if ($env:YEP_LAUNCHD_LOG_DIR) { $env:YEP_LAUNCHD_LOG_DIR } else { Join-Path $DataDir "logs" }
+$DryRun = $env:YEP_SERVICE_MANAGER_DRY_RUN -eq "1"
 
 function log($m)  { Write-Host "==> $m" -ForegroundColor Green }
 function warn($m) { Write-Host "!!  $m" -ForegroundColor Yellow }
@@ -78,6 +81,26 @@ function Ensure-LogDir {
   New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 }
 
+function Write-DryRun($Action) {
+  $report = [ordered]@{
+    action = $Action
+    platform = "windows"
+    taskName = $TaskName
+    profile = $Profile
+    dataDir = [IO.Path]::GetFullPath($DataDir)
+    logDir = [IO.Path]::GetFullPath($LogDir)
+    ports = [ordered]@{
+      prod = [int]$ServerPort
+      codexBridge = [int]$CodexPort
+      claudeBridge = [int]$ClaudePort
+      dev = [int]$DevMainPort
+      devMaintenance = [int]$DevMaintPort
+      devVite = [int]$DevVitePort
+    }
+  }
+  Write-Output "[yep-dry-run] $($report | ConvertTo-Json -Compress -Depth 4)"
+}
+
 function Cmd-Status {
   log "Service status"
   dim "Ports: dev main=$DevMainPort maint=$DevMaintPort vite=$DevVitePort | prod=$ServerPort | codex=$CodexPort claude=$ClaudePort"
@@ -100,8 +123,8 @@ function Cmd-Status {
   $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
   if ($task) {
     $info = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction SilentlyContinue
-    $state = if ($info) { $info.LastTaskResult } else { "n/a" }
-    dim "autostart task '$TaskName' : installed (last result $state)"
+    $last = if ($info) { "last result $($info.LastTaskResult)" } else { "" }
+    dim "autostart task '$TaskName' : installed (State=$($task.State), $last)"
   } else {
     warn "autostart task '$TaskName' : not installed"
   }
@@ -113,6 +136,10 @@ function Cmd-Status {
 
 function Cmd-Stop {
   log "Stopping all Yep Anywhere services ..."
+  # Stop the supervised prod task first so its self-heal doesn't restart it.
+  $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+  if ($task) { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue; dim "stopped autostart task '$TaskName'" }
+  # Then kill anything still bound to the known ports (dev + prod + bridges).
   Stop-Pids (Get-ListeningPids $DevMainPort)  "dev-main"
   Stop-Pids (Get-ListeningPids $DevMaintPort) "dev-maint"
   Stop-Pids (Get-ListeningPids $DevVitePort)  "vite"
@@ -160,13 +187,29 @@ function Cmd-StartDev {
 }
 
 function Cmd-StartProd {
-  if ((Get-ListeningPids $ServerPort).Count -gt 0) {
-    warn "Production port $ServerPort is already in use; leaving the running service unchanged."
+  $pids = Get-ListeningPids $ServerPort
+  if ($pids.Count -gt 0) {
+    warn "Production port $ServerPort already in use (PID $($pids -join ',')); service already running."
     return
   }
 
-  log "Starting Yep Anywhere (prod, port $ServerPort) in the background ..."
-  & $PwshExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $ScriptDir "run-yepanywhere.ps1")
+  $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+  if (-not $task) {
+    log "Autostart task not installed; installing it now (this also enables login autostart) ..."
+    & $PwshExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $ScriptDir "install-task-scheduler.ps1")
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+  }
+  if (-not $task) {
+    warn "Failed to install/start the Scheduled Task; cannot start prod."
+    return
+  }
+
+  log "Starting Yep Anywhere (prod, port $ServerPort) via Scheduled Task '$TaskName' ..."
+  Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+  Start-Sleep -Seconds 4
+  $pids = Get-ListeningPids $ServerPort
+  if ($pids.Count -gt 0) { log "Production server is up (listening on :$ServerPort, PID $($pids -join ','))" }
+  else { warn "Task started but nothing listening on :$ServerPort yet; check logs." }
   dim "Access: http://127.0.0.1:$ServerPort/"
 }
 
@@ -180,8 +223,23 @@ function Cmd-RestartDev {
 }
 
 function Cmd-RestartProd {
-  log "Restarting Yep Anywhere (prod) ..."
-  & $PwshExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $ScriptDir "deploy.ps1") --restart-only --no-apk
+  log "Restarting Yep Anywhere (prod) via Scheduled Task '$TaskName' ..."
+  $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+  if ($task) {
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 3
+  }
+  Stop-Pids (Get-ListeningPids $ServerPort) "server"
+  Start-Sleep -Seconds 3
+  if ($task) {
+    Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+  } else {
+    & $PwshExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $ScriptDir "install-task-scheduler.ps1")
+  }
+  Start-Sleep -Seconds 4
+  $pids = Get-ListeningPids $ServerPort
+  if ($pids.Count -gt 0) { log "Production server restarted (listening on :$ServerPort, PID $($pids -join ','))" }
+  else { warn "Server not listening on :$ServerPort after restart; check logs." }
 }
 
 function Cmd-Rebuild {
@@ -265,6 +323,15 @@ function Show-Menu {
 
 $cmd = if ($args.Count -gt 0) { $args[0] } else { "" }
 $commandArgs = if ($args.Count -gt 1) { @($args[1..($args.Count - 1)]) } else { @() }
+$validDryRunCommands = @(
+  "status", "start-prod", "stop-prod", "restart-prod", "start-dev",
+  "stop-dev", "restart-dev", "enable-autostart", "disable-autostart",
+  "rebuild", "logs", "stop-all", "stop", "help"
+)
+if ($DryRun -and $validDryRunCommands -contains $cmd) {
+  Write-DryRun $cmd
+  exit 0
+}
 switch ($cmd) {
   "status"            { Cmd-Status }
   "start-dev"         { Cmd-StartDev -CommandArgs $commandArgs }
