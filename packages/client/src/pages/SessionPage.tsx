@@ -20,7 +20,6 @@ import { api, isQueuedResumeSessionResponse } from "../api/client";
 import { DisplaySchemaMismatchNotice } from "../components/DisplaySchemaMismatchNotice";
 import { ExpandableSessionTitle } from "../components/ExpandableSessionTitle";
 import { GoalModal } from "../components/GoalModal";
-import { ModelSwitchModal } from "../components/ModelSwitchModal";
 import { PinIcon } from "../components/PinIcon";
 import { ProcessInfoModal } from "../components/ProcessInfoModal";
 import { ProviderPinBadge } from "../components/ProviderPinBadge";
@@ -28,6 +27,7 @@ import { ReadOnlySessionBar } from "../components/ReadOnlySessionBar";
 import { RemoteProjectIcon } from "../components/RemoteProjectIcon";
 import { SessionInspector } from "../components/SessionInspector";
 import { SessionMenu, type SessionMenuProps } from "../components/SessionMenu";
+import type { SessionModelPickerProps } from "../components/SessionModelPicker";
 import {
   SessionSearchBar,
   type SessionSearchOccurrence,
@@ -55,6 +55,7 @@ import type { DraftControls } from "../hooks/useDraftPersistence";
 import { useEngagementTracking } from "../hooks/useEngagementTracking";
 import { useHideSplashOnReady } from "../hooks/useHideSplashOnReady";
 import { getModelSetting, getThinkingSetting } from "../hooks/useModelSettings";
+import { usePendingModelSelection } from "../hooks/usePendingModelSelection";
 import { useProject } from "../hooks/useProjects";
 import { useProviders } from "../hooks/useProviders";
 import { recordSessionVisit } from "../hooks/useRecentSessions";
@@ -1027,8 +1028,10 @@ function SessionPageContent({
   // Process info modal state
   const [showProcessInfoModal, setShowProcessInfoModal] = useState(false);
 
-  // Model switch modal state
-  const [showModelSwitchModal, setShowModelSwitchModal] = useState(false);
+  // Composer model/effort for the next send; null keeps the session's own.
+  const [pendingModelSelection, setPendingModelSelection] =
+    usePendingModelSelection(sessionId);
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [showGoalModal, setShowGoalModal] = useState(false);
   const [goalInitialObjective, setGoalInitialObjective] = useState("");
   /**
@@ -1253,13 +1256,13 @@ function SessionPageContent({
   const openCodexGoalRef = useRef(openCodexGoal);
   openCodexGoalRef.current = openCodexGoal;
 
-  /** `/model` switches through the live provider process. */
+  /** `/model` opens the composer picker; the choice applies on next send. */
   const openModelSwitch = (): boolean => {
-    if (status.owner !== "self" || !status.processId) {
+    if (isReadOnlySession || !effectiveProvider) {
       showToast(t("slashCommandNeedsSession", { command: "model" }), "error");
       return false;
     }
-    setShowModelSwitchModal(true);
+    setModelPickerOpen(true);
     return true;
   };
   const openModelSwitchRef = useRef(openModelSwitch);
@@ -1406,6 +1409,21 @@ function SessionPageContent({
 
     // Capture already-completed attachments
     const currentAttachments = [...attachments];
+    // The composer's model choice for this send (null keeps the session's).
+    const modelChoice = pendingModelSelection;
+    const nextModel = modelChoice?.model ?? session?.model;
+    const nextReasoningEffort = modelChoice
+      ? (modelChoice.reasoningEffort ??
+        (modelChoice.model ? undefined : session?.reasoningEffort))
+      : session?.reasoningEffort;
+    const nextModelSwitch = modelChoice?.model !== undefined;
+    const nextEffortSwitch = modelChoice?.reasoningEffort !== undefined;
+    const queueModelChoice = modelChoice
+      ? {
+          ...(modelChoice.model ? { model: modelChoice.model } : {}),
+          ...(modelChoice.reasoningEffort ? { effortSwitch: true } : {}),
+        }
+      : undefined;
 
     // Wait for any in-flight uploads to complete before sending
     const pendingAtSendTime = uploads.pendingUploads();
@@ -1436,7 +1454,7 @@ function SessionPageContent({
       // new native session while preserving the source; Claude resumes
       // through the prompt parent.
       if (editRewind) {
-        const model = session?.model ?? getModelSetting();
+        const model = nextModel ?? getModelSetting();
         const thinking = supportsThinkingToggle
           ? getThinkingSetting()
           : undefined;
@@ -1444,10 +1462,12 @@ function SessionPageContent({
           mode: permissionMode,
           model,
           thinking,
-          reasoningEffort: session?.reasoningEffort,
+          reasoningEffort: nextReasoningEffort,
           provider: effectiveProvider,
           executor: session?.executor,
           codexInputs,
+          modelSwitch: nextModelSwitch,
+          effortSwitch: nextEffortSwitch,
         };
         const attachmentsArg =
           currentAttachments.length > 0 ? currentAttachments : undefined;
@@ -1602,6 +1622,7 @@ function SessionPageContent({
             `Editing historical messages is not supported for ${effectiveProvider ?? "this provider"}`,
           );
         }
+        if (modelChoice) setPendingModelSelection(null);
         return;
       }
 
@@ -1609,7 +1630,7 @@ function SessionPageContent({
         // Resume the session with current permission mode and model settings
         // Use session's existing model if available (important for non-Claude providers),
         // otherwise fall back to user's model preference for new Claude sessions
-        const model = session?.model ?? getModelSetting();
+        const model = nextModel ?? getModelSetting();
         const thinking = supportsThinkingToggle
           ? getThinkingSetting()
           : undefined;
@@ -1623,15 +1644,21 @@ function SessionPageContent({
             mode: permissionMode,
             model,
             thinking,
-            reasoningEffort: session?.reasoningEffort,
+            reasoningEffort: nextReasoningEffort,
             provider: effectiveProvider,
             executor: session?.executor,
             codexInputs,
+            modelSwitch: nextModelSwitch,
+            effortSwitch: nextEffortSwitch,
           },
           currentAttachments.length > 0 ? currentAttachments : undefined,
           tempId,
         );
         if (isQueuedResumeSessionResponse(result)) {
+          if (modelChoice) {
+            setSessionModel(nextModel, nextReasoningEffort ?? null);
+            setPendingModelSelection(null);
+          }
           updatePendingMessage(tempId, {
             status: `Queued (#${result.position}) — waiting to start`,
           });
@@ -1662,16 +1689,22 @@ function SessionPageContent({
           currentAttachments.length > 0 ? currentAttachments : undefined,
           tempId,
           thinking,
-          session?.reasoningEffort,
+          nextReasoningEffort,
           false,
           codexInputs,
           effectiveProvider === "codex" && interruptBeforeSend,
+          queueModelChoice,
         );
         // If process was restarted due to thinking mode change, reconnect stream
         if (result.restarted && result.processId) {
           setStatus({ owner: "self", processId: result.processId });
           reconnectStream();
         }
+      }
+      // The choice now belongs to the session: it is the default next time.
+      if (modelChoice) {
+        setSessionModel(nextModel, nextReasoningEffort ?? null);
+        setPendingModelSelection(null);
       }
       // Success - clear the draft from localStorage
       draftControlsRef.current?.clearDraft();
@@ -1685,7 +1718,7 @@ function SessionPageContent({
           err.message.includes("No active process"));
       if (is404 && !editRewind) {
         try {
-          const model = session?.model ?? getModelSetting();
+          const model = nextModel ?? getModelSetting();
           const thinking = supportsThinkingToggle
             ? getThinkingSetting()
             : undefined;
@@ -1697,15 +1730,21 @@ function SessionPageContent({
               mode: permissionMode,
               model,
               thinking,
-              reasoningEffort: session?.reasoningEffort,
+              reasoningEffort: nextReasoningEffort,
               provider: effectiveProvider,
               executor: session?.executor,
               codexInputs,
+              modelSwitch: nextModelSwitch,
+              effortSwitch: nextEffortSwitch,
             },
             currentAttachments.length > 0 ? currentAttachments : undefined,
             tempId,
           );
           if (isQueuedResumeSessionResponse(result)) {
+            if (modelChoice) {
+              setSessionModel(nextModel, nextReasoningEffort ?? null);
+              setPendingModelSelection(null);
+            }
             updatePendingMessage(tempId, {
               status: `Queued (#${result.position}) — waiting to start`,
             });
@@ -1716,6 +1755,10 @@ function SessionPageContent({
               "info",
             );
             return;
+          }
+          if (modelChoice) {
+            setSessionModel(nextModel, nextReasoningEffort ?? null);
+            setPendingModelSelection(null);
           }
           setStatus({ owner: "self", processId: result.processId });
           if (result.sessionId !== sessionId) {
@@ -1784,6 +1827,18 @@ function SessionPageContent({
 
     // Capture already-completed attachments
     const currentAttachments = [...attachments];
+    const modelChoice = pendingModelSelection;
+    const nextModel = modelChoice?.model ?? session?.model;
+    const nextReasoningEffort = modelChoice
+      ? (modelChoice.reasoningEffort ??
+        (modelChoice.model ? undefined : session?.reasoningEffort))
+      : session?.reasoningEffort;
+    const queueModelChoice = modelChoice
+      ? {
+          ...(modelChoice.model ? { model: modelChoice.model } : {}),
+          ...(modelChoice.reasoningEffort ? { effortSwitch: true } : {}),
+        }
+      : undefined;
 
     // Wait for any in-flight uploads to complete before queuing
     const pendingAtSendTime = uploads.pendingUploads();
@@ -1822,10 +1877,16 @@ function SessionPageContent({
         currentAttachments.length > 0 ? currentAttachments : undefined,
         tempId,
         thinking,
-        session?.reasoningEffort,
+        nextReasoningEffort,
         true, // deferred
         resolvedCodexInputs.length > 0 ? resolvedCodexInputs : undefined,
+        undefined,
+        queueModelChoice,
       );
+      if (modelChoice) {
+        setSessionModel(nextModel, nextReasoningEffort ?? null);
+        setPendingModelSelection(null);
+      }
       // Keep the bubble until the server's deferred-queue snapshot carries the
       // tempId: the queued prompt is then visible and cancellable right away
       // instead of disappearing while the round trip completes.
@@ -1840,12 +1901,33 @@ function SessionPageContent({
     }
   };
 
-  const handleModelChanged = useCallback(
-    (model: string, reasoningEffort?: string) => {
-      setSessionModel(model, reasoningEffort);
-      showToast(t("sessionSwitchedModel", { model }), "success");
-    },
-    [setSessionModel, showToast, t],
+  const modelPicker = useMemo<SessionModelPickerProps | undefined>(
+    () =>
+      isReadOnlySession || !effectiveProvider
+        ? undefined
+        : {
+            provider: effectiveProvider,
+            sessionModel: session?.model ?? navState?.initialModel,
+            sessionReasoningEffort:
+              session?.reasoningEffort ?? navState?.initialReasoningEffort,
+            selection: pendingModelSelection,
+            onSelectionChange: setPendingModelSelection,
+            open: modelPickerOpen,
+            onOpenChange: setModelPickerOpen,
+            disabled: isRestoringEdit,
+          },
+    [
+      effectiveProvider,
+      isReadOnlySession,
+      isRestoringEdit,
+      modelPickerOpen,
+      navState?.initialModel,
+      navState?.initialReasoningEffort,
+      pendingModelSelection,
+      session?.model,
+      session?.reasoningEffort,
+      setPendingModelSelection,
+    ],
   );
 
   const handleCustomCommand = useCallback(
@@ -2751,19 +2833,6 @@ function SessionPageContent({
           />
         )}
 
-        {/* Model Switch Modal */}
-        {showModelSwitchModal &&
-          status.owner === "self" &&
-          status.processId && (
-            <ModelSwitchModal
-              processId={status.processId}
-              currentModel={session?.model}
-              currentReasoningEffort={session?.reasoningEffort}
-              onModelChanged={handleModelChanged}
-              onClose={() => setShowModelSwitchModal(false)}
-            />
-          )}
-
         {/* Provider-native Goal lifecycle dialog (Codex). */}
         {showGoalModal && status.owner === "self" && status.processId && (
           <GoalModal
@@ -2903,6 +2972,7 @@ function SessionPageContent({
             commandButtons={commandButtons}
             onCommandMenuOpen={refreshCommandListing}
             onCustomCommand={handleCustomCommand}
+            modelPicker={modelPicker}
             onDraftControlsReady={handleDraftControlsReady}
             onQuestionSubmit={handleQuestionSubmit}
             onDeny={handleDeny}

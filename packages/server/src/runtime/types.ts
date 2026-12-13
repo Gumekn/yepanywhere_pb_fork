@@ -310,6 +310,7 @@ export interface RuntimeController {
   deferMessage(
     sessionId: string,
     message: UserMessage,
+    modelSettings?: ModelSettings,
   ): Promise<{ queued: boolean }>;
   cancelDeferredMessage(
     sessionId: string,

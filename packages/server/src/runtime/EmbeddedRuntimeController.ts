@@ -30,7 +30,7 @@ import {
   normalizeStreamMessage,
 } from "../subscriptions.js";
 import type { Process } from "../supervisor/Process.js";
-import type { Supervisor } from "../supervisor/Supervisor.js";
+import type { ModelSettings, Supervisor } from "../supervisor/Supervisor.js";
 import type { ProcessEvent, ProcessInfo } from "../supervisor/types.js";
 import type { EventBus } from "../watcher/index.js";
 import type { RuntimeEventStore } from "./RuntimeEventStore.js";
@@ -563,10 +563,11 @@ export class EmbeddedRuntimeController implements RuntimeController {
   async deferMessage(
     sessionId: string,
     message: UserMessage,
+    modelSettings?: ModelSettings,
   ): Promise<{ queued: boolean }> {
     const process = this.supervisor.getProcessForSession(sessionId);
     if (!process) return { queued: false };
-    process.deferMessage(message);
+    process.deferMessage(message, modelSettings);
     return { queued: true };
   }
 

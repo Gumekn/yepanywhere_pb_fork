@@ -326,6 +326,8 @@ interface McodeSessionState {
   questionnaireAnsweredAt?: number;
   model?: string;
   reasoningEffort?: string;
+  pendingModel?: string;
+  pendingReasoningEffort?: string;
 }
 
 export class McodeProvider implements AgentProvider {
@@ -583,6 +585,12 @@ export class McodeProvider implements AgentProvider {
       setModel: async (model?: string) => {
         if (!model) return;
         const sessionId = requireSession();
+        if (state.promptActive) {
+          state.pendingModel = model;
+          state.model = model;
+          return;
+        }
+        state.pendingModel = undefined;
         await this.applyModel(client, sessionId, model, state.reasoningEffort);
         state.model = model;
       },
@@ -590,6 +598,12 @@ export class McodeProvider implements AgentProvider {
         const sessionId = requireSession();
         const model = state.model ?? currentModelRef(client, sessionId);
         if (!model) throw new Error("MiniMax Code model is not known yet");
+        if (state.promptActive) {
+          state.pendingReasoningEffort = effort;
+          state.reasoningEffort = effort;
+          return;
+        }
+        state.pendingReasoningEffort = undefined;
         await this.applyModel(client, sessionId, model, effort);
         state.reasoningEffort = effort;
       },
@@ -680,17 +694,36 @@ export class McodeProvider implements AgentProvider {
           );
         }
       }
+      const initModel = options.model ?? currentModelRef(client, sessionId);
+      state.model = initModel;
+      state.reasoningEffort = options.reasoningEffort;
       yield {
         type: "system",
         subtype: "init",
         session_id: sessionId,
         cwd: options.cwd,
-        model: options.model ?? currentModelRef(client, sessionId),
+        model: initModel,
         reasoningEffort: options.reasoningEffort,
       } as SDKMessage;
 
       for await (const message of queue.generator()) {
         if (signal.aborted) break;
+        if (
+          state.pendingModel !== undefined ||
+          state.pendingReasoningEffort !== undefined
+        ) {
+          const nextModel =
+            state.pendingModel ??
+            state.model ??
+            currentModelRef(client, sessionId);
+          const nextEffort =
+            state.pendingReasoningEffort ?? state.reasoningEffort;
+          state.pendingModel = undefined;
+          state.pendingReasoningEffort = undefined;
+          if (nextModel) {
+            await this.applyModel(client, sessionId, nextModel, nextEffort);
+          }
+        }
         const { internalPrompt, publicPrompt } =
           getUserPromptProjection(message);
         const userUuid = (message as { uuid?: string }).uuid ?? randomUUID();

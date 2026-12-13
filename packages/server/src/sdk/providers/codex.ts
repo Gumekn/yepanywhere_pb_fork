@@ -438,6 +438,12 @@ interface CodexTurnRuntimeState {
   modelProvider?: string;
   reasoningEffort?: string;
   serviceTier?: string;
+  /**
+   * Composer selection for the next `turn/start`. Codex keeps turn overrides
+   * for subsequent turns, so sending them again on every turn is harmless.
+   */
+  turnModelOverride?: string;
+  turnEffortOverride?: string;
 }
 
 type CodexMessagePhase = "commentary" | "final_answer";
@@ -2265,6 +2271,52 @@ export class CodexProvider implements AgentProvider {
             request,
           }),
       },
+      // Model/effort switches ride on the next `turn/start` (as the Codex TUI
+      // does); a different model source needs a new thread and is refused.
+      setModel: async (model?: string) => {
+        const nextModel = normalizeCodexModelOption(model);
+        if (!nextModel) {
+          throw new Error("Codex model switch requires a model");
+        }
+        const registry = getCodexModelSourceRegistry();
+        const currentSource =
+          runtimeState.modelProvider ||
+          options.codexModelProvider ||
+          DEFAULT_CODEX_MODEL_PROVIDER;
+        const targetSource =
+          registry.findModelSource(nextModel) ?? DEFAULT_CODEX_MODEL_PROVIDER;
+        if (targetSource !== currentSource) {
+          throw new Error(
+            `Codex model ${nextModel} belongs to source ${targetSource}, not ${currentSource}`,
+          );
+        }
+        runtimeState.turnModelOverride = nextModel;
+        runtimeState.model = nextModel;
+        if (runtimeState.turnEffortOverride ?? runtimeState.reasoningEffort) {
+          const clamped = registry.resolveReasoningEffort(
+            currentSource,
+            nextModel,
+            runtimeState.turnEffortOverride ?? runtimeState.reasoningEffort,
+          );
+          if (clamped) runtimeState.turnEffortOverride = clamped;
+        }
+      },
+      setReasoningEffort: async (effort: string) => {
+        const trimmed = effort.trim();
+        if (!trimmed) throw new Error("Codex reasoning effort is required");
+        const sourceId =
+          runtimeState.modelProvider ||
+          options.codexModelProvider ||
+          DEFAULT_CODEX_MODEL_PROVIDER;
+        const resolved =
+          getCodexModelSourceRegistry().resolveReasoningEffort(
+            sourceId,
+            runtimeState.turnModelOverride ?? runtimeState.model,
+            trimmed,
+          ) ?? trimmed;
+        runtimeState.turnEffortOverride = resolved;
+        runtimeState.reasoningEffort = resolved;
+      },
       getGoal: async () => {
         return this.codexGoalToProviderState(
           () => activeClient,
@@ -3831,7 +3883,10 @@ export class CodexProvider implements AgentProvider {
           threadId: sessionId,
           clientUserMessageId: message.uuid,
           input: buildCodexUserInput(message, internalPrompt),
-          effort: requestedReasoningEffort,
+          effort: runtimeState.turnEffortOverride ?? requestedReasoningEffort,
+          ...(runtimeState.turnModelOverride
+            ? { model: runtimeState.turnModelOverride }
+            : {}),
         };
         const retryObserver = async (update: AppServerRetryUpdate) =>
           await activeEventIngress.ingestClientRetry({

@@ -8,6 +8,7 @@ import type {
 } from "@yep-anywhere/shared";
 import type { CodexNativeControlResult } from "../sdk/providers/codex-controls.js";
 import type { UserMessage } from "../sdk/types.js";
+import type { ModelSettings } from "../supervisor/Supervisor.js";
 import type { ProcessInfo } from "../supervisor/types.js";
 import { fetchEventStream, readSseFrames, sseFrameData } from "../utils/sse.js";
 import type { BusEvent } from "../watcher/index.js";
@@ -560,10 +561,14 @@ export class HttpRuntimeController implements RuntimeController {
   async deferMessage(
     sessionId: string,
     message: UserMessage,
+    modelSettings?: ModelSettings,
   ): Promise<{ queued: boolean }> {
     return this.request(`/sessions/${encode(sessionId)}/deferred`, {
       method: "POST",
-      body: JSON.stringify({ message }),
+      body: JSON.stringify({
+        message,
+        ...(modelSettings ? { modelSettings } : {}),
+      }),
     });
   }
 

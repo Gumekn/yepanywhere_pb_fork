@@ -1120,6 +1120,9 @@ interface AgySessionState {
   } | null;
   model?: string;
   reasoningEffort?: string;
+  /** Deferred until the next prompt when set mid-turn so ACP never sees concurrent config changes. */
+  pendingModel?: string;
+  pendingReasoningEffort?: string;
 }
 
 function takePermissionModeChange(
@@ -1653,6 +1656,12 @@ export class AgyProvider implements AgentProvider {
       setModel: async (model?: string) => {
         if (!model) return;
         const sessionId = requireSession();
+        if (state.promptActive) {
+          state.pendingModel = model;
+          state.model = model;
+          return;
+        }
+        state.pendingModel = undefined;
         await this.applyModel(
           clientHolder.client,
           sessionId,
@@ -1670,6 +1679,12 @@ export class AgyProvider implements AgentProvider {
             AGY_MODEL_CONFIG_ID,
           ).current;
         if (!model) throw new Error("Antigravity model is not known yet");
+        if (state.promptActive) {
+          state.pendingReasoningEffort = effort;
+          state.reasoningEffort = effort;
+          return;
+        }
+        state.pendingReasoningEffort = undefined;
         await this.applyModel(clientHolder.client, sessionId, model, effort);
         state.reasoningEffort = effort;
       },
@@ -1899,6 +1914,14 @@ export class AgyProvider implements AgentProvider {
         );
       }
       const configOptions = client.getSessionConfigOptions(sessionId);
+      const initModel =
+        selectAgyConfigValues(configOptions, AGY_MODEL_CONFIG_ID).current ??
+        options.model;
+      const initReasoningEffort =
+        selectAgyConfigValues(configOptions, AGY_THOUGHT_CONFIG_ID).current ??
+        options.reasoningEffort;
+      state.model = initModel;
+      state.reasoningEffort = initReasoningEffort;
       unannouncedForkId = undefined;
       state.permissionModeChanged = false;
       yield {
@@ -1907,12 +1930,8 @@ export class AgyProvider implements AgentProvider {
         session_id: sessionId,
         cwd: options.cwd,
         permissionMode: state.permissionMode,
-        model:
-          selectAgyConfigValues(configOptions, AGY_MODEL_CONFIG_ID).current ??
-          options.model,
-        reasoningEffort:
-          selectAgyConfigValues(configOptions, AGY_THOUGHT_CONFIG_ID).current ??
-          options.reasoningEffort,
+        model: initModel,
+        reasoningEffort: initReasoningEffort,
       } as SDKMessage;
 
       // Wait for the next prompt and, between prompts, for agy itself:
@@ -2474,6 +2493,24 @@ export class AgyProvider implements AgentProvider {
     message: QueuedUserMessage,
     state: AgySessionState,
   ): AsyncGenerator<SDKMessage> {
+    if (
+      state.pendingModel !== undefined ||
+      state.pendingReasoningEffort !== undefined
+    ) {
+      const nextModel =
+        state.pendingModel ??
+        state.model ??
+        selectAgyConfigValues(
+          client.getSessionConfigOptions(sessionId),
+          AGY_MODEL_CONFIG_ID,
+        ).current;
+      const nextEffort = state.pendingReasoningEffort ?? state.reasoningEffort;
+      state.pendingModel = undefined;
+      state.pendingReasoningEffort = undefined;
+      if (nextModel) {
+        await this.applyModel(client, sessionId, nextModel, nextEffort);
+      }
+    }
     const { internalPrompt, publicPrompt } = getUserPromptProjection(message);
     const userUuid = (message as { uuid?: string }).uuid ?? randomUUID();
     yield {

@@ -42,6 +42,7 @@ import type {
 import { validateQuestionAnswers } from "../sessions/question-answers.js";
 import type { SideConversationControl } from "../side-conversations/session.js";
 import { StreamingTextAccumulator } from "./StreamingTextAccumulator.js";
+import type { ModelSettings } from "./Supervisor.js";
 import type {
   AgentActivity,
   InputRequest,
@@ -213,6 +214,14 @@ export interface ProcessConstructorOptions extends ProcessOptions {
   initializationResultFn?: () => Promise<{
     models: Array<{ id: string; contextWindow?: number }>;
   } | null>;
+  /**
+   * Dispatches a deferred message that carried per-turn model settings after
+   * the active turn finishes, so model changes or restarts wait until idle.
+   */
+  onDeferredDispatch?: (
+    message: UserMessage,
+    modelSettings: ModelSettings,
+  ) => Promise<ProcessQueueMessageResult>;
 }
 
 export class Process {
@@ -322,6 +331,13 @@ export class Process {
     | ((mode: PermissionMode) => Promise<void>)
     | null;
 
+  private onDeferredDispatch:
+    | ((
+        message: UserMessage,
+        modelSettings: ModelSettings,
+      ) => Promise<ProcessQueueMessageResult>)
+    | null;
+
   /** Function returning structured live context-window breakdown (SDK 0.2.7+) */
   private getContextUsageFn:
     | (() => Promise<ContextStatusSdkPayload | null>)
@@ -365,7 +381,11 @@ export class Process {
   private _contextWindow: number | undefined;
 
   /** Deferred message queue — messages queued while agent is in-turn, auto-sent when turn ends */
-  private deferredQueue: { message: UserMessage; timestamp: string }[] = [];
+  private deferredQueue: {
+    message: UserMessage;
+    timestamp: string;
+    modelSettings?: ModelSettings;
+  }[] = [];
   private interruptSendInProgress = false;
 
   /** Whether the process is held (soft pause) */
@@ -422,6 +442,7 @@ export class Process {
     this.setPermissionModeFn = options.setPermissionModeFn ?? null;
     this.getContextUsageFn = options.getContextUsageFn ?? null;
     this.initializationResultFn = options.initializationResultFn ?? null;
+    this.onDeferredDispatch = options.onDeferredDispatch ?? null;
     this._isProcessAlive = options.isProcessAlive ?? null;
     this._hasPendingBackgroundWork = options.hasPendingBackgroundWork ?? null;
     this._getPendingBackgroundWork = options.getPendingBackgroundWork ?? null;
@@ -845,6 +866,15 @@ export class Process {
     this._requestedReasoningEffort = effort;
     this._resolvedReasoningEffort = effort;
     return true;
+  }
+
+  /**
+   * Clear provider reasoning effort when switching to a model that does not
+   * use a session effort level. Preserves `_effort` (Claude's shared toggle).
+   */
+  clearReasoningEffort(): void {
+    this._requestedReasoningEffort = undefined;
+    this._resolvedReasoningEffort = undefined;
   }
 
   get supportsGoal(): boolean {
@@ -1646,10 +1676,14 @@ export class Process {
    * Add a message to the deferred queue.
    * Start the next queued message immediately if idle; otherwise wait for the current turn.
    */
-  deferMessage(message: UserMessage): { success: true } {
+  deferMessage(
+    message: UserMessage,
+    modelSettings?: ModelSettings,
+  ): { success: true } {
     this.deferredQueue.push({
       message,
       timestamp: new Date().toISOString(),
+      ...(modelSettings ? { modelSettings } : {}),
     });
     this.emitDeferredQueueChange();
     // The turn may have ended before a client's deferred request arrives.
@@ -1657,6 +1691,30 @@ export class Process {
     // and blocked inputs when the resident provider can no longer accept them.
     if (this._state.type === "idle") this.transitionToIdle();
     return { success: true };
+  }
+
+  /** Drain queued deferred entries before an intentional restart transfers ownership. */
+  takeDeferredMessages(): {
+    message: UserMessage;
+    timestamp: string;
+    modelSettings?: ModelSettings;
+  }[] {
+    const entries = this.deferredQueue.splice(0);
+    if (entries.length > 0) this.emitDeferredQueueChange();
+    return entries;
+  }
+
+  /** Restore deferred entries onto a replacement process after a restart. */
+  restoreDeferredMessages(
+    entries: {
+      message: UserMessage;
+      timestamp: string;
+      modelSettings?: ModelSettings;
+    }[],
+  ): void {
+    if (entries.length === 0) return;
+    this.deferredQueue.push(...entries);
+    this.emitDeferredQueueChange();
   }
 
   /**
@@ -2707,10 +2765,14 @@ export class Process {
     const next = this.deferredQueue.shift();
     if (next) {
       this.emitDeferredQueueChange();
-      void this.queueMessage(next.message, {
-        allowSteer: false,
-        turnEnded: true,
-      })
+      const dispatch =
+        next.modelSettings && this.onDeferredDispatch
+          ? this.onDeferredDispatch(next.message, next.modelSettings)
+          : this.queueMessage(next.message, {
+              allowSteer: false,
+              turnEnded: true,
+            });
+      void dispatch
         .then((result) => {
           if (result.success || this._state.type === "terminated") return;
           getLogger().warn(

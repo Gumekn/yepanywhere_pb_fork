@@ -2131,20 +2131,15 @@ export function useSession(
         ? sessionWatchConnected
         : false;
 
-  // Allow external model update (e.g., after /model command switches mid-session)
+  // Allow external model update (e.g., after the composer picker applies)
   const setSessionModel = useCallback(
-    (model: string, reasoningEffort?: string) => {
-      setSession((prev) =>
-        prev
-          ? {
-              ...prev,
-              model,
-              ...(reasoningEffort !== undefined && { reasoningEffort }),
-            }
-          : prev,
-      );
+    (model?: string, reasoningEffort?: string | null) => {
+      updateSessionConfiguration({
+        ...(model ? { model } : {}),
+        ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+      });
     },
-    [setSession],
+    [updateSessionConfiguration],
   );
 
   return {

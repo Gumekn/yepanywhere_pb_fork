@@ -241,6 +241,17 @@ export interface StartSessionBody {
   codexInputs?: CodexStructuredUserInput[];
   mode?: PermissionMode;
   model?: string;
+  /**
+   * The composer's model picker changed `model` for this turn. Lets a Codex
+   * session move to another model source and switches a running process.
+   */
+  modelSwitch?: boolean;
+  /**
+   * The composer's model picker changed `reasoningEffort` for this turn
+   * (separable from `modelSwitch` so an effort-only change never re-routes
+   * model selection).
+   */
+  effortSwitch?: boolean;
   thinking?: ThinkingOption;
   /** Exact provider reasoning effort / gateway model variant. */
   reasoningEffort?: string;
@@ -1157,8 +1168,7 @@ export class SessionCommandService {
     }
 
     const metadataProvider = persistedProvider as ProviderName | undefined;
-    const llmGatewayConfig =
-      parsedGatewayConfig.llmGatewayConfig ??
+    const savedGatewayConfig =
       this.deps.sessionMetadataService?.getLlmGatewayConfig?.(sessionId);
 
     let sessionSummary: SessionSummary | null = null;
@@ -1213,6 +1223,13 @@ export class SessionCommandService {
       (providerName === "codex" || pinsRecordedModel
         ? sessionSummary?.model
         : undefined);
+    const clearingPiGatewayConfig =
+      providerName === "pi" &&
+      !parsedGatewayConfig.llmGatewayConfig &&
+      Boolean(body.modelSwitch && model && model !== savedGatewayConfig?.model);
+    const llmGatewayConfig =
+      parsedGatewayConfig.llmGatewayConfig ??
+      (clearingPiGatewayConfig ? undefined : savedGatewayConfig);
     let effectiveCodexForkExcludedTurns = parsedRollbackNumTurns.value;
     if (
       providerName === "codex" &&
@@ -1309,11 +1326,16 @@ export class SessionCommandService {
       getProvider(providerName)?.supportsThinkingToggle !== false;
     const providerRestoresReasoningEffort =
       providerName === "codex" || providerName === "pi";
+    const explicitModelChange = Boolean(
+      body.modelSwitch && body.model !== undefined,
+    );
     const resumeReasoningEffort =
       parsedReasoningEffort.reasoningEffort ??
-      (providerRestoresReasoningEffort
-        ? sessionSummary?.reasoningEffort
-        : undefined);
+      (explicitModelChange
+        ? undefined
+        : providerRestoresReasoningEffort
+          ? sessionSummary?.reasoningEffort
+          : undefined);
     // Pi applies `thinking` on every start; message-free restores carry no
     // client thinking option, so keep the session's recorded level instead of
     // writing "off" (which Pi clamps to "minimal") into its history.
@@ -1331,9 +1353,27 @@ export class SessionCommandService {
       providerName,
       sessionSummary?.serviceTier,
     );
+    // A composer model switch may name another Codex source; the thread is
+    // then resumed against it and the new source becomes the recorded one.
+    // An effort-only pick re-sends the recorded model and keeps the source.
+    const userSelectedCodexSource =
+      providerName === "codex" &&
+      body.modelSwitch &&
+      model &&
+      model !== sessionSummary?.model
+        ? resolveCodexModelProviderForStart("codex", undefined, model)
+        : undefined;
+    if (userSelectedCodexSource?.error) {
+      return commandFailure(userSelectedCodexSource.error, 400, {
+        ...(userSelectedCodexSource.code
+          ? { code: userSelectedCodexSource.code }
+          : {}),
+      });
+    }
     const resumeCodexModelProvider =
       providerName === "codex"
         ? (input.codexModelProviderOverride?.sourceId ??
+          userSelectedCodexSource?.value ??
           resolveCodexResumeSource(
             sessionSummary?.model ?? model,
             sessionSummary?.codexModelProvider ??
@@ -1402,6 +1442,12 @@ export class SessionCommandService {
       allowMissingRolloutReplacement: input.allowMissingRolloutReplacement,
       modelSettings: {
         model,
+        ...(explicitModelChange ? { applyModelChange: true } : {}),
+        ...(body.effortSwitch ||
+        (body.modelSwitch &&
+          parsedReasoningEffort.reasoningEffort !== undefined)
+          ? { applyReasoningEffortChange: true }
+          : {}),
         thinking: resumeThinking,
         effort: resumeEffort,
         reasoningEffort: normalizeReasoningEffortForProvider(
@@ -1455,6 +1501,11 @@ export class SessionCommandService {
       await this.deps.sessionMetadataService?.setLlmGatewayConfig(
         sessionId,
         parsedGatewayConfig.llmGatewayConfig,
+      );
+    } else if (clearingPiGatewayConfig) {
+      await this.deps.sessionMetadataService?.setLlmGatewayConfig(
+        sessionId,
+        undefined,
       );
     }
 
@@ -2028,15 +2079,6 @@ export class SessionCommandService {
       encodeProjectId(process.projectPath),
       sessionId,
     );
-    if (body.deferred) {
-      const deferred = await this.deps.runtimeController.deferMessage(
-        sessionId,
-        userMessage,
-      );
-      return deferred.queued
-        ? commandSuccess({ queued: true, deferred: true })
-        : commandFailure("No active process for session", 410);
-    }
 
     const { thinking, effort } = body.thinking
       ? thinkingOptionToConfig(body.thinking)
@@ -2056,17 +2098,91 @@ export class SessionCommandService {
     }
 
     const providerName = metadataProvider ?? body.provider ?? process.provider;
+    // Moving a Codex thread to another model source needs a new app-server
+    // thread binding, so release the idle process and resume against it.
+    if (
+      providerName === "codex" &&
+      body.modelSwitch &&
+      body.model &&
+      body.model.trim() !== process.model
+    ) {
+      const targetSource = resolveCodexModelProviderForStart(
+        "codex",
+        undefined,
+        body.model.trim(),
+      );
+      if (targetSource.error) {
+        return commandFailure(targetSource.error, 400, {
+          ...(targetSource.code ? { code: targetSource.code } : {}),
+        });
+      }
+      const currentSource =
+        resolveCodexResumeSource(
+          process.model,
+          this.deps.sessionMetadataService?.getCodexModelProvider?.(sessionId),
+        ) ?? "openai";
+      if (targetSource.value && targetSource.value !== currentSource) {
+        if (process.state !== "idle") {
+          return commandFailure(
+            "Wait for the active Codex turn before switching model source",
+            409,
+            { code: "session_busy" },
+          );
+        }
+        getLogger().info(
+          {
+            event: "codex_model_source_user_switch",
+            sessionId,
+            from: currentSource,
+            to: targetSource.value,
+            model: body.model,
+          },
+          "Restarting Codex on another model source for the composer selection",
+        );
+        const released = await this.releaseSession(sessionId);
+        if (!released.ok) return released;
+        const resumed = await this.resume({
+          projectId: process.projectId,
+          sessionId,
+          body: { ...body, provider: "codex" },
+          origin: input.origin,
+          requireImmediate: input.requireImmediate,
+        });
+        if (!resumed.ok) return resumed;
+        return commandSuccess({
+          ...resumed.body,
+          queued: true,
+          restarted: true,
+        });
+      }
+    }
     const providerSupportsThinkingToggle =
       getProvider(providerName)?.supportsThinkingToggle !== false;
     const queueThinking = providerSupportsThinkingToggle ? thinking : undefined;
     const queueEffort = providerSupportsThinkingToggle ? effort : undefined;
+    const explicitModelChange = Boolean(
+      body.modelSwitch && body.model !== undefined,
+    );
+    const explicitEffortChange = Boolean(
+      body.effortSwitch ||
+        (body.modelSwitch &&
+          parsedReasoningEffort.reasoningEffort !== undefined),
+    );
     const model =
       body.model === undefined
         ? process.model
         : resolveSessionModel(body.model, providerName);
+    const savedGatewayConfig =
+      this.deps.sessionMetadataService?.getLlmGatewayConfig?.(sessionId);
+    const clearingPiGatewayConfig =
+      providerName === "pi" &&
+      !parsedGatewayConfig.llmGatewayConfig &&
+      Boolean(
+        explicitModelChange && model && model !== savedGatewayConfig?.model,
+      );
     const llmGatewayConfig =
       parsedGatewayConfig.llmGatewayConfig ??
-      this.deps.sessionMetadataService?.getLlmGatewayConfig?.(sessionId);
+      (clearingPiGatewayConfig ? undefined : savedGatewayConfig);
     const serviceTier = this.resolveCodexServiceTier(
       sessionId,
       providerName,
@@ -2079,6 +2195,67 @@ export class SessionCommandService {
         serviceTier,
       );
     }
+    const queueModelSettings = {
+      feishuMcpConfig: input.origin?.feishuMcpConfig,
+      codexEventAccountId: input.origin?.codexEventAccountId,
+      model,
+      ...(explicitModelChange ? { applyModelChange: true } : {}),
+      ...(explicitEffortChange ? { applyReasoningEffortChange: true } : {}),
+      thinking: queueThinking,
+      effort: queueEffort,
+      reasoningEffort:
+        parsedReasoningEffort.reasoningEffort !== undefined
+          ? normalizeReasoningEffortForProvider(
+              providerName,
+              parsedReasoningEffort.reasoningEffort,
+            )
+          : explicitModelChange
+            ? undefined
+            : process.requestedReasoningEffort,
+      serviceTier,
+      providerName,
+      codexMcpMode:
+        providerName === "codex"
+          ? (parsedCodexMcpMode.codexMcpMode ??
+            this.deps.sessionMetadataService?.getCodexMcpMode?.(sessionId))
+          : undefined,
+      codexModelProvider:
+        providerName === "codex"
+          ? this.deps.sessionMetadataService?.getCodexModelProvider?.(sessionId)
+          : undefined,
+      // A queued message can still restart the process (thinking/effort or
+      // Feishu MCP changes). That restart goes through the same resume path,
+      // so the pinned credentials have to travel with it.
+      ...this.threadCredentialSettings(sessionId, providerName),
+      llmGatewayConfig,
+      executor:
+        parsedBodyExecutor.executor ??
+        metadataExecutor.executor ??
+        process.executor ??
+        undefined,
+      permissions: body.permissions,
+    };
+
+    if (body.deferred) {
+      const hasDeferredModelOverride =
+        explicitModelChange || explicitEffortChange;
+      const deferred = await this.deps.runtimeController.deferMessage(
+        sessionId,
+        userMessage,
+        hasDeferredModelOverride ? queueModelSettings : undefined,
+      );
+      if (!deferred.queued) {
+        return commandFailure("No active process for session", 410);
+      }
+      if (clearingPiGatewayConfig) {
+        await this.deps.sessionMetadataService?.setLlmGatewayConfig(
+          sessionId,
+          undefined,
+        );
+      }
+      return commandSuccess({ queued: true, deferred: true });
+    }
+
     const result = await this.deps.runtimeController.queueMessage({
       sessionId,
       projectPath: process.projectPath,
@@ -2087,46 +2264,16 @@ export class SessionCommandService {
       requireImmediate: input.requireImmediate,
       allowSteer: input.allowSteer,
       interruptBeforeSend: body.interruptBeforeSend,
-      modelSettings: {
-        feishuMcpConfig: input.origin?.feishuMcpConfig,
-        codexEventAccountId: input.origin?.codexEventAccountId,
-        model,
-        thinking: queueThinking,
-        effort: queueEffort,
-        reasoningEffort:
-          parsedReasoningEffort.reasoningEffort !== undefined
-            ? normalizeReasoningEffortForProvider(
-                providerName,
-                parsedReasoningEffort.reasoningEffort,
-              )
-            : process.requestedReasoningEffort,
-        serviceTier,
-        providerName,
-        codexMcpMode:
-          providerName === "codex"
-            ? (parsedCodexMcpMode.codexMcpMode ??
-              this.deps.sessionMetadataService?.getCodexMcpMode?.(sessionId))
-            : undefined,
-        codexModelProvider:
-          providerName === "codex"
-            ? this.deps.sessionMetadataService?.getCodexModelProvider?.(
-                sessionId,
-              )
-            : undefined,
-        // A queued message can still restart the process (thinking/effort or
-        // Feishu MCP changes). That restart goes through the same resume path,
-        // so the pinned credentials have to travel with it.
-        ...this.threadCredentialSettings(sessionId, providerName),
-        llmGatewayConfig,
-        executor:
-          parsedBodyExecutor.executor ??
-          metadataExecutor.executor ??
-          process.executor ??
-          undefined,
-        permissions: body.permissions,
-      },
+      modelSettings: queueModelSettings,
     });
     if (!result.success) {
+      if (result.error === "session_busy") {
+        return commandFailure(
+          "Wait for the active turn to finish before switching models",
+          409,
+          { code: "session_busy" },
+        );
+      }
       if (
         result.error === "interrupt_send_failed" ||
         result.error === "interrupt_not_supported" ||
@@ -2148,6 +2295,13 @@ export class SessionCommandService {
       return commandFailure(result.error ?? "Failed to queue message", 410, {
         reason: result.error,
       });
+    }
+
+    if (clearingPiGatewayConfig) {
+      await this.deps.sessionMetadataService?.setLlmGatewayConfig(
+        sessionId,
+        undefined,
+      );
     }
 
     await this.persistPermissionMode(

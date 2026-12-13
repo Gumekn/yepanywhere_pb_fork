@@ -19,6 +19,7 @@ import type { ComposerAttachment } from "./AttachmentComposer";
 import { ComposerEditor } from "./ComposerEditor";
 import { MessageInputToolbar } from "./MessageInputToolbar";
 import { getProviderAccentColor } from "./ProviderBadge";
+import type { SessionModelPickerProps } from "./SessionModelPicker";
 
 /** Progress info for an in-flight upload */
 export interface UploadProgress {
@@ -97,6 +98,8 @@ interface Props {
   onCustomCommand?: (command: string) => boolean;
   /** A command menu opened (inline or toolbar); a good moment to refresh. */
   onCommandMenuOpen?: () => void;
+  /** Model/effort picker for the next send. */
+  modelPicker?: SessionModelPickerProps;
 }
 
 export function MessageInput({
@@ -138,6 +141,7 @@ export function MessageInput({
   commandButtons,
   onCustomCommand,
   onCommandMenuOpen,
+  modelPicker,
 }: Props) {
   const { t } = useI18n();
   const connection = useConnection();
@@ -344,6 +348,7 @@ export function MessageInput({
             showCommandButton={showCommandButton}
             commandButtons={commandButtons}
             onSelectCommand={composer.completion.insertCommand}
+            modelPicker={modelPicker}
             contextUsage={contextUsage}
             projectId={projectId}
             sessionId={sessionId}

@@ -368,9 +368,14 @@ export function createRuntimeControlApp(
   app.post("/sessions/:sessionId/deferred", async (c) => {
     const body = await c.req.json<{
       message: QueueRuntimeMessageRequest["message"];
+      modelSettings?: QueueRuntimeMessageRequest["modelSettings"];
     }>();
     return c.json(
-      await controller.deferMessage(c.req.param("sessionId"), body.message),
+      await controller.deferMessage(
+        c.req.param("sessionId"),
+        body.message,
+        body.modelSettings,
+      ),
     );
   });
   app.delete("/sessions/:sessionId/deferred/:tempId", async (c) =>

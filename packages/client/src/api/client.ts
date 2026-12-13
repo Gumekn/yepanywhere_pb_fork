@@ -420,6 +420,13 @@ export interface SessionOptions {
   executor?: string;
   /** Ephemeral provider-native input. Never persist this in message drafts. */
   codexInputs?: CodexStructuredUserInput[];
+  /**
+   * `model` comes from the composer's model picker. Lets the server move a
+   * Codex session to another model source and switches a running process.
+   */
+  modelSwitch?: boolean;
+  /** `reasoningEffort` comes from the composer's model picker. */
+  effortSwitch?: boolean;
 }
 
 export type CodexStructuredUserInput =
@@ -1918,6 +1925,8 @@ export const api = {
           llmGatewayConfig: options?.llmGatewayConfig,
           executor: options?.executor,
           codexInputs: options?.codexInputs,
+          modelSwitch: options?.modelSwitch || undefined,
+          effortSwitch: options?.effortSwitch || undefined,
           attachments,
           tempId,
           resumeSessionAt,
@@ -1997,6 +2006,11 @@ export const api = {
     deferred?: boolean,
     codexInputs?: CodexStructuredUserInput[],
     interruptBeforeSend?: boolean,
+    /**
+     * Composer model choice for this turn (`reasoningEffort` above carries its
+     * effort). Omitted keeps whatever the running process uses.
+     */
+    modelChoice?: { model?: string; effortSwitch?: boolean },
   ) =>
     fetchJSON<{
       queued: boolean;
@@ -2015,6 +2029,14 @@ export const api = {
         deferred,
         codexInputs,
         interruptBeforeSend,
+        ...(modelChoice
+          ? {
+              ...(modelChoice.model
+                ? { model: modelChoice.model, modelSwitch: true }
+                : {}),
+              ...(modelChoice.effortSwitch ? { effortSwitch: true } : {}),
+            }
+          : {}),
       }),
     }),
 
@@ -2034,28 +2056,6 @@ export const api = {
       `/processes/${processId}/interrupt`,
       { method: "POST" },
     ),
-
-  getProcessModels: (processId: string) =>
-    fetchJSON<{
-      models: Array<{
-        id: string;
-        name: string;
-        description?: string;
-        /** Per-model reasoning levels. */
-        supportedReasoningEfforts?: Array<{ reasoningEffort: string }>;
-        defaultReasoningEffort?: string;
-      }>;
-    }>(`/processes/${processId}/models`),
-
-  setProcessModel: (processId: string, model?: string) =>
-    fetchJSON<{
-      success: boolean;
-      model?: string;
-      reasoningEffort?: string;
-    }>(`/processes/${processId}/model`, {
-      method: "POST",
-      body: JSON.stringify({ model }),
-    }),
 
   /**
    * Trigger a provider-native context compaction (e.g. Pi compact). Resolves
@@ -2083,13 +2083,6 @@ export const api = {
     fetchJSON<{ success: true; sessionId: string; processId: string }>(
       `/projects/${projectId}/sessions/${sessionId}/compact`,
       { method: "POST", body: JSON.stringify(options ?? {}) },
-    ),
-
-  /** Change the provider-native reasoning effort mid-session. */
-  setProcessReasoningEffort: (processId: string, effort: string) =>
-    fetchJSON<{ success: boolean; effort: string }>(
-      `/processes/${processId}/reasoning-effort`,
-      { method: "POST", body: JSON.stringify({ effort }) },
     ),
 
   /**

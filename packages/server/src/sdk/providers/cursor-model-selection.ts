@@ -106,9 +106,12 @@ export async function applyCursorModelParameters(
   client: CursorConfigClient,
   sessionId: string,
   model: string | undefined,
+  /** Also switch a bare model id (mid-session switch); launch already set it. */
+  { switchModel = false }: { switchModel?: boolean } = {},
 ): Promise<void> {
   const parsed = parseCursorModelExpression(model);
-  if (!parsed.modelId || parsed.parameters.length === 0) return;
+  if (!parsed.modelId) return;
+  if (parsed.parameters.length === 0 && !switchModel) return;
 
   let options: SessionConfigOption[] =
     client.getSessionConfigOptions?.(sessionId) ?? [];

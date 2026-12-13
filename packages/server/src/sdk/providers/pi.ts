@@ -69,17 +69,17 @@ import {
   writePiCommandCache,
 } from "./pi-command-cache.js";
 import {
+  type GoogleAiUltraCatalog,
+  isGoogleAiUltraDisabled,
+  loadGoogleAiUltraCatalog,
+} from "./pi-google-ultra.js";
+import {
   type PiAnthropicModelTraits,
   type PiThinkingLevelMap,
   piAnthropicModelTraits,
   piOpenAiCompatibleThinkingLevelMap,
   piPickerReasoningEfforts,
 } from "./pi-model-compat.js";
-import {
-  type GoogleAiUltraCatalog,
-  isGoogleAiUltraDisabled,
-  loadGoogleAiUltraCatalog,
-} from "./pi-google-ultra.js";
 import {
   isPiNativeConfigEnabled,
   linkPiUserAuth,
@@ -198,6 +198,11 @@ interface PiRuntimeRef {
   routes: Map<string, PiModelRoute>;
   currentProtocol?: LlmGatewayRequestProtocol;
   currentModel?: string;
+  /** True while a Pi turn is streaming so model/thinking changes wait for the next prompt. */
+  inTurn?: boolean;
+  pendingModel?: string;
+  pendingThinkingLevel?: string;
+  applyModel?: (modelId: string) => Promise<void>;
   sessionId?: string;
   contextWindow?: number;
   /**
@@ -1034,7 +1039,8 @@ export class PiProvider implements AgentProvider {
     const catalog = await this.loadRoutableCatalog(options);
     return catalog.models.filter((model) => {
       const route = catalog.routes.get(model.id);
-      if (route?.nativeProviderId === PI_GOOGLE_AI_ULTRA_PROVIDER_ID) return true;
+      if (route?.nativeProviderId === PI_GOOGLE_AI_ULTRA_PROVIDER_ID)
+        return true;
       const bareModelId = route?.bareModelId ?? model.id;
       return (
         isVisibleGatewayModel(bareModelId) && !isHiddenGatewayModel(model.id)
@@ -1271,6 +1277,7 @@ export class PiProvider implements AgentProvider {
         (model) => model.id === modelId,
       )?.contextWindow;
     };
+    runtime.applyModel = routeModel;
 
     return {
       iterator,
@@ -1334,16 +1341,35 @@ export class PiProvider implements AgentProvider {
       },
       setModel: async (model) => {
         if (!model) throw new Error("Pi requires an explicit model");
+        if (runtime.inTurn) {
+          if (!resolvePiModelRoute(runtime.routes, model)) {
+            throw new Error(`Pi model "${model}" is not in the active catalog`);
+          }
+          runtime.pendingModel = model;
+          return;
+        }
+        runtime.pendingModel = undefined;
         await routeModel(model);
       },
       setMaxThinkingTokens: async (tokens) => {
         const level = tokens && tokens > 0 ? "medium" : "off";
+        if (runtime.inTurn) {
+          runtime.pendingThinkingLevel = level;
+          return;
+        }
+        runtime.pendingThinkingLevel = undefined;
         await requireClient().send({ type: "set_thinking_level", level });
       },
       setReasoningEffort: async (effort) => {
+        const level = normalizePiThinkingLevel(effort);
+        if (runtime.inTurn) {
+          runtime.pendingThinkingLevel = level;
+          return;
+        }
+        runtime.pendingThinkingLevel = undefined;
         await requireClient().send({
           type: "set_thinking_level",
-          level: normalizePiThinkingLevel(effort),
+          level,
         });
       },
       compact: async (compactOptions) => {
@@ -1427,9 +1453,20 @@ export class PiProvider implements AgentProvider {
     try {
       const catalog = await this.loadRoutableCatalog();
       const gatewaySessionConfig = options.llmGatewayConfig;
+      const explicitModel = options.model?.trim();
+      const requestedModelId =
+        explicitModel && explicitModel !== gatewaySessionConfig?.model
+          ? explicitModel
+          : (gatewaySessionConfig?.model ??
+            explicitModel ??
+            catalog.models[0]?.id);
+      const activeGatewayConfig =
+        gatewaySessionConfig && requestedModelId === gatewaySessionConfig.model
+          ? gatewaySessionConfig
+          : undefined;
       const models = applyPiSessionModelConfig(
         catalog.models,
-        gatewaySessionConfig,
+        activeGatewayConfig,
       );
       if (models.length === 0) {
         throw new Error(
@@ -1439,8 +1476,6 @@ export class PiProvider implements AgentProvider {
       runtime.models = models;
       runtime.routes = buildPiModelRoutes(channels, catalog.routes);
 
-      const requestedModelId =
-        gatewaySessionConfig?.model ?? options.model ?? models[0]?.id;
       if (!requestedModelId) throw new Error("No Pi model is available");
       // Sessions created before multi-gateway support stored bare model ids,
       // so an unqualified id resolves against any serving channel instead of
@@ -1467,7 +1502,7 @@ export class PiProvider implements AgentProvider {
       }
       const requestedTarget = resolvePiRouteTarget(
         requestedRoute,
-        gatewaySessionConfig?.requestProtocol,
+        activeGatewayConfig?.requestProtocol,
         undefined,
       );
       const requestedProtocol = requestedTarget.protocol;
@@ -1747,6 +1782,19 @@ export class PiProvider implements AgentProvider {
         if (next.other.done) break;
         const message = next.other.value;
         if (signal.aborted) break;
+        const pendingModel = runtime.pendingModel;
+        const pendingThinkingLevel = runtime.pendingThinkingLevel;
+        runtime.pendingModel = undefined;
+        runtime.pendingThinkingLevel = undefined;
+        if (pendingModel) {
+          await runtime.applyModel?.(pendingModel);
+        }
+        if (pendingThinkingLevel) {
+          await client.send({
+            type: "set_thinking_level",
+            level: pendingThinkingLevel,
+          });
+        }
         const projection = getUserPromptProjection(message);
         const userId = message.uuid ?? `pi-user-${Date.now()}`;
         yield {
@@ -1757,6 +1805,7 @@ export class PiProvider implements AgentProvider {
         };
 
         if (signal.aborted) break;
+        runtime.inTurn = true;
         const promptResponse = await client.send({
           type: "prompt",
           message: projection.internalPrompt,
@@ -1773,6 +1822,7 @@ export class PiProvider implements AgentProvider {
           isRecord(promptResponse.data) &&
           promptResponse.data.disposition === "handled"
         ) {
+          runtime.inTurn = false;
           yield { type: "result", session_id: runtime.sessionId ?? sessionId };
           continue;
         }
@@ -1790,14 +1840,18 @@ export class PiProvider implements AgentProvider {
             publicPrompt: projection.publicPrompt,
           },
         };
-        yield* this.streamUntilSettled(
-          client,
-          runtime,
-          sessionId,
-          stream,
-          options,
-          signal,
-        );
+        try {
+          yield* this.streamUntilSettled(
+            client,
+            runtime,
+            sessionId,
+            stream,
+            options,
+            signal,
+          );
+        } finally {
+          runtime.inTurn = false;
+        }
       }
     } catch (error) {
       if (!signal.aborted) {
@@ -1900,14 +1954,19 @@ export class PiProvider implements AgentProvider {
         session_id: sessionId(),
         origin: "agent",
       };
-      yield* this.streamUntilSettled(
-        client,
-        runtime,
-        fallbackSessionId,
-        stream,
-        options,
-        signal,
-      );
+      runtime.inTurn = true;
+      try {
+        yield* this.streamUntilSettled(
+          client,
+          runtime,
+          fallbackSessionId,
+          stream,
+          options,
+          signal,
+        );
+      } finally {
+        runtime.inTurn = false;
+      }
       return;
     }
     if (event.type === "compaction_start") {

@@ -661,11 +661,27 @@ export function useProjectedSessionMessages(
   const updateSessionConfiguration = useCallback<
     UseSessionMessagesResult["updateSessionConfiguration"]
   >((value) => {
-    const supplied = Object.fromEntries(
-      Object.entries(value).filter(
-        ([, v]) => typeof v === "string" && v.trim(),
-      ),
-    );
+    const supplied: Partial<
+      Pick<Session, "provider" | "model" | "reasoningEffort" | "serviceTier">
+    > = {};
+    if (typeof value.provider === "string" && value.provider.trim()) {
+      supplied.provider = value.provider;
+    }
+    if (typeof value.model === "string" && value.model.trim()) {
+      supplied.model = value.model;
+    }
+    if (value.reasoningEffort === null) {
+      supplied.reasoningEffort = undefined;
+    } else if (
+      typeof value.reasoningEffort === "string" &&
+      value.reasoningEffort.trim()
+    ) {
+      supplied.reasoningEffort = value.reasoningEffort;
+    }
+    if (typeof value.serviceTier === "string" && value.serviceTier.trim()) {
+      supplied.serviceTier = value.serviceTier;
+    }
+    if (Object.keys(supplied).length === 0) return;
     configuration.current = { ...configuration.current, ...supplied };
     setSession((current) => (current ? { ...current, ...supplied } : current));
   }, []);

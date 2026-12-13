@@ -36,7 +36,11 @@ import type {
   SessionUpdatedEvent,
   WorkerActivityEvent,
 } from "../watcher/EventBus.js";
-import { Process, type ProcessConstructorOptions } from "./Process.js";
+import {
+  Process,
+  type ProcessConstructorOptions,
+  type ProcessQueueMessageResult,
+} from "./Process.js";
 import {
   type QueuedRequest,
   type QueuedRequestInfo,
@@ -123,6 +127,13 @@ function diffReasoningLaunchSettings(
 export interface ModelSettings {
   /** Model to use (e.g., "sonnet", "opus", "haiku"). undefined = use CLI default */
   model?: string;
+  /**
+   * The composer picked a new `model` for this turn. Only then does queueing
+   * switch a running process's model; other callers keep the running model.
+   */
+  applyModelChange?: boolean;
+  /** The composer picked a `reasoningEffort` for this turn (prevents steering). */
+  applyReasoningEffortChange?: boolean;
   /** Thinking configuration. undefined = thinking disabled */
   thinking?: ThinkingConfig;
   /** Effort level for response quality. undefined = SDK default */
@@ -681,6 +692,12 @@ export class Supervisor {
       goalActionFn: goalAction,
       getContextUsageFn: getContextUsage,
       initializationResultFn: initializationResult,
+      onDeferredDispatch: (deferredMsg, deferredModelSettings) =>
+        this.dispatchDeferredMessage(
+          processHolder,
+          deferredMsg,
+          deferredModelSettings,
+        ),
       permissionMode: effectiveMode,
       provider: activeProvider.name,
       model: modelSettings?.model,
@@ -874,6 +891,12 @@ export class Supervisor {
       goalActionFn: goalAction,
       getContextUsageFn: getContextUsage,
       initializationResultFn: initializationResult,
+      onDeferredDispatch: (deferredMsg, deferredModelSettings) =>
+        this.dispatchDeferredMessage(
+          processHolder,
+          deferredMsg,
+          deferredModelSettings,
+        ),
       permissionMode: effectiveMode,
       provider: activeProvider.name,
       model: modelSettings?.model,
@@ -1008,6 +1031,7 @@ export class Supervisor {
     this.assertAcceptingWork();
     const rewind = getRewindSettings(modelSettings);
 
+    let deferredToRestore: ReturnType<Process["takeDeferredMessages"]> = [];
     // Check if already have a process for this session
     const existingProcessId = this.sessionToProcess.get(sessionId);
     if (existingProcessId) {
@@ -1023,6 +1047,7 @@ export class Supervisor {
         ) {
           if (existingProcess.state.type !== "idle")
             return { error: "immediate_start_unavailable" };
+          deferredToRestore = existingProcess.takeDeferredMessages();
           await existingProcess.abort();
           this.unregisterProcess(existingProcess);
         } else if (rewind.hasRewind) {
@@ -1039,101 +1064,21 @@ export class Supervisor {
             },
             "Restarting existing session process to apply rewind",
           );
+          deferredToRestore = existingProcess.takeDeferredMessages();
           await existingProcess.abort();
           this.unregisterProcess(existingProcess);
         } else {
-          let reuseExisting = true;
-          const { thinkingChanged, effortChanged, reasoningEffortChanged } =
-            diffReasoningLaunchSettings(existingProcess, modelSettings);
-
-          if (thinkingChanged || effortChanged || reasoningEffortChanged) {
-            if (
-              reasoningEffortChanged &&
-              !thinkingChanged &&
-              !effortChanged &&
-              existingProcess.supportsReasoningEffortChange &&
-              modelSettings?.reasoningEffort
-            ) {
-              try {
-                const applied = await existingProcess.setReasoningEffort(
-                  modelSettings.reasoningEffort,
-                );
-                if (!applied) {
-                  throw new Error(
-                    "Dynamic reasoning effort change unsupported",
-                  );
-                }
-              } catch (err) {
-                const log = getLogger();
-                log.warn(
-                  {
-                    event: "reasoning_effort_change_failed_resume",
-                    sessionId,
-                    processId: existingProcess.id,
-                    provider: existingProcess.provider,
-                    err,
-                  },
-                  "Failed to change reasoning effort dynamically on resume, restarting process",
-                );
-                await existingProcess.abort();
-                this.unregisterProcess(existingProcess);
-                reuseExisting = false;
-              }
-            } else if (
-              thinkingChanged &&
-              !effortChanged &&
-              !reasoningEffortChanged &&
-              existingProcess.supportsThinkingModeChange
-            ) {
-              // Toggle adaptive/disabled dynamically via deprecated API
-              const tokens =
-                modelSettings?.thinking?.type === "disabled" ? 0 : 1;
-              const changed = await existingProcess.setMaxThinkingTokens(
-                tokens === 0 ? undefined : tokens,
-              );
-              if (changed) {
-                existingProcess.updateThinkingConfig(
-                  modelSettings?.thinking,
-                  modelSettings?.effort,
-                );
-              } else {
-                const log = getLogger();
-                log.warn(
-                  {
-                    event: "thinking_mode_change_failed",
-                    sessionId,
-                    processId: existingProcess.id,
-                  },
-                  "Failed to change thinking mode dynamically",
-                );
-              }
-            } else {
-              // Effort changed or no dynamic support: restart process
-              const log = getLogger();
-              log.info(
-                {
-                  event: "thinking_mode_changed_restart",
-                  sessionId,
-                  processId: existingProcess.id,
-                  provider: existingProcess.provider,
-                  oldThinking: existingProcess.thinking?.type,
-                  oldEffort: existingProcess.effort,
-                  oldReasoningEffort: existingProcess.requestedReasoningEffort,
-                  oldResolvedReasoningEffort:
-                    existingProcess.currentReasoningEffort,
-                  newThinking: modelSettings?.thinking?.type,
-                  newEffort: modelSettings?.effort,
-                  newReasoningEffort: modelSettings?.reasoningEffort,
-                },
-                "Thinking or reasoning effort changed, restarting process",
-              );
-              await existingProcess.abort();
-              this.unregisterProcess(existingProcess);
-              reuseExisting = false;
-              // Fall through to start a new session with the updated settings
-            }
-          }
-          if (reuseExisting) {
+          const applied = await this.applyModelSettingsToExistingProcess(
+            existingProcess,
+            sessionId,
+            modelSettings,
+            { allowRestartWhileBusy: true, source: "resume" },
+          );
+          if (applied.outcome === "restart") {
+            deferredToRestore = existingProcess.takeDeferredMessages();
+            await existingProcess.abort();
+            this.unregisterProcess(existingProcess);
+          } else {
             // Update permission mode if specified
             if (permissionMode) {
               await existingProcess.syncPermissionMode(permissionMode);
@@ -1143,7 +1088,10 @@ export class Supervisor {
               if (!message) {
                 return existingProcess;
               }
-              const result = await existingProcess.queueMessage(message);
+              const result = await existingProcess.queueMessage(
+                message,
+                applied.selectionSwitched ? { allowSteer: false } : undefined,
+              );
               if (result.success) {
                 return existingProcess;
               }
@@ -1214,7 +1162,7 @@ export class Supervisor {
       const provider = this.resolveProvider(modelSettings);
       if (provider) {
         if (!message) {
-          return await this.createProviderSession(
+          const created = await this.createProviderSession(
             projectPath,
             projectId,
             permissionMode,
@@ -1222,8 +1170,12 @@ export class Supervisor {
             provider,
             sessionId,
           );
+          if (deferredToRestore.length > 0) {
+            created.restoreDeferredMessages(deferredToRestore);
+          }
+          return created;
         }
-        return await this.startProviderSession(
+        const started = await this.startProviderSession(
           projectPath,
           projectId,
           message,
@@ -1236,6 +1188,10 @@ export class Supervisor {
               admission?.allowMissingRolloutReplacement,
           },
         );
+        if (deferredToRestore.length > 0) {
+          started.restoreDeferredMessages(deferredToRestore);
+        }
+        return started;
       }
       if (!message) {
         throw new Error(
@@ -1283,6 +1239,7 @@ export class Supervisor {
       requireImmediate?: boolean;
       allowSteer?: boolean;
       interruptBeforeSend?: boolean;
+      turnEnded?: boolean;
     },
   ): Promise<
     | { success: true; process: Process; restarted: boolean }
@@ -1310,7 +1267,7 @@ export class Supervisor {
       JSON.stringify(modelSettings.feishuMcpConfig) !==
         JSON.stringify(managedConfig)
     ) {
-      if (process.state.type !== "idle")
+      if (process.state.type !== "idle" && !admission?.turnEnded)
         return {
           success: false,
           error:
@@ -1320,6 +1277,7 @@ export class Supervisor {
       // have a rollout yet when the first message installs Feishu MCP access.
       const allowMissingRolloutReplacement =
         process.provider === "codex" && process.isUnmaterializedSession;
+      const deferredEntries = process.takeDeferredMessages();
       await process.abort();
       this.unregisterProcess(process);
       const next = await this.resumeSession(
@@ -1335,19 +1293,188 @@ export class Supervisor {
             : {}),
         },
       );
-      return "id" in next
-        ? { success: true, process: next, restarted: true }
-        : {
-            success: false,
-            error: "Unable to apply Feishu MCP configuration immediately.",
-          };
+      if ("id" in next) {
+        if (deferredEntries.length > 0) {
+          next.restoreDeferredMessages(deferredEntries);
+        }
+        return { success: true, process: next, restarted: true };
+      }
+      return {
+        success: false,
+        error: "Unable to apply Feishu MCP configuration immediately.",
+      };
+    }
+
+    const applied = await this.applyModelSettingsToExistingProcess(
+      process,
+      sessionId,
+      modelSettings,
+      {
+        allowRestartWhileBusy:
+          admission?.turnEnded === true ||
+          admission?.interruptBeforeSend === true,
+        source: "queue",
+      },
+    );
+    if (applied.outcome === "busy") {
+      return { success: false, error: "session_busy" };
+    }
+    if (applied.outcome === "restart") {
+      const allowMissingRolloutReplacement =
+        process.provider === "codex" && process.isUnmaterializedSession;
+      const deferredEntries = process.takeDeferredMessages();
+      await process.abort();
+      this.unregisterProcess(process);
+
+      const result = await this.resumeSession(
+        sessionId,
+        projectPath,
+        message,
+        permissionMode,
+        modelSettings,
+        {
+          ...admission,
+          ...(allowMissingRolloutReplacement
+            ? { allowMissingRolloutReplacement: true }
+            : {}),
+        },
+      );
+
+      if ("id" in result) {
+        if (deferredEntries.length > 0) {
+          result.restoreDeferredMessages(deferredEntries);
+        }
+        return { success: true, process: result, restarted: true };
+      }
+      if ("error" in result && result.error === "immediate_start_unavailable") {
+        return { success: false, error: result.error };
+      }
+      return { success: false, error: "Request was queued or failed" };
+    }
+
+    // Queue to existing process (dynamic thinking/model change already applied if needed)
+    if (permissionMode) {
+      await process.syncPermissionMode(permissionMode);
+    }
+
+    const result = await process.queueMessage(message, {
+      allowSteer: applied.selectionSwitched ? false : admission?.allowSteer,
+      interruptBeforeSend: admission?.interruptBeforeSend,
+      turnEnded: admission?.turnEnded,
+    });
+    if (result.success) {
+      return { success: true, process, restarted: false };
+    }
+
+    return { success: false, error: result.error ?? "Failed to queue message" };
+  }
+
+  private async dispatchDeferredMessage(
+    processHolder: { process: Process | null },
+    message: UserMessage,
+    modelSettings: ModelSettings,
+  ): Promise<ProcessQueueMessageResult> {
+    const process = processHolder.process;
+    if (!process) return { success: false, error: "Process not initialized" };
+    const result = await this.queueMessageToSession(
+      process.sessionId,
+      process.projectPath,
+      message,
+      process.permissionMode,
+      modelSettings,
+      { allowSteer: false, turnEnded: true },
+    );
+    if (!result.success) return { success: false, error: result.error };
+    return { success: true, position: 0 };
+  }
+
+  /**
+   * Apply composer model / reasoning-effort / thinking changes onto a live
+   * process when possible, or ask the caller to restart it (refusing to abort
+   * an active turn unless explicitly allowed).
+   */
+  private async applyModelSettingsToExistingProcess(
+    process: Process,
+    sessionId: string,
+    modelSettings: ModelSettings | undefined,
+    options: {
+      allowRestartWhileBusy: boolean;
+      source: "queue" | "resume";
+    },
+  ): Promise<{
+    outcome: "ready" | "restart" | "busy";
+    selectionSwitched: boolean;
+  }> {
+    const applyModelChange = modelSettings?.applyModelChange === true;
+    const applyEffortChange =
+      modelSettings?.applyReasoningEffortChange === true;
+    const requestedModel = modelSettings?.model;
+    const modelChanged =
+      applyModelChange &&
+      requestedModel !== undefined &&
+      requestedModel !== process.resolvedModel;
+
+    if (
+      modelChanged &&
+      !process.supportsSetModel &&
+      process.state.type !== "idle" &&
+      !options.allowRestartWhileBusy
+    ) {
+      return { outcome: "busy", selectionSwitched: false };
+    }
+
+    let modelSwitchNeedsRestart = false;
+    if (modelChanged) {
+      const previousModel = process.resolvedModel ?? null;
+      let switched = false;
+      if (process.supportsSetModel) {
+        try {
+          switched = await process.setModel(requestedModel);
+          if (switched && modelSettings?.reasoningEffort === undefined) {
+            // Switching onto a model without a reasoning effort clears the
+            // prior model's recorded effort so diffReasoningLaunchSettings
+            // below does not treat its absence as a restart trigger.
+            process.clearReasoningEffort();
+          }
+        } catch (err) {
+          getLogger().warn(
+            {
+              event:
+                options.source === "resume"
+                  ? "model_change_failed_resume"
+                  : "model_change_failed_queue",
+              sessionId,
+              processId: process.id,
+              provider: process.provider,
+              requestedModel,
+              err,
+            },
+            "Failed to change model dynamically, restarting process",
+          );
+        }
+      }
+      modelSwitchNeedsRestart = !switched;
+      getLogger().info(
+        {
+          event: "session_model_override_applied",
+          sessionId,
+          processId: process.id,
+          provider: process.provider,
+          previousModel,
+          requestedModel,
+          how: switched ? "dynamic" : "restart",
+        },
+        "Applying the composer model selection to the next turn",
+      );
     }
 
     const { thinkingChanged, effortChanged, reasoningEffortChanged } =
       diffReasoningLaunchSettings(process, modelSettings);
+    const reasoningSettingsChanged =
+      thinkingChanged || effortChanged || reasoningEffortChanged;
 
-    if (thinkingChanged || effortChanged || reasoningEffortChanged) {
-      let handledDynamically = false;
+    if (reasoningSettingsChanged || modelSwitchNeedsRestart) {
+      let handledDynamically = !reasoningSettingsChanged;
       if (
         reasoningEffortChanged &&
         !thinkingChanged &&
@@ -1360,16 +1487,18 @@ export class Supervisor {
             modelSettings.reasoningEffort,
           );
         } catch (err) {
-          const log = getLogger();
-          log.warn(
+          getLogger().warn(
             {
-              event: "reasoning_effort_change_failed_queue",
+              event:
+                options.source === "resume"
+                  ? "reasoning_effort_change_failed_resume"
+                  : "reasoning_effort_change_failed_queue",
               sessionId,
               processId: process.id,
               provider: process.provider,
               err,
             },
-            "Failed to change reasoning effort dynamically on queue, restarting process",
+            "Failed to change reasoning effort dynamically, restarting process",
           );
         }
       } else if (
@@ -1378,7 +1507,6 @@ export class Supervisor {
         !reasoningEffortChanged &&
         process.supportsThinkingModeChange
       ) {
-        // Toggle thinking dynamically via deprecated API (works for auto↔off)
         const tokens = modelSettings?.thinking?.type === "disabled" ? 0 : 1;
         const changed = await process.setMaxThinkingTokens(
           tokens === 0 ? undefined : tokens,
@@ -1389,25 +1517,36 @@ export class Supervisor {
             modelSettings?.effort,
           );
         } else {
-          const log = getLogger();
-          log.warn(
+          getLogger().warn(
             {
-              event: "thinking_mode_change_failed_queue",
+              event:
+                options.source === "resume"
+                  ? "thinking_mode_change_failed"
+                  : "thinking_mode_change_failed_queue",
               sessionId,
               processId: process.id,
             },
-            "Failed to change thinking mode dynamically on queue",
+            "Failed to change thinking mode dynamically",
           );
         }
         handledDynamically = true;
       }
 
-      if (!handledDynamically) {
-        // Effort changed or no dynamic support: restart process
-        const log = getLogger();
-        log.info(
+      if (!handledDynamically || modelSwitchNeedsRestart) {
+        if (
+          (applyModelChange || applyEffortChange) &&
+          process.state.type !== "idle" &&
+          !options.allowRestartWhileBusy
+        ) {
+          return { outcome: "busy", selectionSwitched: false };
+        }
+        getLogger().info(
           {
-            event: "thinking_mode_changed_queue_restart",
+            event:
+              options.source === "resume"
+                ? "thinking_mode_changed_restart"
+                : "thinking_mode_changed_queue_restart",
+            modelChanged: modelSwitchNeedsRestart,
             sessionId,
             processId: process.id,
             provider: process.provider,
@@ -1419,55 +1558,34 @@ export class Supervisor {
             newEffort: modelSettings?.effort,
             newReasoningEffort: modelSettings?.reasoningEffort,
           },
-          "Thinking or reasoning effort changed on queue, restarting process",
+          "Thinking or reasoning effort changed, restarting process",
         );
-
-        const allowMissingRolloutReplacement =
-          process.provider === "codex" && process.isUnmaterializedSession;
-        await process.abort();
-        this.unregisterProcess(process);
-
-        const result = await this.resumeSession(
-          sessionId,
-          projectPath,
-          message,
-          permissionMode,
-          modelSettings,
-          {
-            ...admission,
-            ...(allowMissingRolloutReplacement
-              ? { allowMissingRolloutReplacement: true }
-              : {}),
-          },
-        );
-
-        if ("id" in result) {
-          return { success: true, process: result, restarted: true };
-        }
-        if (
-          "error" in result &&
-          result.error === "immediate_start_unavailable"
-        ) {
-          return { success: false, error: result.error };
-        }
-        return { success: false, error: "Request was queued or failed" };
+        return { outcome: "restart", selectionSwitched: false };
       }
     }
 
-    // Queue to existing process (dynamic thinking change already applied if needed)
-    if (permissionMode) {
-      await process.syncPermissionMode(permissionMode);
+    if (modelChanged || reasoningEffortChanged) {
+      this.emitProcessConfigurationUpdated(process);
     }
+    const selectionSwitched = Boolean(
+      (applyModelChange && modelChanged) ||
+        ((applyEffortChange || applyModelChange) && reasoningEffortChanged),
+    );
+    return { outcome: "ready", selectionSwitched };
+  }
 
-    const result = await process.queueMessage(message, {
-      allowSteer: admission?.allowSteer,
-      interruptBeforeSend: admission?.interruptBeforeSend,
-    });
-    if (result.success) {
-      return { success: true, process, restarted: false };
-    }
-
-    return { success: false, error: result.error ?? "Failed to queue message" };
+  private emitProcessConfigurationUpdated(process: Process): void {
+    if (!this.eventBus) return;
+    const event: SessionUpdatedEvent = {
+      type: "session-updated",
+      sessionId: process.sessionId,
+      projectId: process.projectId,
+      model: process.resolvedModel,
+      reasoningEffort: process.resolvedReasoningEffort,
+      serviceTier: process.serviceTier,
+      timestamp: new Date().toISOString(),
+    };
+    this.eventBus.emit(event);
   }
 
   getAllProcesses(): Process[] {

@@ -245,6 +245,9 @@ export class CursorProvider implements AgentProvider {
     if (options.initialMessage) queue.push(options.initialMessage);
     let client: ACPClient | undefined;
     let sessionId: string | null = null;
+    // Composer model switch, applied right before the next prompt so a
+    // running prompt keeps the model it started with.
+    let pendingModel: string | undefined;
     const commands = new AcpCommandTracker("cursor", options.cwd);
     const iterator = this.runSession(
       sessionOptions,
@@ -257,6 +260,11 @@ export class CursorProvider implements AgentProvider {
         client = activeClient;
       },
       commands,
+      () => {
+        const next = pendingModel;
+        pendingModel = undefined;
+        return next;
+      },
     );
     return {
       iterator,
@@ -286,6 +294,15 @@ export class CursorProvider implements AgentProvider {
         await client.setSessionMode(sessionId, toCursorMode(mode));
         sessionOptions.permissionMode = mode;
       },
+      setModel: async (model?: string) => {
+        const next = model?.trim();
+        if (!next) {
+          throw new Error("Cursor model switch requires a model");
+        }
+        const normalized = next === "default" ? "auto" : next;
+        pendingModel = normalized;
+        sessionOptions.model = normalized;
+      },
       // A prepared (pre-warmed) client may have sent its list before this
       // session attached, so fall back to the per-directory cache.
       supportedCommands: async () =>
@@ -302,6 +319,7 @@ export class CursorProvider implements AgentProvider {
     onSessionId: (sessionId: string) => void,
     onClient: (client: ACPClient) => void,
     commands?: AcpCommandTracker,
+    takePendingModel?: () => string | undefined,
   ): AsyncIterableIterator<SDKMessage> {
     let client: ACPClient | undefined;
     let activeSessionId = "";
@@ -415,6 +433,16 @@ export class CursorProvider implements AgentProvider {
         // count advances locally. Re-reading the store each prompt cost a
         // full synchronous parse of a database that grows with every turn.
         if (!turnCountTrusted) await refreshTurnCount();
+        const nextModel = takePendingModel?.();
+        if (nextModel) {
+          await applyCursorModelParameters(client, sessionId, nextModel, {
+            switchModel: true,
+          });
+          log.info(
+            { sessionId, model: nextModel },
+            "Cursor model switched for the next prompt",
+          );
+        }
         const { internalPrompt, publicPrompt } =
           getUserPromptProjection(message);
         const userUuid = (message as { uuid?: string }).uuid ?? randomUUID();

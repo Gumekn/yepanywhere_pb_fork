@@ -497,6 +497,7 @@ export class SessionMetadataService {
     this.updateSessionMetadata(sessionId, (metadata) => ({
       ...metadata,
       llmGatewayConfig,
+      ...(llmGatewayConfig === undefined ? { opencodeConfig: undefined } : {}),
     }));
     await this.save();
   }

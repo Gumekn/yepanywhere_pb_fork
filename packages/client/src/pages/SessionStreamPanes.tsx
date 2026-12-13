@@ -13,6 +13,7 @@ import { MessageInput, type UploadProgress } from "../components/MessageInput";
 import { MessageInputToolbar } from "../components/MessageInputToolbar";
 import { MessageList } from "../components/MessageList";
 import { QuestionAnswerPanel } from "../components/QuestionAnswerPanel";
+import type { SessionModelPickerProps } from "../components/SessionModelPicker";
 import { SideConversationButton } from "../components/SideConversationButton";
 import { SessionMessagesSkeleton } from "../components/Skeleton";
 import { ToolApprovalPanel } from "../components/ToolApprovalPanel";
@@ -294,6 +295,7 @@ export const SessionComposer = memo(function SessionComposer({
   commandButtons,
   onCommandMenuOpen,
   onCustomCommand,
+  modelPicker,
   onDraftControlsReady,
   onQuestionSubmit,
   onDeny,
@@ -351,6 +353,8 @@ export const SessionComposer = memo(function SessionComposer({
   commandButtons: AgentCommandConfig[];
   onCommandMenuOpen?: () => void;
   onCustomCommand?: (command: string) => boolean;
+  /** Composer model/effort picker; memoize it to keep the composer memo. */
+  modelPicker?: SessionModelPickerProps;
   onDraftControlsReady?: (controls: DraftControls) => void;
   onQuestionSubmit: (answers: UserQuestionAnswers) => Promise<void>;
   onDeny: () => Promise<void>;
@@ -577,6 +581,7 @@ export const SessionComposer = memo(function SessionComposer({
             commandButtons={commandButtons}
             onCommandMenuOpen={onCommandMenuOpen}
             onCustomCommand={onCustomCommand}
+            modelPicker={modelPicker}
           />
         </div>
       </div>

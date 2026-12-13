@@ -9,6 +9,10 @@ import { ComposerToolbar } from "./ComposerToolbar";
 import { ContextStatusModal } from "./ContextStatusModal";
 import { ContextUsageIndicator } from "./ContextUsageIndicator";
 import { ModeSelector } from "./ModeSelector";
+import {
+  SessionModelPicker,
+  type SessionModelPickerProps,
+} from "./SessionModelPicker";
 import { SideConversationButton } from "./SideConversationButton";
 import { ThinkingToggleButton } from "./ThinkingToggleButton";
 import type { VoiceInputButtonRef } from "./VoiceInputButton";
@@ -48,6 +52,9 @@ export interface MessageInputToolbarProps {
   showCommandButton?: boolean;
   commandButtons?: AgentCommandConfig[];
   onSelectCommand?: (command: string) => void;
+
+  /** Model/effort for the next send (session composer only). */
+  modelPicker?: SessionModelPickerProps;
 
   // Context usage
   contextUsage?: ContextUsage;
@@ -101,6 +108,7 @@ export function MessageInputToolbar({
   showCommandButton = commands.length > 0,
   commandButtons,
   onSelectCommand,
+  modelPicker,
   contextUsage,
   projectId,
   sessionId,
@@ -194,6 +202,7 @@ export function MessageInputToolbar({
       }
       trailing={
         <>
+          {modelPicker && <SessionModelPicker {...modelPicker} />}
           {onOpenSideConversation && (
             <SideConversationButton
               onClick={onOpenSideConversation}
