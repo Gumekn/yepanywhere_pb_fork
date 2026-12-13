@@ -14,10 +14,6 @@ import {
   type AgyLoginService,
   getAgyLoginService,
 } from "../sdk/providers/agy-login.js";
-import {
-  type PiGoogleUltraLoginService,
-  getPiGoogleUltraLoginService,
-} from "../sdk/providers/pi-login.js";
 import { closeAgyLanguageServerPool } from "../sdk/providers/agy-ls-pool.js";
 import {
   closeAllAgyWarmClients,
@@ -36,6 +32,10 @@ import {
   warmCursorAuth,
 } from "../sdk/providers/cursor-prepare.js";
 import { claudeProvider, getAllProviders } from "../sdk/providers/index.js";
+import {
+  type PiGoogleUltraLoginService,
+  getPiGoogleUltraLoginService,
+} from "../sdk/providers/pi-login.js";
 import {
   isProviderEnabled,
   isRetiredProviderName,

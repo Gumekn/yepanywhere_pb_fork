@@ -3,7 +3,6 @@ import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { PiProvider } from "../../src/sdk/providers/pi.js";
 import {
   googleAiUltraModelInfo,
   normalizePiGoogleUltraCallback,
@@ -11,6 +10,7 @@ import {
   parseGoogleAiUltraModelIds,
   parsePiGoogleUltraLoginUrl,
 } from "../../src/sdk/providers/pi-google-ultra.js";
+import { PiProvider } from "../../src/sdk/providers/pi.js";
 
 const FAKE_PI = String.raw`#!/usr/bin/env node
 const fs = require("node:fs");
@@ -77,10 +77,14 @@ describe("Pi Google AI Ultra", () => {
       parsePiGoogleUltraLoginUrl(
         "Open this URL to sign in:\r\n  https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&state=1\r\n",
       ),
-    ).toBe("https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&state=1");
-    expect(normalizePiGoogleUltraCallback("  http://127.0.0.1:1/oauth2callback?code=a  ")).toBe(
-      "http://127.0.0.1:1/oauth2callback?code=a",
+    ).toBe(
+      "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&state=1",
     );
+    expect(
+      normalizePiGoogleUltraCallback(
+        "  http://127.0.0.1:1/oauth2callback?code=a  ",
+      ),
+    ).toBe("http://127.0.0.1:1/oauth2callback?code=a");
     expect(normalizePiGoogleUltraCallback("one\ntwo")).toBeNull();
     expect(googleAiUltraModelInfo("gemini-4-hydrogen").id).toBe(
       "google-ai-ultra/gemini-4-hydrogen",

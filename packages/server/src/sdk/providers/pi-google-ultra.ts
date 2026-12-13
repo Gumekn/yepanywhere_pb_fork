@@ -7,12 +7,12 @@
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
-import { googleSplitProxyEnv } from "./agy-network.js";
 import {
   PI_GOOGLE_AI_ULTRA_MODEL_PREFIX,
   PI_GOOGLE_AI_ULTRA_PROVIDER_ID,
 } from "@yep-anywhere/shared";
 import type { ModelInfo } from "@yep-anywhere/shared";
+import { googleSplitProxyEnv } from "./agy-network.js";
 
 const AUTH_TIMEOUT_MS = 8_000;
 const LIST_TIMEOUT_MS = 8_000;
@@ -104,11 +104,20 @@ export function parseGoogleAiUltraModelIds(stdout: string): string[] {
   return ids;
 }
 
+// Built from the ESC code so the pattern holds no literal control character.
+const ANSI_CSI_RE = new RegExp(
+  `${String.fromCharCode(0x1b)}\\[[0-9;]*[A-Za-z]`,
+  "gu",
+);
+
+/** Remove terminal CSI escapes (colors, cursor moves) from CLI output. */
+export function stripAnsiEscapes(output: string): string {
+  return output.replace(ANSI_CSI_RE, "");
+}
+
 /** First Google OAuth URL in Pi's sign-in banner. Control characters are stripped. */
 export function parsePiGoogleUltraLoginUrl(output: string): string | null {
-  const cleaned = output
-    .replace(/\u001b\[[0-9;]*[A-Za-z]/gu, "")
-    .replace(/\r/gu, "");
+  const cleaned = stripAnsiEscapes(output).replace(/\r/gu, "");
   const match = /https:\/\/accounts\.google\.com\/\S+/u.exec(cleaned);
   if (!match) return null;
   return match[0].replace(/[)\]>"']+$/u, "");
@@ -196,9 +205,7 @@ async function runPi(
   });
 }
 
-async function probe(
-  piPath: string,
-): Promise<GoogleAiUltraCatalog> {
+async function probe(piPath: string): Promise<GoogleAiUltraCatalog> {
   const auth = await runPi(
     piPath,
     [

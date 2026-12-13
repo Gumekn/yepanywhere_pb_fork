@@ -14,13 +14,14 @@ import type { PiGoogleUltraLoginState } from "@yep-anywhere/shared";
 import { getLogger } from "../../logging/logger.js";
 import { findPiCliPath } from "../cli-detection.js";
 import { googleSplitProxyEnv } from "./agy-network.js";
-import { piProvider } from "./pi.js";
 import {
   invalidateGoogleAiUltraCache,
   loadGoogleAiUltraCatalog,
   normalizePiGoogleUltraCallback,
   parsePiGoogleUltraLoginUrl,
+  stripAnsiEscapes,
 } from "./pi-google-ultra.js";
+import { piProvider } from "./pi.js";
 
 const URL_TIMEOUT_MS = 30_000;
 const CODE_TIMEOUT_MS = 15 * 60_000;
@@ -109,19 +110,17 @@ export async function spawnPiGoogleUltraLogin(
 }
 
 async function loginEnv(): Promise<NodeJS.ProcessEnv> {
-  const env: NodeJS.ProcessEnv = {
+  // Always store the credential where a terminal `pi` on this host reads it.
+  const { PI_CODING_AGENT_DIR: _agentDir, ...env }: NodeJS.ProcessEnv = {
     ...process.env,
     PI_SKIP_VERSION_CHECK: "1",
     ...(await googleSplitProxyEnv()),
   };
-  // Always store the credential where a terminal `pi` on this host reads it.
-  delete env.PI_CODING_AGENT_DIR;
   return env;
 }
 
 function loginErrorText(output: string): string {
-  const lines = output
-    .replace(/\u001b\[[0-9;]*[A-Za-z]/gu, "")
+  const lines = stripAnsiEscapes(output)
     .split(/\r?\n/u)
     .map((line) => line.trim())
     .filter((line) => line && !line.includes("accounts.google.com"));
@@ -325,7 +324,10 @@ export class PiGoogleUltraLoginService {
     });
     if (code !== 0) throw new Error("pi auth logout failed");
     this.onSignedIn();
-    log.info({ event: "pi_google_ultra_logout" }, "Pi Google AI Ultra signed out");
+    log.info(
+      { event: "pi_google_ultra_logout" },
+      "Pi Google AI Ultra signed out",
+    );
   }
 
   private async onExit(login: ActiveLogin, code: number | null): Promise<void> {
