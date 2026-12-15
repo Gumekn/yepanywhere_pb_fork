@@ -15,7 +15,7 @@ vi.mock("../../hooks/useMobileShellChannel", async (importOriginal) => ({
   >()),
   useMobileShellChannel: () => ({
     isMobileShell: mocks.mobile,
-    nodeOrigin: "http://39.104.66.49:5750",
+    nodeOrigin: "http://8.137.212.122:5750",
     setNode: mocks.setNode,
   }),
 }));

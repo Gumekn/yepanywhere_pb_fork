@@ -20,8 +20,9 @@
   // (43.226.60.75 -> 39.106.200.1 -> 39.106.189.88), so retired public
   // endpoints go into DEPRECATED_DEFAULT_TCP_ORIGINS instead of lingering as
   // separate, permanently unreachable nodes. When a non-default node moves
-  // (home: 47.95.254.240 -> 39.104.66.49), RELOCATED_TCP_ORIGINS carries saved
-  // values to the same machine's new endpoint instead of the default node.
+  // (home: 47.95.254.240 -> 39.104.66.49 -> 8.137.212.122),
+  // RELOCATED_TCP_ORIGINS carries saved values to the same machine's new
+  // endpoint instead of the default node.
   var TCP_NODES = [
     {
       alias: "mini",
@@ -30,8 +31,8 @@
     },
     {
       alias: "home",
-      label: "39.104.66.49:5750",
-      origin: "http://39.104.66.49:5750"
+      label: "8.137.212.122:5750",
+      origin: "http://8.137.212.122:5750"
     }
   ];
   var DEFAULT_TCP_ORIGIN = TCP_NODES[0].origin;
@@ -40,6 +41,7 @@
     for (var index = 0; index < TCP_NODES.length; index += 1) {
       origins.push(TCP_NODES[index].origin);
     }
+    origins.push("https://air.yueyuan.uk");
     origins.push("https://39.106.189.88:12345");
     return origins;
   })();
@@ -50,7 +52,8 @@
     "http://39.106.200.1:18022"
   ];
   var RELOCATED_TCP_ORIGINS = {
-    "http://47.95.254.240:5750": "http://39.104.66.49:5750"
+    "http://47.95.254.240:5750": "http://8.137.212.122:5750",
+    "http://39.104.66.49:5750": "http://8.137.212.122:5750"
   };
   var NODE_HISTORY_LIMIT = 8;
   var TARGET_CHANGE_PATH = "/yep/projects";
@@ -105,7 +108,7 @@
       connectionFailed: "Could not verify Yep Anywhere at {target}",
       connectionFailedHint:
         "The server may be offline or the address may have changed. Update the address or retry.",
-      invalidNode: "Enter a server as host:port or http(s)://host:port",
+      invalidNode: "Enter a server as host:port or https://host[:port]",
       ready: "Ready",
       connecting: "Connecting",
       failed: "Timed out",
@@ -150,7 +153,7 @@
       stillConnecting: "仍在连接 {target}",
       connectionFailed: "无法确认 {target} 上的 Yep Anywhere 已就绪",
       connectionFailedHint: "服务器可能已离线或地址已变化，请修改地址或重试。",
-      invalidNode: "请输入 host:端口 或 http(s)://host:端口",
+      invalidNode: "请输入 host:端口 或 https://域名[:端口]",
       ready: "已连接",
       connecting: "连接中",
       failed: "连接超时",
@@ -349,14 +352,18 @@
     var trimmed = value.trim().replace(/\s+/g, "");
     if (!trimmed) return null;
 
-    var candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)
-      ? trimmed
-      : "http://" + trimmed;
+    var hasExplicitProtocol = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
+    var candidate = hasExplicitProtocol ? trimmed : "http://" + trimmed;
 
     try {
       var url = new URL(candidate);
       if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-      if (!url.hostname || !url.port) return null;
+      if (!url.hostname) return null;
+      var allowsDefaultHttpsPort =
+        hasExplicitProtocol &&
+        url.protocol === "https:" &&
+        url.hostname.indexOf(".") !== -1;
+      if (!url.port && !allowsDefaultHttpsPort) return null;
 
       var origin = url.protocol + "//" + url.host;
       return {
@@ -783,7 +790,11 @@
         var button = document.createElement("button");
         button.type = "button";
         button.className = "shell-loader__history-button";
-        if (activeTarget && activeTarget.nodeOrigin === node.origin) {
+        if (
+          activeTarget &&
+          (activeTarget.nodeOrigin === node.origin ||
+            activeTarget.origin === node.origin)
+        ) {
           button.className += " is-active";
         }
         button.textContent = getNodeDisplayLabel(node);

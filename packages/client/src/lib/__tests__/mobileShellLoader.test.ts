@@ -116,7 +116,7 @@ describe("APK mobile shell recovery", () => {
     Object.defineProperty(dom.window, "YepNativePush", {
       value: { getNodeNotifications },
     });
-    clickSavedNode(dom, "http://39.104.66.49:5750");
+    clickSavedNode(dom, "http://8.137.212.122:5750");
     const postMessage = vi.spyOn(frame.contentWindow as Window, "postMessage");
     postClientMessage(dom, frame, {
       type: "yep-anywhere:native-push-request",
@@ -144,7 +144,7 @@ describe("APK mobile shell recovery", () => {
       }),
       "*",
     );
-    expect(frame.src).toContain("39.104.66.49:5750");
+    expect(frame.src).toContain("8.137.212.122:5750");
   });
 
   it("migrates the retired persisted endpoint to the current default", () => {
@@ -174,17 +174,49 @@ describe("APK mobile shell recovery", () => {
       storedNode: "http://47.95.254.240:5750",
     });
 
-    expect(frame.src).toBe("http://39.104.66.49:5750/yep/?yep-mobile-shell=1");
+    expect(frame.src).toBe("http://8.137.212.122:5750/yep/?yep-mobile-shell=1");
     expect(
       dom.window.localStorage.getItem("yep-anywhere-mobile-active-node"),
-    ).toBe("http://39.104.66.49:5750");
+    ).toBe("http://8.137.212.122:5750");
     const savedNodes = Array.from(
       dom.window.document.querySelectorAll<HTMLButtonElement>(
         "[data-node-origin]",
       ),
     ).map((button) => button.dataset.nodeOrigin);
-    expect(savedNodes).toContain("http://39.104.66.49:5750");
+    expect(savedNodes).toContain("http://8.137.212.122:5750");
     expect(savedNodes).not.toContain("http://47.95.254.240:5750");
+    expect(savedNodes).not.toContain("http://39.104.66.49:5750");
+  });
+
+  it("relocates the previous 39.104.66.49 home endpoint to 8.137.212.122", () => {
+    const { dom, frame } = mountShell({
+      storedChannel: "tcp",
+      storedNode: "http://39.104.66.49:5750",
+    });
+
+    expect(frame.src).toBe("http://8.137.212.122:5750/yep/?yep-mobile-shell=1");
+    expect(
+      dom.window.localStorage.getItem("yep-anywhere-mobile-active-node"),
+    ).toBe("http://8.137.212.122:5750");
+  });
+
+  it("seeds https://air.yueyuan.uk in saved nodes and loads it directly", () => {
+    const { dom, frame } = mountShell();
+    const savedNodes = Array.from(
+      dom.window.document.querySelectorAll<HTMLButtonElement>(
+        "[data-node-origin]",
+      ),
+    ).map((button) => button.dataset.nodeOrigin);
+    expect(savedNodes).toContain("https://air.yueyuan.uk");
+
+    clickSavedNode(dom, "https://air.yueyuan.uk");
+
+    expect(frame.src).toBe(
+      "https://air.yueyuan.uk/yep/projects?yep-mobile-shell=1",
+    );
+    expect(
+      dom.window.localStorage.getItem("yep-anywhere-mobile-active-node"),
+    ).toBe("https://air.yueyuan.uk");
   });
 
   it("migrates the retired mini endpoint to the current default", () => {
@@ -373,10 +405,10 @@ describe("APK mobile shell recovery", () => {
     frame.src =
       "http://39.106.189.88:18022/yep/projects/old-project/sessions/old-session?branch=old-branch";
 
-    clickSavedNode(dom, "http://39.104.66.49:5750");
+    clickSavedNode(dom, "http://8.137.212.122:5750");
 
     expect(frame.src).toBe(
-      "http://39.104.66.49:5750/yep/projects?yep-mobile-shell=1",
+      "http://8.137.212.122:5750/yep/projects?yep-mobile-shell=1",
     );
   });
 
@@ -388,7 +420,7 @@ describe("APK mobile shell recovery", () => {
         data: {
           type: "yep-anywhere:mobile-shell-set-channel",
           channel: "tcp",
-          node: "http://39.104.66.49:5750",
+          node: "http://8.137.212.122:5750",
           path: "/yep/new-session?projectId=old-project",
         },
         source: frame.contentWindow,
@@ -396,7 +428,7 @@ describe("APK mobile shell recovery", () => {
     );
 
     expect(frame.src).toBe(
-      "http://39.104.66.49:5750/yep/projects?yep-mobile-shell=1",
+      "http://8.137.212.122:5750/yep/projects?yep-mobile-shell=1",
     );
   });
 

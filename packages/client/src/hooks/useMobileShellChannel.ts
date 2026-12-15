@@ -24,8 +24,8 @@ export const MOBILE_SHELL_NODES: MobileShellNode[] = [
   },
   {
     alias: "home",
-    label: "39.104.66.49:5750",
-    origin: "http://39.104.66.49:5750",
+    label: "8.137.212.122:5750",
+    origin: "http://8.137.212.122:5750",
   },
 ];
 
