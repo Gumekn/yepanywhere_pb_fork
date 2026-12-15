@@ -9,6 +9,7 @@ const FRESH_CATALOG_PROVIDERS = new Set<ProviderName>([
   "cursor",
   "mcode",
   "agy",
+  "dsh",
 ]);
 
 /**

@@ -58,9 +58,7 @@ export const ALL_PROVIDERS: readonly LiveProviderName[] = [
  * Providers whose sessions Yep only reads. They cannot start, resume or
  * receive messages through Yep; the provider's own UI owns every mutation.
  */
-export const READ_ONLY_PROVIDERS: readonly LiveProviderName[] = [
-  "dsh",
-] as const;
+export const READ_ONLY_PROVIDERS: readonly LiveProviderName[] = [] as const;
 
 export function isReadOnlyProvider(
   provider: string | null | undefined,

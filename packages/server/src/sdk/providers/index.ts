@@ -77,6 +77,10 @@ export {
 import { agyProvider } from "./agy.js";
 export { AgyProvider, agyProvider, type AgyProviderConfig } from "./agy.js";
 
+// DeepSeek Harness provider (uses `dsh --profile sdk --patch` with Yep bridge)
+import { dshProvider } from "./dsh.js";
+export { DshProvider, dshProvider, type DshProviderConfig } from "./dsh.js";
+
 /**
  * Get all active provider instances exposed by the provider catalog.
  *
@@ -94,6 +98,7 @@ export function getAllProviders(): AgentProvider[] {
     cursorProvider,
     mcodeProvider,
     agyProvider,
+    dshProvider,
   ];
 }
 
@@ -124,6 +129,8 @@ export function getProvider(name: ProviderName | string): AgentProvider | null {
       return mcodeProvider;
     case "agy":
       return agyProvider;
+    case "dsh":
+      return dshProvider;
     default:
       return null;
   }

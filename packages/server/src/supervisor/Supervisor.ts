@@ -249,6 +249,7 @@ function newSessionIdWait(providerName: string): {
     case "cursor":
     case "mcode":
     case "agy":
+    case "dsh":
       return { timeoutMs: CURSOR_SESSION_ID_TIMEOUT_MS, strict: true };
     case "pi":
       return { timeoutMs: PI_SESSION_ID_TIMEOUT_MS, strict: true };
@@ -919,7 +920,9 @@ export class Supervisor {
     // preserve the source session, so the supervisor must re-key the process
     // onto the fork's native id once the provider reports it.
     const isCrossSessionEditFork =
-      (activeProvider.name === "pi" || activeProvider.name === "agy") &&
+      (activeProvider.name === "pi" ||
+        activeProvider.name === "agy" ||
+        activeProvider.name === "dsh") &&
       Boolean(resumeSessionId && modelSettings?.resumeSessionAt);
     const isCodexFork =
       activeProvider.name === "codex" &&
@@ -930,7 +933,8 @@ export class Supervisor {
       activeProvider.name === "codex" ||
       activeProvider.name === "cursor" ||
       activeProvider.name === "mcode" ||
-      activeProvider.name === "agy";
+      activeProvider.name === "agy" ||
+      activeProvider.name === "dsh";
 
     // A known Codex ID does not mean thread/resume succeeded. Wait for init
     // on ordinary resumes too, so writer-lock failures reach the HTTP caller

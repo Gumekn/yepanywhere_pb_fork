@@ -15,13 +15,10 @@ const ALL_HARNESS_IDS: readonly HarnessId[] = [
 export function createHarnessUpdateRoutes(options: {
   service: HarnessUpdateService;
   enabledProviders?: string[];
-  dshEnabled?: boolean;
 }): Hono {
   const routes = new Hono();
   const enabled = (id: HarnessId) =>
-    (id === "dsh"
-      ? options.dshEnabled === true
-      : isProviderEnabled(id, options.enabledProviders)) ||
+    isProviderEnabled(id, options.enabledProviders) ||
     (id === "codex" &&
       isProviderEnabled("codex-oss", options.enabledProviders));
 

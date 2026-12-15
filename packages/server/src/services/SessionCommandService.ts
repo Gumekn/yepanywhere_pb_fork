@@ -1,7 +1,6 @@
 import {
   type SideConversationRequest,
   type SideConversationResponse,
-  isReadOnlyProvider,
   parseSideConversationCommand,
 } from "@yep-anywhere/shared";
 import {
@@ -341,10 +340,6 @@ function commandFailure(
   return { ok: false, status, body: { error, ...details } };
 }
 
-/**
- * Read-only providers (DeepSeek Harness) are displayed by Yep, but their own
- * UI owns every mutation, so Yep never starts or resumes them.
- */
 /** Providers whose resident process hosts side conversations. */
 function providerHasSideConversation(provider: string | undefined): boolean {
   return provider === "pi" || provider === "codex" || provider === "agy";
@@ -353,14 +348,6 @@ function providerHasSideConversation(provider: string | undefined): boolean {
 /** How long a freshly restored parent may take to accept side controls. */
 const SIDE_RESTORE_READY_TIMEOUT_MS = 5_000;
 const SIDE_RESTORE_READY_POLL_MS = 150;
-
-function readOnlyProviderFailure(): SessionCommandResult<never> {
-  return commandFailure(
-    "This session is read-only in Yep. Continue it in the provider's own UI.",
-    409,
-    { code: "read_only_provider" },
-  );
-}
 
 function isQueuedResponse(
   result: RuntimeSessionStartResponse,
@@ -527,7 +514,12 @@ function resolveCodexModelProviderForStart(
 function supportsResumeSessionAt(
   provider: ProviderName | string | undefined,
 ): boolean {
-  return provider === "claude" || provider === "pi" || provider === "agy";
+  return (
+    provider === "claude" ||
+    provider === "pi" ||
+    provider === "agy" ||
+    provider === "dsh"
+  );
 }
 
 function resolveCodexResumeSource(
@@ -1194,20 +1186,19 @@ export class SessionCommandService {
         body.provider ??
         project.provider;
     }
-    if (isReadOnlyProvider(providerName)) {
-      return readOnlyProviderFailure();
-    }
     if (
       controlAfterResume &&
       (sideRestore
         ? !providerHasSideConversation(providerName)
-        : providerName !== (piCompaction ? "pi" : "codex"))
+        : piCompaction
+          ? providerName !== "pi" && providerName !== "dsh"
+          : providerName !== "codex")
     ) {
       return commandFailure(
         sideRestore
           ? "Side chat is not available for this session's provider"
           : piCompaction
-            ? "Only Pi sessions can use Pi compaction"
+            ? "Only Pi and dsh sessions can use native compaction"
             : "Only Codex sessions can resume for native controls",
         400,
         { code: "unsupported_provider" },
@@ -1416,7 +1407,8 @@ export class SessionCommandService {
       (providerName === "codex" &&
         effectiveCodexForkExcludedTurns !== undefined) ||
       (providerName === "pi" && Boolean(body.resumeSessionAt)) ||
-      (providerName === "agy" && Boolean(body.resumeSessionAt));
+      (providerName === "agy" && Boolean(body.resumeSessionAt)) ||
+      (providerName === "dsh" && Boolean(body.resumeSessionAt));
     const runtimeFailure = await this.validateCursorRuntime(providerName);
     if (runtimeFailure) return runtimeFailure;
     if (providerName === "cursor") {
@@ -1638,7 +1630,10 @@ export class SessionCommandService {
           sessionId,
         );
       }
-      if (providerName === "agy" && body.resumeSessionAt) {
+      if (
+        (providerName === "agy" || providerName === "dsh") &&
+        body.resumeSessionAt
+      ) {
         // agy keeps no fork lineage, and an edited first prompt starts a
         // fresh conversation; Yep's sidecar is the only record of the
         // family and of the exact prompt the fork replaced.
@@ -1834,24 +1829,27 @@ export class SessionCommandService {
     });
   }
 
-  /** Compact an existing Pi session, restoring its resident process if needed. */
+  /** Compact an existing Pi or dsh session, restoring its resident process if needed. */
   async compactPiSession(input: {
     projectId: string;
     sessionId: string;
     customInstructions?: string;
   }): Promise<SessionCommandResult<Record<string, unknown>>> {
-    const providerFailure = this.validateRequestedProvider("pi");
-    if (providerFailure) return providerFailure;
     const existing =
       await this.deps.runtimeController.getProcessSnapshotForSession(
         input.sessionId,
       );
     if (existing) {
-      if (existing.provider !== "pi") {
-        return commandFailure("Only Pi sessions can use Pi compaction", 400);
+      if (existing.provider !== "pi" && existing.provider !== "dsh") {
+        return commandFailure(
+          "Only Pi and dsh sessions can use native compaction",
+          400,
+        );
       }
-      // Pi queues this control between turns, including when a different
-      // client resumed the session while this request was in flight.
+      const providerFailure = this.validateRequestedProvider(existing.provider);
+      if (providerFailure) return providerFailure;
+      // Queue this control between turns, including when a different client
+      // resumed the session while this request was in flight.
       return this.compactPiProcess(
         input.sessionId,
         existing.id,
@@ -1861,7 +1859,7 @@ export class SessionCommandService {
     return this.resume({
       projectId: input.projectId,
       sessionId: input.sessionId,
-      body: { message: "", provider: "pi" },
+      body: { message: "" },
       requireImmediate: true,
       controlAfterResume: {
         control: "pi/compact",
@@ -2637,9 +2635,6 @@ export class SessionCommandService {
       return commandFailure(retiredProviderMessage(provider), 410, {
         code: "provider_retired",
       });
-    }
-    if (isReadOnlyProvider(typeof provider === "string" ? provider : null)) {
-      return readOnlyProviderFailure();
     }
     if (
       typeof provider === "string" &&

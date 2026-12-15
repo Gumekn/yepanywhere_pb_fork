@@ -773,10 +773,9 @@ export class ExternalSessionTracker {
   }
 
   /**
-   * DeepSeek Harness logs change when dsh Web or a dsh CLI runs a turn. Yep
-   * never owns these sessions; the log tail (open turn, pending approval or
-   * question) is the activity evidence, since dsh Web hosts every agent
-   * in-process and the process probe cannot attribute them to a project.
+   * DeepSeek Harness logs change when either a Yep-managed dsh process or an
+   * external dsh CLI/Web instance runs a turn. Owned sessions refresh summary
+   * cache; unowned sessions fall back to log tail activity detection.
    */
   private async handleDshFileChange(event: FileChangeEvent): Promise<void> {
     // relativePath: <encoded-cwd>/<session-id>/<log file>
@@ -787,6 +786,26 @@ export class ExternalSessionTracker {
     const record = await readDshSessionRecord(sessionDir);
     if (!record) return;
     const sessionId = record.sessionId;
+
+    const process = this.supervisor.getProcessForSession(sessionId);
+    const runtimeProcess = process
+      ? null
+      : await this.getRuntimeProcess?.(sessionId);
+    this.recordRuntimeOwnership(sessionId, runtimeProcess);
+
+    if (process || runtimeProcess) {
+      this.removeExternal(sessionId);
+      if (this.getSessionSummary) {
+        const getSessionSummary = this.getSessionSummary;
+        const projectId = process?.projectId ?? runtimeProcess?.projectId;
+        if (!projectId) return;
+        this.sessionParser.enqueue(sessionId, () =>
+          getSessionSummary(sessionId, projectId),
+        );
+      }
+      return;
+    }
+
     if (this.isInAbortGracePeriod(sessionId)) return;
 
     const activity = await readDshLogActivity(record.logPath);

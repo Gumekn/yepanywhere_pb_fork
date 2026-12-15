@@ -577,7 +577,8 @@ function hasExpiredSettledOverlay(entry: Entry): boolean {
   if (
     entry.provider !== "pi" &&
     entry.provider !== "mcode" &&
-    entry.provider !== "agy"
+    entry.provider !== "agy" &&
+    entry.provider !== "dsh"
   ) {
     return false;
   }
@@ -1861,7 +1862,8 @@ export class SessionDisplayService {
       if (
         entry.provider === "pi" ||
         entry.provider === "mcode" ||
-        entry.provider === "agy"
+        entry.provider === "agy" ||
+        entry.provider === "dsh"
       ) {
         // Prose ids differ between live and persisted entries for these
         // providers; stable tool ids stream while source reads reconcile prose.
@@ -2164,7 +2166,8 @@ export class SessionDisplayService {
     const proseFromFile =
       page.provider === "pi" ||
       page.provider === "mcode" ||
-      page.provider === "agy";
+      page.provider === "agy" ||
+      page.provider === "dsh";
     if (proseFromFile) {
       restored = claimLivePrompts(entry, restored);
       dropUnclaimedPrompts(entry, page.activity);

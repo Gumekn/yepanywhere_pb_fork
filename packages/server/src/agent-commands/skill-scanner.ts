@@ -21,7 +21,13 @@ import { PI_AGENT_DIR } from "../sessions/pi-files.js";
  * The provider's live list stays authoritative: it also applies enablement
  * config and plugin/package skills, which this scan does not.
  */
-export type SkillScanProvider = "codex" | "pi" | "mcode" | "cursor" | "agy";
+export type SkillScanProvider =
+  | "codex"
+  | "pi"
+  | "mcode"
+  | "cursor"
+  | "agy"
+  | "dsh";
 
 export interface ScannedSkill extends AgentSkill {
   /** `SKILL.md` mtime in epoch ms, used to spot skills added after a cached report. */
@@ -146,6 +152,15 @@ export async function skillRootsFor(
         user(".cursor", "skills-cursor"),
         user(".claude", "skills"),
         user(".codex", "skills"),
+        user(".agents", "skills"),
+      ];
+    case "dsh":
+      return [
+        ...nearestFirst.flatMap((dir) => [
+          { path: join(dir, ".dsh", "skills") },
+          { path: join(dir, ".agents", "skills") },
+        ]),
+        user(".dsh", "skills"),
         user(".agents", "skills"),
       ];
   }

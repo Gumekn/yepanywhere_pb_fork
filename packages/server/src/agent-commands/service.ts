@@ -26,6 +26,7 @@ export const SKILL_COMMAND_PREFIX: Partial<Record<string, string>> = {
   mcode: "",
   cursor: "",
   agy: "",
+  dsh: "",
 };
 
 /** Antigravity CLI's own `/` commands (kept distinct if a skill shares a name). */
@@ -125,6 +126,7 @@ export class AgentCommandService {
       case "mcode":
       case "cursor":
       case "agy":
+      case "dsh":
         return this.listSlashProvider(provider, cwd, sources, () =>
           this.readAcpCacheEntry(provider, cwd),
         );
@@ -180,7 +182,7 @@ export class AgentCommandService {
   }
 
   private async listSlashProvider(
-    provider: "pi" | "mcode" | "cursor" | "agy",
+    provider: "pi" | "mcode" | "cursor" | "agy" | "dsh",
     cwd: string,
     sources: AgentCommandSources,
     readCache: () => Promise<{
@@ -230,7 +232,7 @@ export class AgentCommandService {
    * scanned skills modified after `reportedUpdatedAt`.
    */
   private async reconcileReportedSkills(
-    provider: "pi" | "mcode" | "cursor" | "agy",
+    provider: "pi" | "mcode" | "cursor" | "agy" | "dsh",
     commands: SlashCommand[],
     cwd: string,
     reportedUpdatedAt?: string,

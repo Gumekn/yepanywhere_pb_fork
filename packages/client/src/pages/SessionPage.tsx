@@ -1,7 +1,4 @@
-import {
-  isReadOnlyProvider,
-  parseSideConversationCommand,
-} from "@yep-anywhere/shared";
+import { parseSideConversationCommand } from "@yep-anywhere/shared";
 import type {
   ProviderName,
   SessionDisplayPage,
@@ -23,7 +20,6 @@ import { GoalModal } from "../components/GoalModal";
 import { PinIcon } from "../components/PinIcon";
 import { ProcessInfoModal } from "../components/ProcessInfoModal";
 import { ProviderPinBadge } from "../components/ProviderPinBadge";
-import { ReadOnlySessionBar } from "../components/ReadOnlySessionBar";
 import { RemoteProjectIcon } from "../components/RemoteProjectIcon";
 import { SessionInspector } from "../components/SessionInspector";
 import { SessionMenu, type SessionMenuProps } from "../components/SessionMenu";
@@ -408,14 +404,13 @@ function SessionPageContent({
     if (
       effectiveProvider !== "pi" &&
       effectiveProvider !== "mcode" &&
-      effectiveProvider !== "agy"
+      effectiveProvider !== "agy" &&
+      effectiveProvider !== "dsh"
     )
       return;
     clearAwaitingTurnMessages();
   }, [clearAwaitingTurnMessages, effectiveProvider, processState]);
   const approvalAgentName = getApprovalAgentName(effectiveProvider);
-  // dsh sessions are displayed read-only; the embedded dsh page owns input.
-  const isReadOnlySession = isReadOnlyProvider(effectiveProvider);
   useEffect(() => {
     if (effectiveProvider !== "cursor" || !session?.id) return;
     void api
@@ -1258,7 +1253,7 @@ function SessionPageContent({
 
   /** `/model` opens the composer picker; the choice applies on next send. */
   const openModelSwitch = (): boolean => {
-    if (isReadOnlySession || !effectiveProvider) {
+    if (!effectiveProvider) {
       showToast(t("slashCommandNeedsSession", { command: "model" }), "error");
       return false;
     }
@@ -1903,7 +1898,7 @@ function SessionPageContent({
 
   const modelPicker = useMemo<SessionModelPickerProps | undefined>(
     () =>
-      isReadOnlySession || !effectiveProvider
+      !effectiveProvider
         ? undefined
         : {
             provider: effectiveProvider,
@@ -1918,7 +1913,6 @@ function SessionPageContent({
           },
     [
       effectiveProvider,
-      isReadOnlySession,
       isRestoringEdit,
       modelPickerOpen,
       navState?.initialModel,
@@ -2459,7 +2453,7 @@ function SessionPageContent({
       await requestCodexCompaction();
       return;
     }
-    if (effectiveProvider === "pi") {
+    if (effectiveProvider === "pi" || effectiveProvider === "dsh") {
       requestPiCompaction();
       return;
     }
@@ -2606,18 +2600,24 @@ function SessionPageContent({
         },
         onTerminate: handleTerminate,
         onCompact:
-          (session?.provider === "pi" && status.owner !== "external") ||
+          ((session?.provider === "pi" || session?.provider === "dsh") &&
+            status.owner !== "external") ||
           (session?.provider === "codex" &&
             status.owner === "self" &&
             status.processId)
             ? handleCompact
             : undefined,
         onGoal:
-          session?.provider === "codex" &&
-          status.owner !== "external" &&
-          !isReadOnlySession
+          session?.provider === "codex" && status.owner !== "external"
             ? () => void openCodexGoal()
-            : undefined,
+            : session?.provider === "dsh" &&
+                status.owner === "self" &&
+                status.processId
+              ? () => {
+                  setGoalInitialObjective("");
+                  setShowGoalModal(true);
+                }
+              : undefined,
         sharingConfigured,
         onShare: handleShare,
       }
@@ -2842,7 +2842,7 @@ function SessionPageContent({
           />
         )}
 
-        {status.owner === "external" && !isReadOnlySession && (
+        {status.owner === "external" && (
           <div className="external-session-warning">
             {t("sessionExternalWarning")}
           </div>
@@ -2919,71 +2919,62 @@ function SessionPageContent({
           onCloseSideConversation={side.close}
           sideConversationBusy={side.busy}
         />
-        {isReadOnlySession ? (
-          <ReadOnlySessionBar
-            sessionId={actualSessionId ?? sessionId}
-            basePath={basePath}
-            status={status}
-            processState={processState}
-          />
-        ) : (
-          <SessionComposer
-            sessionConnectionStatus={sessionConnectionStatus}
-            pendingInputRequest={pendingInputRequest}
-            actualSessionId={actualSessionId}
-            sessionId={sessionId}
-            projectId={projectId}
-            isAskUserQuestion={isAskUserQuestion}
-            isPersistedInputRequest={isPersistedInputRequest}
-            hasSideConversation={hasSideConversation}
-            sideVisible={sideVisible}
-            openSideConversation={openSideConversation}
-            approvalAgentName={approvalAgentName}
-            provider={effectiveProvider}
-            approvalCollapsed={approvalCollapsed}
-            setApprovalCollapsed={setApprovalCollapsed}
-            permissionMode={permissionMode}
-            setPermissionMode={setPermissionMode}
-            holdModeEnabled={holdModeEnabled}
-            isHeld={isHeld}
-            setHold={setHold}
-            supportsPermissionMode={supportsPermissionMode}
-            permissionModes={permissionModes}
-            supportsThinkingToggle={supportsThinkingToggle}
-            contextUsage={session?.contextUsage}
-            status={status}
-            processState={processState}
-            onAbort={abortTurn}
-            turnHealth={turnHealth}
-            retryActionLink={retryActionLink}
-            isRestoringEdit={isRestoringEdit}
-            onCancelEdit={handleCancelEdit}
-            historyRewritePending={historyRewritePending}
-            onSend={sendMessage}
-            onQueue={queueMessage}
-            editRewindActive={Boolean(editRewind)}
-            attachments={attachments}
-            onAttach={uploads.attach}
-            onAttachExisting={uploads.attachExisting}
-            onRemoveAttachment={(id) => uploads.remove([id])}
-            onRestoreAttachment={uploads.restoreFile}
-            attachmentOrder={uploads.orderRef.current}
-            uploadProgress={uploads.uploadProgress}
-            commandButtons={commandButtons}
-            onCommandMenuOpen={refreshCommandListing}
-            onCustomCommand={handleCustomCommand}
-            modelPicker={modelPicker}
-            onDraftControlsReady={handleDraftControlsReady}
-            onQuestionSubmit={handleQuestionSubmit}
-            onDeny={handleDeny}
-            onApprove={handleApprove}
-            onApproveAcceptEdits={handleApproveAcceptEdits}
-            onApproveForSession={handleApproveForSession}
-            onApproveStrictAutoReview={handleApproveStrictAutoReview}
-            onApproveAlways={handleApproveAlways}
-            onDenyWithFeedback={handleDenyWithFeedback}
-          />
-        )}
+        <SessionComposer
+          sessionConnectionStatus={sessionConnectionStatus}
+          pendingInputRequest={pendingInputRequest}
+          actualSessionId={actualSessionId}
+          sessionId={sessionId}
+          projectId={projectId}
+          isAskUserQuestion={isAskUserQuestion}
+          isPersistedInputRequest={isPersistedInputRequest}
+          hasSideConversation={hasSideConversation}
+          sideVisible={sideVisible}
+          openSideConversation={openSideConversation}
+          approvalAgentName={approvalAgentName}
+          provider={effectiveProvider}
+          approvalCollapsed={approvalCollapsed}
+          setApprovalCollapsed={setApprovalCollapsed}
+          permissionMode={permissionMode}
+          setPermissionMode={setPermissionMode}
+          holdModeEnabled={holdModeEnabled}
+          isHeld={isHeld}
+          setHold={setHold}
+          supportsPermissionMode={supportsPermissionMode}
+          permissionModes={permissionModes}
+          supportsThinkingToggle={supportsThinkingToggle}
+          contextUsage={session?.contextUsage}
+          status={status}
+          processState={processState}
+          onAbort={abortTurn}
+          turnHealth={turnHealth}
+          retryActionLink={retryActionLink}
+          isRestoringEdit={isRestoringEdit}
+          onCancelEdit={handleCancelEdit}
+          historyRewritePending={historyRewritePending}
+          onSend={sendMessage}
+          onQueue={queueMessage}
+          editRewindActive={Boolean(editRewind)}
+          attachments={attachments}
+          onAttach={uploads.attach}
+          onAttachExisting={uploads.attachExisting}
+          onRemoveAttachment={(id) => uploads.remove([id])}
+          onRestoreAttachment={uploads.restoreFile}
+          attachmentOrder={uploads.orderRef.current}
+          uploadProgress={uploads.uploadProgress}
+          commandButtons={commandButtons}
+          onCommandMenuOpen={refreshCommandListing}
+          onCustomCommand={handleCustomCommand}
+          modelPicker={modelPicker}
+          onDraftControlsReady={handleDraftControlsReady}
+          onQuestionSubmit={handleQuestionSubmit}
+          onDeny={handleDeny}
+          onApprove={handleApprove}
+          onApproveAcceptEdits={handleApproveAcceptEdits}
+          onApproveForSession={handleApproveForSession}
+          onApproveStrictAutoReview={handleApproveStrictAutoReview}
+          onApproveAlways={handleApproveAlways}
+          onDenyWithFeedback={handleDenyWithFeedback}
+        />
       </div>
       <SideConversationPanel
         side={side}

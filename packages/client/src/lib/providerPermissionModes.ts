@@ -22,6 +22,8 @@ const FALLBACK_PERMISSION_MODES: Partial<
   mcode: ["default", "plan", "auto", "bypassPermissions"],
   // Antigravity: native execution modes plus Yep-approved full access.
   agy: ["default", "acceptEdits", "auto", "plan", "bypassPermissions"],
+  // DeepSeek Harness: native sandbox/approval presets plus plan mode.
+  dsh: ["default", "acceptEdits", "plan", "bypassPermissions"],
 };
 
 const PROVIDER_DEFAULT_PERMISSION_MODES: Partial<
@@ -30,6 +32,7 @@ const PROVIDER_DEFAULT_PERMISSION_MODES: Partial<
   cursor: "default",
   mcode: "default",
   agy: "default",
+  dsh: "default",
 };
 
 export function getProviderPermissionModes(

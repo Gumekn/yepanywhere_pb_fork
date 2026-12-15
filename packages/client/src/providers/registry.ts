@@ -21,14 +21,13 @@ const activeProviders: Record<string, Provider> = {
   cursor: new CursorProvider(),
   mcode: new McodeProvider(),
   agy: new AgyProvider(),
+  dsh: new DshProvider(),
 };
 
 const providers: Record<string, Provider> = {
   // Retain Claude capabilities for rendering historical sessions, but keep the
   // retired SSH channel out of settings and new-session provider discovery.
   claude: new ClaudeProvider(),
-  // Read-only: rendered from ~/.dsh, never offered for new sessions.
-  dsh: new DshProvider(),
   ...activeProviders,
 };
 

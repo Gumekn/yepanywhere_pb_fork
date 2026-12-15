@@ -547,7 +547,9 @@ export function NewSessionForm({
   // off + named-effort picker (see server mcode-models.ts); Antigravity maps
   // its per-model thinking level onto the same picker (agy-models.ts).
   const usesNamedEffortReasoning =
-    selectedProvider === "mcode" || selectedProvider === "agy";
+    selectedProvider === "mcode" ||
+    selectedProvider === "agy" ||
+    selectedProvider === "dsh";
   const namedReasoningEfforts = useMemo(
     () =>
       usesNamedEffortReasoning
@@ -1505,7 +1507,11 @@ export function NewSessionForm({
       : selectedModelForRequest;
 
   useEffect(() => {
-    if (selectedProvider !== "mcode" && selectedProvider !== "agy") {
+    if (
+      selectedProvider !== "mcode" &&
+      selectedProvider !== "agy" &&
+      selectedProvider !== "dsh"
+    ) {
       setFreshCatalog(null);
       return;
     }
@@ -2013,7 +2019,8 @@ export function NewSessionForm({
     selectedProvider === "codex" ||
     selectedProvider === "pi" ||
     selectedProvider === "mcode" ||
-    selectedProvider === "agy"
+    selectedProvider === "agy" ||
+    selectedProvider === "dsh"
       ? (savedProviderDefaults?.reasoningEffort ?? undefined) ===
         selectedReasoningEffort
       : true;

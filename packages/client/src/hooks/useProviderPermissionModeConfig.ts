@@ -75,6 +75,27 @@ export function useProviderPermissionModeConfig(
     };
   }
 
+  if (provider === "dsh") {
+    return {
+      labels: {
+        ...genericLabels,
+        default: t("modeDshDefaultLabel"),
+        acceptEdits: t("modeDshAcceptEditsLabel"),
+        plan: t("modeDshPlanLabel"),
+        bypassPermissions: t("modeDshFullAccessLabel"),
+      },
+      descriptions: {
+        ...genericDescriptions,
+        default: t("modeDshDefaultDescription"),
+        acceptEdits: t("modeDshAcceptEditsDescription"),
+        plan: t("modeDshPlanDescription"),
+        bypassPermissions: t("modeDshFullAccessDescription"),
+      },
+      title: t("newSessionDshPermissionTitle"),
+      description: t("newSessionDshPermissionDescription"),
+    };
+  }
+
   if (provider === "cursor") {
     return {
       labels: {

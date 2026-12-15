@@ -274,6 +274,7 @@ const PROBED_PROVIDERS = [
   "agy",
   "cursor",
   "mcode",
+  "dsh",
 ] as const satisfies readonly FileChangeEvent["provider"][];
 
 function commandMatchesAnyProvider(command: string): boolean {
@@ -328,6 +329,12 @@ export function commandMatchesProvider(
       );
     case "mcode":
       return /(?:^|[/\s])mcode(?:\s|$)/.test(normalized);
+    case "dsh":
+      return (
+        /(?:^|[/\s])dsh(?:\s|$)/.test(normalized) &&
+        !normalized.includes("yep-bridge.patch.yml") &&
+        !/(?:^|[/\s])dsh\s+(?:--version|-v|--help|-h|--dump-)/.test(normalized)
+      );
     default:
       return false;
   }

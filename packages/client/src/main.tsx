@@ -97,9 +97,6 @@ const TerminalPage = lazy(() =>
     default: module.TerminalPage,
   })),
 );
-const DshPage = lazy(() =>
-  import("./pages/DshPage").then((module) => ({ default: module.DshPage })),
-);
 const CurlPage = lazy(() =>
   import("./pages/CurlPage").then((module) => ({ default: module.CurlPage })),
 );
@@ -211,7 +208,6 @@ const appRoot = (
                     element={<LegacyDeviceRedirect />}
                   />
                   <Route path="/terminal" element={<TerminalPage />} />
-                  <Route path="/dsh" element={<DshPage />} />
                   <Route
                     path="/terminal/:terminalId"
                     element={<TerminalPage />}

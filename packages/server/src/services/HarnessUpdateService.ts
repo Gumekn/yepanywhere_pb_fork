@@ -142,7 +142,6 @@ export class HarnessUpdateService {
       blockedReason: installation.blockedReason ?? (busy ? "busy" : undefined),
       error: installation.error ?? latest?.error,
       job: job ? { ...job } : undefined,
-      ...(id === "dsh" ? { webRunning: busy } : {}),
     };
   }
 

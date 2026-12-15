@@ -5,10 +5,11 @@ import type {
 } from "../types";
 
 /**
- * Client-side provider for read-only DeepSeek Harness sessions.
+ * Client-side provider for DeepSeek Harness (`dsh`).
  *
- * Yep lists and displays sessions from `~/.dsh`; continuing a conversation
- * happens in the embedded dsh Web UI, which owns every mutation.
+ * Driven natively via Yep's Cordis bridge plugin (`dsh --profile sdk --patch`),
+ * supporting streaming responses, mid-turn steering, approvals, structured
+ * user questions, plan mode, compaction, goals, and edit-fork branching.
  */
 export class DshProvider implements Provider {
   readonly id = "dsh";
@@ -21,11 +22,8 @@ export class DshProvider implements Provider {
 
   readonly metadata: ProviderMetadata = {
     description:
-      "DeepSeek Harness sessions, shown read-only. Open the embedded dsh page to continue a conversation.",
-    limitations: [
-      "Read-only in Yep: messages are sent from the dsh page",
-      "Subagent transcripts are not linked yet",
-    ],
+      "DeepSeek Harness CLI with native streaming, approvals, plan mode, goals, and compaction.",
+    limitations: ["Subagent transcripts are not linked separately yet"],
     website: "https://github.com/deepseek-ai/deepseek-harness",
     cliName: "dsh",
   };

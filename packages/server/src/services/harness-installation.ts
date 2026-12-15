@@ -8,10 +8,10 @@ import type {
   HarnessUpdateBlockReason,
   HarnessUpdateManager,
 } from "@yep-anywhere/shared";
-import { findDshCliPath } from "../dsh/cli.js";
 import { findCodexCliPath, findPiCliPath } from "../sdk/cli-detection.js";
 import { findAgyPath } from "../sdk/providers/agy.js";
 import { findCursorAgentPath } from "../sdk/providers/cursor-cli.js";
+import { findDshCliPath } from "../sdk/providers/dsh-cli.js";
 import { findMcodePath } from "../sdk/providers/mcode.js";
 
 export const HARNESS_PACKAGES: Partial<Record<HarnessId, string>> = {
@@ -186,7 +186,7 @@ async function resolveManagedWrapperTarget(
   wrapperPath: string,
   resolvedWrapper: string,
 ): Promise<WrapperTarget | null> {
-  if (id !== "codex" && id !== "mcode") return null;
+  if (id !== "codex" && id !== "mcode" && id !== "dsh") return null;
   const content = await readSmallTextFile(resolvedWrapper);
   if (!content) return null;
 

@@ -11,6 +11,7 @@ const PROSE_FROM_SESSION_FILE: ReadonlySet<string> = new Set([
   "pi",
   "mcode",
   "agy",
+  "dsh",
 ]);
 
 export type PendingPromptStatusKey = "sessionInsertWaiting";

@@ -804,7 +804,7 @@ describe("SessionCommandService runtime boundary", () => {
     }
   });
 
-  it("refuses to resume read-only dsh sessions", async () => {
+  it("resumes native dsh sessions through the runtime controller", async () => {
     const projectPath = mkdtempSync(join(tmpdir(), "session-command-dsh-"));
     try {
       const projectId = encodeProjectId(projectPath);
@@ -819,7 +819,13 @@ describe("SessionCommandService runtime boundary", () => {
         lastActivity: null,
         provider: "dsh" as const,
       } satisfies Project;
-      const resumeSession = vi.fn(async () => processSnapshot());
+      const resumeSession = vi.fn(async () =>
+        processSnapshot({
+          sessionId: "session-dsh",
+          projectPath,
+          provider: "dsh",
+        }),
+      );
       const dshReader = {
         getSessionSummary: vi.fn(async (sessionId: string) => ({
           id: sessionId,
@@ -844,25 +850,13 @@ describe("SessionCommandService runtime boundary", () => {
         sessionInteractionService: interactionService(),
       });
 
-      await expect(
-        service.resume({
-          projectId,
-          sessionId: "session-dsh",
-          body: { message: "continue" },
-        }),
-      ).resolves.toMatchObject({
-        ok: false,
-        status: 409,
-        body: { code: "read_only_provider" },
+      const res = await service.resume({
+        projectId,
+        sessionId: "session-dsh",
+        body: { message: "continue" },
       });
-      await expect(
-        service.create({ projectId, body: { provider: "dsh" } }),
-      ).resolves.toMatchObject({
-        ok: false,
-        status: 409,
-        body: { code: "read_only_provider" },
-      });
-      expect(resumeSession).not.toHaveBeenCalled();
+      expect(res.ok).toBe(true);
+      expect(resumeSession).toHaveBeenCalledOnce();
     } finally {
       rmSync(projectPath, { recursive: true, force: true });
     }

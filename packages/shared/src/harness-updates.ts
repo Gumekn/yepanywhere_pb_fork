@@ -38,6 +38,4 @@ export interface HarnessUpdateInfo {
   blockedReason?: HarnessUpdateBlockReason;
   error?: string;
   job?: HarnessUpdateJob;
-  /** DSH Web must be explicitly stopped before changing its installation. */
-  webRunning?: boolean;
 }

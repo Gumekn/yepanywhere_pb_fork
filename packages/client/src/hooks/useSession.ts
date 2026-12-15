@@ -275,7 +275,10 @@ export function shouldRefreshSettledAuthoritativeSnapshot(
   expectedSessionId: string,
 ): boolean {
   return (
-    (provider === "pi" || provider === "mcode" || provider === "agy") &&
+    (provider === "pi" ||
+      provider === "mcode" ||
+      provider === "agy" ||
+      provider === "dsh") &&
     owner === "self" &&
     processState === "idle" &&
     eventSessionId === expectedSessionId
@@ -289,7 +292,12 @@ export function shouldRefreshSettledAuthoritativeSnapshot(
 function hasUncorrelatedPersistedIds(
   provider: Session["provider"] | undefined,
 ): boolean {
-  return provider === "pi" || provider === "mcode" || provider === "agy";
+  return (
+    provider === "pi" ||
+    provider === "mcode" ||
+    provider === "agy" ||
+    provider === "dsh"
+  );
 }
 
 /**
@@ -338,7 +346,10 @@ export function shouldDeferUncorrelatedPersistedSync(
   processState: ProcessState | undefined,
 ): boolean {
   return (
-    (provider === "pi" || provider === "mcode" || provider === "agy") &&
+    (provider === "pi" ||
+      provider === "mcode" ||
+      provider === "agy" ||
+      provider === "dsh") &&
     owner === "self" &&
     processState !== "idle"
   );
@@ -806,7 +817,12 @@ export function useSession(
   const scheduleAuthoritativeSnapshotRefresh = useCallback(() => {
     if (preferDisplayHistory) return;
     const provider = session?.provider;
-    if (provider !== "pi" && provider !== "mcode" && provider !== "agy") {
+    if (
+      provider !== "pi" &&
+      provider !== "mcode" &&
+      provider !== "agy" &&
+      provider !== "dsh"
+    ) {
       return;
     }
 
@@ -1130,7 +1146,8 @@ export function useSession(
         if (
           (session?.provider === "pi" ||
             session?.provider === "mcode" ||
-            session?.provider === "agy") &&
+            session?.provider === "agy" ||
+            session?.provider === "dsh") &&
           processState === "idle"
         ) {
           scheduleAuthoritativeSnapshotRefresh();
@@ -1939,7 +1956,8 @@ export function useSession(
         } else if (
           connectedProvider === "pi" ||
           connectedProvider === "mcode" ||
-          connectedProvider === "agy"
+          connectedProvider === "agy" ||
+          connectedProvider === "dsh"
         ) {
           scheduleAuthoritativeSnapshotRefresh();
         } else if (!(isFirstConnectedEvent && isCodexProvider)) {

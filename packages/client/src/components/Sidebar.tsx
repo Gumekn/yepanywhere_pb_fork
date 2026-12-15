@@ -1129,13 +1129,6 @@ export function Sidebar({
                   basePath={basePath}
                 />
                 <SidebarNavItem
-                  to="/dsh"
-                  icon={SidebarIcons.dsh}
-                  label={t("sidebarDsh")}
-                  onClick={onNavigate}
-                  basePath={basePath}
-                />
-                <SidebarNavItem
                   to="/curl"
                   icon={SidebarIcons.curl}
                   label={t("curlTitle")}

@@ -25,7 +25,6 @@ import { getCodexHistoryClient } from "./codex-history/CodexHistoryClient.js";
 import { CodexSessionCatalog } from "./codex-history/CodexSessionCatalog.js";
 import type { SessionTitleGenerationConfig } from "./config.js";
 import { SessionDisplayService } from "./display/SessionDisplayService.js";
-import type { DshWebService } from "./dsh/web-service.js";
 import type { FrontendProxy } from "./frontend/index.js";
 import type {
   SessionContentIndexService,
@@ -240,7 +239,6 @@ export interface AppOptions {
   installId?: string;
   /** Data directory for persistent state (for onboarding state) */
   dataDir?: string;
-  dshWebService?: DshWebService;
   /** NetworkBindingService for runtime binding configuration */
   networkBindingService?: NetworkBindingService;
   /**
@@ -1538,6 +1536,16 @@ export function createApp(options: AppOptions): AppResult {
               reader: agyReaderFactory(project.path),
               sessionDir: AGY_BRAIN_DIR,
             };
+          case "dsh":
+            return {
+              reader:
+                dshReaderFactory?.(project.path) ??
+                new DshSessionReader({
+                  sessionsDir: DSH_SESSIONS_DIR,
+                  projectPath: project.path,
+                }),
+              sessionDir: DSH_SESSIONS_DIR,
+            };
           default:
             return {
               reader: readerFactory(project),
@@ -1711,28 +1719,16 @@ export function createApp(options: AppOptions): AppResult {
     "/api/harness-updates",
     createHarnessUpdateRoutes({
       enabledProviders: options.enabledProviders,
-      dshEnabled: Boolean(options.dshWebService),
       service: new HarnessUpdateService({
         isBusy: async (id) =>
-          id === "dsh"
-            ? ((await options.dshWebService?.isRunning()) ?? true)
-            : (await runtimeController.listProcesses()).some(
-                (process) =>
-                  !process.executor &&
-                  (process.provider === id ||
-                    (id === "codex" && process.provider === "codex-oss")) &&
-                  (process.queueDepth > 0 ||
-                    ["in-turn", "waiting-input", "hold"].includes(
-                      process.state,
-                    )),
-              ),
-        withUpdateLock: async (id, update) => {
-          if (id === "dsh") {
-            if (!options.dshWebService)
-              throw new Error("DSH Web management is unavailable");
-            await options.dshWebService.withUpdateLock(update);
-          } else await update();
-        },
+          (await runtimeController.listProcesses()).some(
+            (process) =>
+              !process.executor &&
+              (process.provider === id ||
+                (id === "codex" && process.provider === "codex-oss")) &&
+              (process.queueDepth > 0 ||
+                ["in-turn", "waiting-input", "hold"].includes(process.state)),
+          ),
         prepareEnv: async (id, executablePath) => {
           if (id !== "agy") return undefined;
           const { AGY_CLI_DISABLE_AUTO_UPDATE: _disabled, ...env } =

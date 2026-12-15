@@ -860,7 +860,12 @@ export function createSessionsRoutes(deps: SessionsDeps): Hono {
     if (provider === "pi") {
       return readPiCommandCache(projectPath).catch(() => null);
     }
-    if (provider === "mcode" || provider === "cursor" || provider === "agy") {
+    if (
+      provider === "mcode" ||
+      provider === "cursor" ||
+      provider === "agy" ||
+      provider === "dsh"
+    ) {
       return readAgentCommandCache(provider, projectPath).catch(() => null);
     }
     return null;

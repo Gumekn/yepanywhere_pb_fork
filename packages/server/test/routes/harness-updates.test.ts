@@ -3,7 +3,7 @@ import { createHarnessUpdateRoutes } from "../../src/routes/harness-updates.js";
 import { HarnessUpdateService } from "../../src/services/HarnessUpdateService.js";
 
 describe("harness update routes", () => {
-  function setup(enabledProviders?: string[], dshEnabled = false) {
+  function setup(enabledProviders?: string[]) {
     const service = new HarnessUpdateService();
     const getInfo = vi
       .spyOn(service, "getInfo")
@@ -45,7 +45,6 @@ describe("harness update routes", () => {
       routes: createHarnessUpdateRoutes({
         service,
         enabledProviders,
-        dshEnabled,
       }),
       getInfo,
       check,
@@ -99,8 +98,8 @@ describe("harness update routes", () => {
     ).toBe(409);
   });
 
-  it("lists DSH as a Web integration independently of provider allowlists", async () => {
-    const { routes, check } = setup(["pi"], true);
+  it("lists DSH when included in provider allowlists", async () => {
+    const { routes, check } = setup(["pi", "dsh"]);
     const response = await routes.request("/");
     expect(
       (await response.json()).harnesses.map((item: { id: string }) => item.id),
@@ -110,7 +109,8 @@ describe("harness update routes", () => {
     ).toBe(200);
     expect(check).toHaveBeenCalledWith("dsh");
     expect(
-      (await setup().routes.request("/dsh/update", { method: "POST" })).status,
+      (await setup(["pi"]).routes.request("/dsh/update", { method: "POST" }))
+        .status,
     ).toBe(404);
   });
 

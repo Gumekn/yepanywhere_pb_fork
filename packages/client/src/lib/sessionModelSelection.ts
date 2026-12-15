@@ -37,6 +37,7 @@ const SESSION_EFFORT_PROVIDERS = new Set<ProviderName>([
   "pi",
   "agy",
   "mcode",
+  "dsh",
 ]);
 
 export function providerUsesSessionEffort(

@@ -29,6 +29,7 @@ const PI_EXTENSION_RESOURCES = [
   "resources/pi-yep-extension.mjs",
   "resources/pi-side-conversation.mjs",
   "resources/pi-file-operations.mjs",
+  "resources/dsh-yep-bridge.mjs",
 ];
 
 // Build into an unpublished sibling first. The currently running 8022 process

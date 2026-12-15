@@ -94,8 +94,8 @@ export interface EditablePromptIdentity {
 
 export function usesNativeEditForkBoundary(
   provider: ProviderName | string | undefined | null,
-): provider is "pi" | "agy" {
-  return provider === "pi" || provider === "agy";
+): provider is "pi" | "agy" | "dsh" {
+  return provider === "pi" || provider === "agy" || provider === "dsh";
 }
 
 export function supportsHistoricalMessageEditing(
@@ -106,7 +106,8 @@ export function supportsHistoricalMessageEditing(
     provider === "claude" ||
     provider === "codex" ||
     provider === "pi" ||
-    provider === "agy"
+    provider === "agy" ||
+    provider === "dsh"
   );
 }
 
