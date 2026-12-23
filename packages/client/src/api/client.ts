@@ -1,5 +1,6 @@
 import type {
   AgentCommandListing,
+  AgySwarmSnapshotResponse,
   ProjectGitFetchResponse,
   SessionDisplayGroupPage,
   SessionDisplayProcessPage,
@@ -54,10 +55,15 @@ import type {
   SessionRetryStatus,
   SessionRuntime,
   SessionSavedFileContent,
+  SessionSourceFileResponse,
   SessionThinkingDetail,
   SessionToolGroupDetailPage,
   SlashCommand,
   ThinkingOption,
+  UploadCatalogEntry,
+  UploadListResponse,
+  UploadSessionListResponse,
+  UploadSource,
   UploadedFile,
   UserQuestionAnswers,
 } from "@yep-anywhere/shared";
@@ -185,6 +191,11 @@ export interface GlobalSessionItem {
   aiTitle?: string;
   isArchived?: boolean;
   isStarred?: boolean;
+  /**
+   * Pinned in the provider's own app (currently Cursor App). Read-only and
+   * separate from Yep's pin (`isStarred`).
+   */
+  isProviderPinned?: boolean;
   /** SSH host alias for remote execution (undefined = local) */
   executor?: string;
   /** Explicit creation owner recorded by Yep metadata. */
@@ -225,6 +236,8 @@ export interface GlobalSessionStats {
   totalCount: number;
   unreadCount: number;
   starredCount: number;
+  /** Sessions pinned in the provider's own app (e.g. Cursor App). */
+  providerPinnedCount?: number;
   archivedCount: number;
   /** Counts per provider (non-archived only) */
   providerCounts: Partial<Record<ProviderName, number>>;
@@ -378,6 +391,18 @@ export interface GenerateSessionTitleResponse {
 
 export interface ApiError extends Error {
   status: number;
+  /** Lockout bucket that rejected the login/pairing attempt. */
+  tier?: "soft" | "hard" | "global";
+  /** Seconds until a 429 lockout expires. */
+  retryAfterSec?: number;
+  /** Full length of the lockout rule that applied, in seconds. */
+  lockoutSec?: number;
+  /** Failed attempts still allowed before the next lockout (401 responses). */
+  attemptsRemaining?: number;
+  /** Lockout length the next failure would trigger, in seconds. */
+  nextLockoutSec?: number;
+  /** Tier the next failure would trigger. */
+  nextTier?: "soft" | "hard";
   code?: string;
   absolutePath?: string;
   path?: string;
@@ -409,6 +434,13 @@ export interface SessionOptions {
   executor?: string;
   /** Ephemeral provider-native input. Never persist this in message drafts. */
   codexInputs?: CodexStructuredUserInput[];
+  /**
+   * `model` comes from the composer's model picker. Lets the server move a
+   * Codex session to another model source and switches a running process.
+   */
+  modelSwitch?: boolean;
+  /** `reasoningEffort` comes from the composer's model picker. */
+  effortSwitch?: boolean;
 }
 
 export type CodexStructuredUserInput =
@@ -417,7 +449,32 @@ export type CodexStructuredUserInput =
 
 export type { UploadedFile } from "@yep-anywhere/shared";
 
+export interface UploadListParams {
+  projectId?: string;
+  source?: UploadSource;
+  q?: string;
+  limit?: number;
+  cursor?: string | null;
+}
+
+function uploadListQuery(
+  params: UploadListParams & { sessionId?: string },
+): string {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== "") {
+      query.set(key, String(value));
+    }
+  }
+  return query.toString();
+}
+
 import { API_BASE } from "../lib/apiPath";
+import {
+  authSessionHeaders,
+  setAuthSessionToken,
+  shouldUseTokenTransport,
+} from "../lib/authSessionToken";
 
 /**
  * Desktop auth token read from URL query parameter (?desktop_token=...).
@@ -454,12 +511,35 @@ export interface AuthStatus {
   setupRequired: boolean;
   /** Whether auth is bypassed by --auth-disable flag (for recovery) */
   disabledByEnv: boolean;
-  /** Path to auth.json file (for recovery instructions) */
-  authFilePath: string;
+  /** Path to auth.json file (only returned when authenticated or auth is off) */
+  authFilePath?: string;
   /** Whether the server has a desktop auth token (Tauri app) */
   hasDesktopToken: boolean;
   /** Whether unauthenticated localhost access is allowed */
   localhostOpen: boolean;
+  /** Whether one-time QR/link device pairing is supported */
+  pairingSupported?: boolean;
+  /** Whether the request arrived over HTTPS */
+  isSecureTransport?: boolean;
+}
+
+export interface AuthSessionInfo {
+  id: string;
+  createdAt: string;
+  lastActiveAt: string;
+  expiresAt: string;
+  maxExpiresAt: string;
+  userAgent?: string;
+  deviceLabel?: string;
+  authMethod: "password" | "pairing";
+  isCurrent: boolean;
+}
+
+export interface PairingTokenResponse {
+  token: string;
+  expiresAt: string;
+  ttlSeconds: number;
+  loginPath: string;
 }
 
 export interface CodexUsageWindow {
@@ -600,6 +680,7 @@ export async function fetchResponse(
   if (desktopAuthToken) {
     headers["X-Desktop-Token"] = desktopAuthToken;
   }
+  Object.assign(headers, authSessionHeaders());
 
   const res = await fetch(`${API_BASE}${path}`, {
     ...options,
@@ -628,6 +709,12 @@ export async function fetchResponse(
           path?: unknown;
           details?: unknown;
           runtime?: unknown;
+          tier?: unknown;
+          retryAfterSec?: unknown;
+          lockoutSec?: unknown;
+          attemptsRemaining?: unknown;
+          nextLockoutSec?: unknown;
+          nextTier?: unknown;
         }
       | undefined;
     try {
@@ -653,6 +740,28 @@ export async function fetchResponse(
     if (errorBody?.details !== undefined) error.details = errorBody.details;
     if (errorBody?.runtime !== undefined) {
       error.runtime = errorBody.runtime as SessionRuntime;
+    }
+    if (
+      errorBody?.tier === "soft" ||
+      errorBody?.tier === "hard" ||
+      errorBody?.tier === "global"
+    ) {
+      error.tier = errorBody.tier;
+    }
+    if (errorBody?.nextTier === "soft" || errorBody?.nextTier === "hard") {
+      error.nextTier = errorBody.nextTier;
+    }
+    if (typeof errorBody?.retryAfterSec === "number") {
+      error.retryAfterSec = errorBody.retryAfterSec;
+    }
+    if (typeof errorBody?.lockoutSec === "number") {
+      error.lockoutSec = errorBody.lockoutSec;
+    }
+    if (typeof errorBody?.attemptsRemaining === "number") {
+      error.attemptsRemaining = errorBody.attemptsRemaining;
+    }
+    if (typeof errorBody?.nextLockoutSec === "number") {
+      error.nextLockoutSec = errorBody.nextLockoutSec;
     }
     if (setupRequired) error.setupRequired = true;
     throw error;
@@ -870,6 +979,7 @@ async function fetchBlob(
   if (desktopAuthToken) {
     headers["X-Desktop-Token"] = desktopAuthToken;
   }
+  Object.assign(headers, authSessionHeaders());
 
   const res = await fetch(`${API_BASE}${path}`, {
     credentials: "include",
@@ -919,6 +1029,7 @@ async function uploadReportForm<T>(
   if (desktopAuthToken) {
     headers["X-Desktop-Token"] = desktopAuthToken;
   }
+  Object.assign(headers, authSessionHeaders());
 
   const formData = new FormData();
   formData.append("file", file);
@@ -980,6 +1091,7 @@ async function loadReportImageFile(
   if (desktopAuthToken) {
     headers["X-Desktop-Token"] = desktopAuthToken;
   }
+  Object.assign(headers, authSessionHeaders());
   const response = await fetch(url, {
     credentials: "include",
     headers,
@@ -991,13 +1103,40 @@ async function loadReportImageFile(
   return response.blob();
 }
 
+/**
+ * Create a session (password login, pairing, initial setup). Framed clients
+ * cannot keep the HttpOnly cookie, so they ask for the token in the response
+ * and present it as a bearer token from then on (see `authSessionToken`).
+ */
+async function establishAuthSession(
+  path: string,
+  body: Record<string, unknown>,
+): Promise<{ success: boolean }> {
+  const tokenTransport = shouldUseTokenTransport();
+  const result = await fetchJSON<{ success: boolean; sessionToken?: string }>(
+    path,
+    {
+      method: "POST",
+      body: JSON.stringify(tokenTransport ? { ...body, tokenTransport } : body),
+    },
+  );
+  if (tokenTransport) {
+    setAuthSessionToken(result.sessionToken ?? null);
+  }
+  return { success: result.success };
+}
+
 export const api = {
   sideConversation: (
     sessionId: string,
     request: import("@yep-anywhere/shared").SideConversationRequest,
+    /** Lets the server restore an inactive parent process on create. */
+    projectId?: string,
   ) =>
     fetchJSON<import("@yep-anywhere/shared").SideConversationResponse>(
-      `/sessions/${encodeURIComponent(sessionId)}/side-conversation`,
+      `/sessions/${encodeURIComponent(sessionId)}/side-conversation${
+        projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""
+      }`,
       { method: "POST", body: JSON.stringify(request) },
     ),
   // Version API
@@ -1012,6 +1151,73 @@ export const api = {
         ? "/providers/cursor/account?fresh=1"
         : "/providers/cursor/account",
     ),
+
+  // Antigravity CLI sign-in on the Yep host (`agy acp --login`).
+  getAgyAccount: (options?: { fresh?: boolean }) =>
+    fetchJSON<import("@yep-anywhere/shared").AgyAccountResponse>(
+      options?.fresh
+        ? "/providers/agy/account?fresh=1"
+        : "/providers/agy/account",
+    ),
+  // Quota from agy's read-only `/usage` + `/credits` (no agent turn).
+  getAgyUsage: (options?: { fresh?: boolean }) =>
+    fetchJSON<import("@yep-anywhere/shared").AgyUsageResponse>(
+      options?.fresh ? "/providers/agy/usage?fresh=1" : "/providers/agy/usage",
+    ),
+  startAgyLogin: () =>
+    fetchJSON<{
+      login: import("@yep-anywhere/shared").AgyLoginState | null;
+      error: string | null;
+    }>("/providers/agy/login", { method: "POST" }),
+  getAgyLogin: () =>
+    fetchJSON<{ login: import("@yep-anywhere/shared").AgyLoginState | null }>(
+      "/providers/agy/login",
+    ),
+  submitAgyLoginCode: (code: string) =>
+    fetchJSON<{
+      login: import("@yep-anywhere/shared").AgyLoginState | null;
+      error: string | null;
+    }>("/providers/agy/login/code", {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    }),
+  cancelAgyLogin: () =>
+    fetchJSON<{ ok: boolean }>("/providers/agy/login", { method: "DELETE" }),
+  logoutAgy: () =>
+    fetchJSON<{ ok: boolean }>("/providers/agy/logout", { method: "POST" }),
+
+  // Pi Google AI Ultra sign-in (`pi auth login google-ai-ultra` on the host).
+  getPiGoogleUltraAccount: (options?: { fresh?: boolean }) =>
+    fetchJSON<import("@yep-anywhere/shared").PiGoogleUltraAccountResponse>(
+      options?.fresh
+        ? "/providers/pi/google-ultra/account?fresh=1"
+        : "/providers/pi/google-ultra/account",
+    ),
+  startPiGoogleUltraLogin: () =>
+    fetchJSON<{
+      login: import("@yep-anywhere/shared").PiGoogleUltraLoginState | null;
+      error: string | null;
+    }>("/providers/pi/google-ultra/login", { method: "POST" }),
+  getPiGoogleUltraLogin: () =>
+    fetchJSON<{
+      login: import("@yep-anywhere/shared").PiGoogleUltraLoginState | null;
+    }>("/providers/pi/google-ultra/login"),
+  submitPiGoogleUltraCallback: (callback: string) =>
+    fetchJSON<{
+      login: import("@yep-anywhere/shared").PiGoogleUltraLoginState | null;
+      error: string | null;
+    }>("/providers/pi/google-ultra/login/callback", {
+      method: "POST",
+      body: JSON.stringify({ callback }),
+    }),
+  cancelPiGoogleUltraLogin: () =>
+    fetchJSON<{ ok: boolean }>("/providers/pi/google-ultra/login", {
+      method: "DELETE",
+    }),
+  logoutPiGoogleUltra: () =>
+    fetchJSON<{ ok: boolean }>("/providers/pi/google-ultra/logout", {
+      method: "POST",
+    }),
 
   getCodexUsage: (options?: { fresh?: boolean }) =>
     fetchJSON<CodexUsageResponse>(
@@ -1161,15 +1367,6 @@ export const api = {
     ),
 
   // Provider API
-  launchDshWeb: () =>
-    fetchJSON<{ url: string }>("/dsh/launch", { method: "POST" }),
-
-  stopDshWeb: () =>
-    fetchJSON<{ stopped: true }>("/dsh/stop", {
-      method: "POST",
-      body: JSON.stringify({ confirm: true }),
-    }),
-
   getHarnessUpdates: () =>
     fetchJSON<{ harnesses: HarnessUpdateInfo[] }>("/harness-updates"),
 
@@ -1179,9 +1376,21 @@ export const api = {
       { method: "POST" },
     ),
 
+  checkAllHarnessUpdates: () =>
+    fetchJSON<{ harnesses: HarnessUpdateInfo[] }>(
+      "/harness-updates/check-all",
+      { method: "POST" },
+    ),
+
   updateHarness: (id: HarnessId) =>
     fetchJSON<{ job: HarnessUpdateJob }>(
       `/harness-updates/${encodeURIComponent(id)}/update`,
+      { method: "POST" },
+    ),
+
+  updateAllHarnesses: () =>
+    fetchJSON<{ started: HarnessId[]; jobs: Record<string, HarnessUpdateJob> }>(
+      "/harness-updates/update-all",
       { method: "POST" },
     ),
 
@@ -1210,8 +1419,15 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  warmCursorSession: (body: { model?: string }) =>
+  warmCursorSession: (body: { projectId: string; model?: string }) =>
     fetchJSON<{ ok: true }>("/providers/cursor/warm", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  warmAgySession: (body: { projectId: string }) =>
+    fetchJSON<{ ok: true }>("/providers/agy/warm", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -1546,6 +1762,17 @@ export const api = {
     }>(`/projects/${projectId}/sessions/${sessionId}/metadata`),
 
   /**
+   * Absolute provider file backing this session, resolved on demand.
+   *
+   * Lives outside the session payload so the session list never pays a
+   * filesystem stat per row; "copy session info" is the only consumer.
+   */
+  getSessionSourceFile: (projectId: string, sessionId: string) =>
+    fetchJSON<SessionSourceFileResponse>(
+      `/projects/${projectId}/sessions/${encodeURIComponent(sessionId)}/source-file`,
+    ),
+
+  /**
    * Get a structured context-window breakdown for a session.
    * Returns the SDK's live breakdown if a Process is active, otherwise a
    * coarse JSONL-based estimate. Use `response.source` to tell them apart.
@@ -1583,6 +1810,27 @@ export const api = {
     fetchJSON<{ mappings: AgentMapping[] }>(
       `/projects/${projectId}/sessions/${sessionId}/agents`,
     ),
+
+  /**
+   * Read the native Antigravity Swarm roster, live worker states, and board messages.
+   */
+  getSessionSwarm: (
+    projectId: string,
+    sessionId: string,
+    options?: { sinceSeq?: number; limit?: number },
+  ) => {
+    const params = new URLSearchParams();
+    if (options?.sinceSeq !== undefined) {
+      params.set("sinceSeq", String(options.sinceSeq));
+    }
+    if (options?.limit !== undefined) {
+      params.set("limit", String(options.limit));
+    }
+    const qs = params.toString();
+    return fetchJSON<AgySwarmSnapshotResponse>(
+      `/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/swarm${qs ? `?${qs}` : ""}`,
+    );
+  },
 
   startSession: (
     projectId: string,
@@ -1682,6 +1930,8 @@ export const api = {
           llmGatewayConfig: options?.llmGatewayConfig,
           executor: options?.executor,
           codexInputs: options?.codexInputs,
+          modelSwitch: options?.modelSwitch || undefined,
+          effortSwitch: options?.effortSwitch || undefined,
           attachments,
           tempId,
           resumeSessionAt,
@@ -1761,6 +2011,11 @@ export const api = {
     deferred?: boolean,
     codexInputs?: CodexStructuredUserInput[],
     interruptBeforeSend?: boolean,
+    /**
+     * Composer model choice for this turn (`reasoningEffort` above carries its
+     * effort). Omitted keeps whatever the running process uses.
+     */
+    modelChoice?: { model?: string; effortSwitch?: boolean },
   ) =>
     fetchJSON<{
       queued: boolean;
@@ -1779,6 +2034,14 @@ export const api = {
         deferred,
         codexInputs,
         interruptBeforeSend,
+        ...(modelChoice
+          ? {
+              ...(modelChoice.model
+                ? { model: modelChoice.model, modelSwitch: true }
+                : {}),
+              ...(modelChoice.effortSwitch ? { effortSwitch: true } : {}),
+            }
+          : {}),
       }),
     }),
 
@@ -1979,6 +2242,27 @@ export const api = {
 
   getArchivedSessions: () =>
     fetchJSON<ArchiveSessionsResponse>("/archive/sessions"),
+
+  /** Files stored for sessions: uploads, Feishu media and generated output. */
+  listUploads: (params: UploadListParams & { sessionId?: string }) =>
+    fetchJSON<UploadListResponse>(`/uploads?${uploadListQuery(params)}`),
+
+  listUploadSessions: (params: UploadListParams) =>
+    fetchJSON<UploadSessionListResponse>(
+      `/uploads/sessions?${uploadListQuery(params)}`,
+    ),
+
+  getUploadEntry: (ref: string) =>
+    fetchJSON<{ entry: UploadCatalogEntry }>(
+      `/uploads/entry?ref=${encodeURIComponent(ref)}`,
+    ),
+
+  /** A file some session sent is only deleted with `confirmed`. */
+  deleteUpload: (ref: string, confirmed: boolean) =>
+    fetchJSON<{ removed: true; entry: UploadCatalogEntry }>("/uploads", {
+      method: "DELETE",
+      body: JSON.stringify({ ref, confirmed }),
+    }),
 
   getArchivedSession: (sessionId: string) =>
     fetchJSON<ArchiveSessionResponse>(
@@ -2363,30 +2647,68 @@ export const api = {
   disableAuth: () =>
     fetchJSON<{ success: boolean }>("/auth/disable", {
       method: "POST",
+    }).then((result) => {
+      setAuthSessionToken(null);
+      return result;
     }),
 
   /** @deprecated Use enableAuth instead */
   setupAccount: (password: string) =>
-    fetchJSON<{ success: boolean }>("/auth/setup", {
-      method: "POST",
-      body: JSON.stringify({ password }),
-    }),
+    establishAuthSession("/auth/setup", { password }),
 
   login: (password: string) =>
-    fetchJSON<{ success: boolean }>("/auth/login", {
-      method: "POST",
-      body: JSON.stringify({ password }),
-    }),
+    establishAuthSession("/auth/login", { password }),
 
-  logout: () =>
-    fetchJSON<{ success: boolean }>("/auth/logout", {
-      method: "POST",
-    }),
+  logout: async () => {
+    try {
+      return await fetchJSON<{ success: boolean }>("/auth/logout", {
+        method: "POST",
+      });
+    } finally {
+      setAuthSessionToken(null);
+    }
+  },
 
   changePassword: (newPassword: string) =>
     fetchJSON<{ success: boolean }>("/auth/change-password", {
       method: "POST",
       body: JSON.stringify({ newPassword }),
+    }),
+
+  listAuthSessions: () =>
+    fetchJSON<{ sessions: AuthSessionInfo[] }>("/auth/sessions"),
+
+  revokeAuthSession: (id: string) =>
+    fetchJSON<{ success: boolean }>(
+      `/auth/sessions/${encodeURIComponent(id)}`,
+      {
+        method: "DELETE",
+      },
+    ),
+
+  logoutAllAuthSessions: (includeCurrent = false) =>
+    fetchJSON<{
+      success: boolean;
+      signedOutCurrent: boolean;
+      revokedCount?: number;
+    }>("/auth/logout-all", {
+      method: "POST",
+      body: JSON.stringify({ includeCurrent }),
+    }).then((result) => {
+      if (result.signedOutCurrent) setAuthSessionToken(null);
+      return result;
+    }),
+
+  createPairingToken: (label?: string) =>
+    fetchJSON<PairingTokenResponse>("/auth/pairing/create", {
+      method: "POST",
+      body: JSON.stringify(label ? { label } : {}),
+    }),
+
+  redeemPairingToken: (token: string, deviceLabel?: string) =>
+    establishAuthSession("/auth/pairing/redeem", {
+      token,
+      ...(deviceLabel ? { deviceLabel } : {}),
     }),
 
   /** Toggle unauthenticated localhost access (desktop token floor bypass) */

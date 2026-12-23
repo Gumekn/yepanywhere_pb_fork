@@ -46,7 +46,7 @@ process.stdin.on("data", (chunk) => {
       forked = true;
       output({ type: "response", id: command.id, command: "fork", success: true, data: { text: "old", cancelled: false } });
     } else if (command.type === "set_model") {
-      output(forked
+      output(forked || process.env.PI_FAKE_ALLOW_SET_MODEL === "1"
         ? { type: "response", id: command.id, command: "set_model", success: true, data: { id: command.modelId } }
         : { type: "response", id: command.id, command: "set_model", success: false, error: "set_model must follow fork" });
     } else if (command.type === "set_thinking_level") {
@@ -411,5 +411,157 @@ describe("PiProvider RPC integration", () => {
         { ui: { confirm } },
       ),
     ).resolves.toEqual(expect.objectContaining({ block: true }));
+  });
+
+  it("lets an explicit model override stale llmGatewayConfig and defers mid-turn switches until the next prompt", async () => {
+    const root = join(tmpdir(), `pi-provider-switch-${randomUUID()}`);
+    const sessionsDir = join(root, "sessions");
+    const projectPath = join(root, "project");
+    const fakePiPath = join(root, "fake-pi.cjs");
+    const agentDir = join(root, "yep-pi-agent");
+    const logPath = join(root, "rpc-log.jsonl");
+    tempDirs.push(root);
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(projectPath, { recursive: true });
+    await writeFile(fakePiPath, FAKE_PI_RPC);
+    await chmod(fakePiPath, 0o755);
+
+    vi.stubEnv("YEP_ANYWHERE_DATA_DIR", join(root, "data"));
+    vi.stubEnv("YEP_LLM_GATEWAY_API_KEY", "test-only-secret");
+    vi.stubEnv("YEP_LLM_GATEWAY_API_BASE", "https://gateway.example/v1");
+    vi.stubEnv("YEP_LLM_GATEWAY_MODELS", "");
+    vi.stubEnv("PI_FAKE_LOG_PATH", logPath);
+    vi.stubEnv("PI_FAKE_ALLOW_SET_MODEL", "1");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            success: true,
+            data: [
+              {
+                id: "test-model",
+                name: "Test Model",
+                context_window: 128_000,
+                supported_endpoint_types: ["chat/completions"],
+              },
+              {
+                id: "second-model",
+                name: "Second Model",
+                context_window: 128_000,
+                supported_endpoint_types: ["chat/completions"],
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      ),
+    );
+
+    let resolveApproval: ((value: { behavior: "allow" }) => void) | undefined;
+    const approval = vi.fn(
+      () =>
+        new Promise<{ behavior: "allow" }>((resolve) => {
+          resolveApproval = resolve;
+        }),
+    );
+
+    const provider = new PiProvider({
+      piPath: fakePiPath,
+      sessionsDir,
+      agentDir,
+      extensionPath: resolve(
+        import.meta.dirname,
+        "../../resources/pi-yep-extension.mjs",
+      ),
+      timeout: 5_000,
+    });
+    const session = await provider.startSession({
+      cwd: projectPath,
+      model: "second-model",
+      initialMessage: { text: "Q1", uuid: "u1" },
+      llmGatewayConfig: {
+        model: "test-model",
+        requestProtocol: "anthropic",
+        limits: { context: 96_000, output: 12_000 },
+      },
+      thinking: { type: "adaptive" },
+      reasoningEffort: "high",
+      onToolApproval: approval,
+    });
+    const iter = session.iterator as AsyncIterableIterator<
+      Record<string, unknown>
+    >;
+
+    const init = await nextMessage(iter);
+    expect(init).toMatchObject({
+      type: "system",
+      subtype: "init",
+      model: "second-model",
+    });
+
+    // Wait until turn 1 reaches the tool approval gate (actively in-turn).
+    // Note `nextMessage` blocks inside `onToolApproval`, so start pulling the
+    // turn asynchronously while waiting for `resolveApproval`.
+    const drainTurn = async () => {
+      for (;;) {
+        const msg = await nextMessage(iter);
+        if (msg.type === "result") break;
+      }
+    };
+    const turn1Done = drainTurn();
+    await vi.waitFor(() => {
+      expect(resolveApproval).toBeDefined();
+    });
+
+    // Request a switch mid-turn: must NOT send set_model/set_thinking_level yet.
+    await session.setModel?.("test-model");
+    await session.setReasoningEffort?.("low");
+    const commandsMidTurn = (await readFile(logPath, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((entry) => entry.kind === "command")
+      .map((entry) => entry.command as Record<string, unknown>);
+    expect(commandsMidTurn.filter((c) => c.type === "set_model")).toHaveLength(
+      1,
+    );
+    expect(
+      commandsMidTurn.filter((c) => c.type === "set_thinking_level"),
+    ).toHaveLength(1);
+
+    // Finish turn 1, then send turn 2.
+    resolveApproval?.({ behavior: "allow" });
+    await turn1Done;
+
+    resolveApproval = undefined;
+    session.queue.push({ text: "Q2", uuid: "u2" });
+    const turn2Done = drainTurn();
+    await vi.waitFor(() => {
+      expect(resolveApproval).toBeDefined();
+    });
+    resolveApproval?.({ behavior: "allow" });
+    await turn2Done;
+    await iter.return?.();
+
+    const commandsAfter = (await readFile(logPath, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((entry) => entry.kind === "command")
+      .map((entry) => entry.command as Record<string, unknown>);
+    const secondPromptIdx = commandsAfter.findIndex(
+      (c) => c.type === "prompt" && c.message === "Q2",
+    );
+    const secondSetModelIdx = commandsAfter.findLastIndex(
+      (c) => c.type === "set_model" && c.modelId === "test-model",
+    );
+    const secondThinkingIdx = commandsAfter.findLastIndex(
+      (c) => c.type === "set_thinking_level" && c.level === "low",
+    );
+    expect(secondSetModelIdx).toBeGreaterThan(0);
+    expect(secondSetModelIdx).toBeLessThan(secondPromptIdx);
+    expect(secondThinkingIdx).toBeGreaterThan(secondSetModelIdx);
+    expect(secondThinkingIdx).toBeLessThan(secondPromptIdx);
   });
 });

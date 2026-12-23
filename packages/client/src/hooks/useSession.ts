@@ -73,9 +73,14 @@ export function buildAgentMappingLoadPlan(
   provider: Session["provider"] | undefined,
   sessionId: string,
 ): AgentMappingLoadPlan | null {
-  const tasks = findAgentTasks(messages).filter(
-    (task) => task.resultCount === 0,
-  );
+  const allTasks = findAgentTasks(messages);
+  // Antigravity's `invoke_subagent` (mapped to `Task`) returns a launch receipt
+  // immediately (`resultCount > 0`) while the child conversation runs
+  // asynchronously without a Claude-style `toolUseResult.agentId` envelope.
+  const tasks =
+    provider === "agy"
+      ? allTasks
+      : allTasks.filter((task) => task.resultCount === 0);
   if (tasks.length === 0) return null;
 
   return {
@@ -275,7 +280,10 @@ export function shouldRefreshSettledAuthoritativeSnapshot(
   expectedSessionId: string,
 ): boolean {
   return (
-    (provider === "pi" || provider === "mcode") &&
+    (provider === "pi" ||
+      provider === "mcode" ||
+      provider === "agy" ||
+      provider === "dsh") &&
     owner === "self" &&
     processState === "idle" &&
     eventSessionId === expectedSessionId
@@ -289,7 +297,12 @@ export function shouldRefreshSettledAuthoritativeSnapshot(
 function hasUncorrelatedPersistedIds(
   provider: Session["provider"] | undefined,
 ): boolean {
-  return provider === "pi" || provider === "mcode";
+  return (
+    provider === "pi" ||
+    provider === "mcode" ||
+    provider === "agy" ||
+    provider === "dsh"
+  );
 }
 
 /**
@@ -338,7 +351,10 @@ export function shouldDeferUncorrelatedPersistedSync(
   processState: ProcessState | undefined,
 ): boolean {
   return (
-    (provider === "pi" || provider === "mcode") &&
+    (provider === "pi" ||
+      provider === "mcode" ||
+      provider === "agy" ||
+      provider === "dsh") &&
     owner === "self" &&
     processState !== "idle"
   );
@@ -352,6 +368,7 @@ export function shouldRefreshFullPersistedSession(
     provider === "codex-oss" ||
     provider === "pi" ||
     provider === "mcode" ||
+    provider === "agy" ||
     provider === "dsh"
   );
 }
@@ -787,6 +804,7 @@ export function useSession(
     addPendingMessage,
     removePendingMessage,
     updatePendingMessage,
+    clearAwaitingTurnMessages,
   } = usePendingMessages(acceptedPrompts, deferredMessages);
 
   const processStateRef = useRef(processState);
@@ -804,7 +822,12 @@ export function useSession(
   const scheduleAuthoritativeSnapshotRefresh = useCallback(() => {
     if (preferDisplayHistory) return;
     const provider = session?.provider;
-    if (provider !== "pi" && provider !== "mcode") {
+    if (
+      provider !== "pi" &&
+      provider !== "mcode" &&
+      provider !== "agy" &&
+      provider !== "dsh"
+    ) {
       return;
     }
 
@@ -1126,7 +1149,10 @@ export function useSession(
           signalHistoryRewriteSync();
         }
         if (
-          (session?.provider === "pi" || session?.provider === "mcode") &&
+          (session?.provider === "pi" ||
+            session?.provider === "mcode" ||
+            session?.provider === "agy" ||
+            session?.provider === "dsh") &&
           processState === "idle"
         ) {
           scheduleAuthoritativeSnapshotRefresh();
@@ -1563,7 +1589,14 @@ export function useSession(
             void fetchSessionMetadata().catch(() => {});
         } else if (
           activity &&
-          ["completed", "interrupted", "failed"].includes(activity.state ?? "")
+          // Background work runs outside the turn: the prompt is free.
+          [
+            "background",
+            "completed",
+            "interrupted",
+            "failed",
+            "incomplete",
+          ].includes(activity.state ?? "")
         )
           setProcessState("idle");
         return;
@@ -1927,7 +1960,9 @@ export function useSession(
           // authoritative replacement.
         } else if (
           connectedProvider === "pi" ||
-          connectedProvider === "mcode"
+          connectedProvider === "mcode" ||
+          connectedProvider === "agy" ||
+          connectedProvider === "dsh"
         ) {
           scheduleAuthoritativeSnapshotRefresh();
         } else if (!(isFirstConnectedEvent && isCodexProvider)) {
@@ -2119,22 +2154,15 @@ export function useSession(
         ? sessionWatchConnected
         : false;
 
-  // Allow external model update (e.g., after /model command switches mid-session)
+  // Allow external model update (e.g., after the composer picker applies)
   const setSessionModel = useCallback(
     (model?: string, reasoningEffort?: string | null) => {
-      setSession((prev) =>
-        prev
-          ? {
-              ...prev,
-              model,
-              ...(reasoningEffort !== undefined && {
-                reasoningEffort: reasoningEffort ?? undefined,
-              }),
-            }
-          : prev,
-      );
+      updateSessionConfiguration({
+        ...(model ? { model } : {}),
+        ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+      });
     },
-    [setSession],
+    [updateSessionConfiguration],
   );
 
   return {
@@ -2177,6 +2205,7 @@ export function useSession(
     addPendingMessage, // Add to pending queue, returns tempId
     removePendingMessage, // Remove from pending by tempId
     updatePendingMessage, // Update pending message fields (e.g. status)
+    clearAwaitingTurnMessages, // Release insert bubbles after the turn settles
     deferredMessages, // Messages queued server-side waiting for agent turn to end
     slashCommands, // Available slash commands from init message
     slashCommandDetails, // Same commands with description/source

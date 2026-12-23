@@ -1,4 +1,3 @@
-import { stat } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { SideConversationRequestSchema } from "@yep-anywhere/shared";
 import {
@@ -64,6 +63,7 @@ import {
 import { getLogger } from "../logging/logger.js";
 import type { SessionMetadataService } from "../metadata/index.js";
 import type { NotificationService } from "../notifications/index.js";
+import type { AgySessionScanner } from "../projects/agy-scanner.js";
 import type { CodexSessionScanner } from "../projects/codex-scanner.js";
 import type { CursorSessionScanner } from "../projects/cursor-scanner.js";
 import type { DshSessionScanner } from "../projects/dsh-scanner.js";
@@ -94,6 +94,7 @@ import {
   ManualSessionTitleError,
   type SessionTitleService,
 } from "../services/SessionTitleService.js";
+import type { AgySessionReader } from "../sessions/agy-reader.js";
 import { CodexSessionReader } from "../sessions/codex-reader.js";
 import type { DshSessionReader } from "../sessions/dsh-reader.js";
 import { cloneClaudeSession, cloneCodexSession } from "../sessions/fork.js";
@@ -119,12 +120,21 @@ import {
   findSessionSummaryAcrossProviders,
   resolveSessionSources,
 } from "../sessions/provider-resolution.js";
-import { locateSession } from "../sessions/session-locator.js";
+import { resolveSessionLifecycle } from "../sessions/session-lifecycle.js";
+import {
+  isLocatableSessionId,
+  locateSession,
+} from "../sessions/session-locator.js";
 import {
   deriveSessionRuntime,
   pendingInputTypeFromProcess,
   pendingInputTypeFromRequest,
+  presentRuntimeLastTurnStatus,
 } from "../sessions/session-runtime.js";
+import {
+  findOwningRemoteExecutor,
+  resolveSessionSourceFile,
+} from "../sessions/session-source-file.js";
 import type { ISessionReader } from "../sessions/types.js";
 import { isUserPromptMessage } from "../sessions/user-prompt-message.js";
 import type { ExternalSessionTracker } from "../supervisor/ExternalSessionTracker.js";
@@ -208,8 +218,10 @@ export interface SessionsDeps {
   piReaderFactory?: (projectPath: string) => PiSessionReader;
   cursorScanner?: CursorSessionScanner;
   mcodeScanner?: McodeSessionScanner;
+  agyScanner?: AgySessionScanner;
   dshScanner?: DshSessionScanner;
   mcodeReaderFactory?: (projectPath: string) => McodeSessionReader;
+  agyReaderFactory?: (projectPath: string) => AgySessionReader;
   dshReaderFactory?: (projectPath: string) => DshSessionReader;
   /** Server-wide settings service */
   serverSettingsService?: ServerSettingsService;
@@ -648,7 +660,11 @@ async function resolveReaderForSession(
     toProviderResolutionDeps(deps),
     preferredProvider,
   );
-  return resolved?.source.reader ?? deps.readerFactory(project);
+  if (resolved) return resolved.source.reader;
+  if (preferredProvider === "agy" && deps.agyReaderFactory) {
+    return deps.agyReaderFactory(project.path);
+  }
+  return deps.readerFactory(project);
 }
 
 function toProviderResolutionDeps(deps: SessionsDeps): ProviderResolutionDeps {
@@ -664,6 +680,7 @@ function toProviderResolutionDeps(deps: SessionsDeps): ProviderResolutionDeps {
     piSessionsDir: deps.piSessionsDir,
     piReaderFactory: deps.piReaderFactory,
     mcodeReaderFactory: deps.mcodeReaderFactory,
+    agyReaderFactory: deps.agyReaderFactory,
     dshReaderFactory: deps.dshReaderFactory,
   };
 }
@@ -704,34 +721,13 @@ async function resolveArchiveTarget(
   return null;
 }
 
-async function findArchiveSessionFilePath(
+function findArchiveSessionFilePath(
   project: Project,
   reader: ISessionReader,
   sourceSessionDir: string,
   sessionId: string,
 ): Promise<string | null> {
-  const direct = await reader.getSessionFilePath?.(sessionId);
-  if (direct) return direct;
-
-  const dirs = [
-    sourceSessionDir,
-    project.sessionDir,
-    ...(project.mergedSessionDirs ?? []),
-  ];
-  const seen = new Set<string>();
-  for (const dir of dirs) {
-    if (seen.has(dir)) continue;
-    seen.add(dir);
-    const candidate = join(dir, `${sessionId}.jsonl`);
-    try {
-      const stats = await stat(candidate);
-      if (stats.isFile()) return candidate;
-    } catch {
-      // Try next candidate.
-    }
-  }
-
-  return null;
+  return resolveSessionSourceFile(project, reader, sourceSessionDir, sessionId);
 }
 
 function archiveHttpStatus(error: ArchiveError): 400 | 404 | 409 | 500 {
@@ -865,7 +861,12 @@ export function createSessionsRoutes(deps: SessionsDeps): Hono {
     if (provider === "pi") {
       return readPiCommandCache(projectPath).catch(() => null);
     }
-    if (provider === "mcode" || provider === "cursor") {
+    if (
+      provider === "mcode" ||
+      provider === "cursor" ||
+      provider === "agy" ||
+      provider === "dsh"
+    ) {
       return readAgentCommandCache(provider, projectPath).catch(() => null);
     }
     return null;
@@ -900,6 +901,7 @@ export function createSessionsRoutes(deps: SessionsDeps): Hono {
       piSessionsDir: deps.piSessionsDir,
       piReaderFactory: deps.piReaderFactory,
       mcodeReaderFactory: deps.mcodeReaderFactory,
+      agyReaderFactory: deps.agyReaderFactory,
       dshReaderFactory: deps.dshReaderFactory,
     });
   const getCodexReader = (projectPath: string): CodexSessionReader | null =>
@@ -1000,8 +1002,20 @@ export function createSessionsRoutes(deps: SessionsDeps): Hono {
       deps.sessionMetadataService?.getProvider(sessionId),
     getBranchState: getCodexForkBranchState,
     getRuntimeState: async (sessionId) => {
+      // A runtime that cannot be asked is not proof that nothing runs. Say
+      // so instead of reporting the session as unowned.
+      let runtimeUnavailable = false;
       const [process, bridgeView] = await Promise.all([
-        runtimeController.getProcessSnapshotForSession(sessionId),
+        runtimeController
+          .getProcessSnapshotForSession(sessionId)
+          .catch((error: unknown) => {
+            runtimeUnavailable = true;
+            getLogger().warn(
+              { err: error, sessionId },
+              "Runtime state unavailable for session display",
+            );
+            return null;
+          }),
         getBridgeSessionView(deps, sessionId),
       ]);
       const pendingInputRequest = await sessionCommandService.getPendingInput(
@@ -1011,15 +1025,36 @@ export function createSessionsRoutes(deps: SessionsDeps): Hono {
       const externalActive =
         (deps.externalTracker?.isExternal(sessionId) ?? false) ||
         (bridgeView !== null && isActiveBridgeSessionView(bridgeView));
+      const lifecycle = resolveSessionLifecycle({
+        process,
+        pendingInput: pendingInputRequest !== null,
+        externalActive,
+        externalActivity:
+          bridgeView?.activity ??
+          deps.externalTracker?.getExternalActivity?.(sessionId),
+        runtimeUnavailable,
+      });
       return {
         provider: process?.provider ?? bridgeView?.session.provider,
         projectId: process?.projectId ?? bridgeView?.session.projectId,
-        toolsMayBeActive:
-          process?.state === "in-turn" ||
-          process?.state === "waiting-input" ||
-          pendingInputRequest !== null ||
-          externalActive,
+        owner: lifecycle.runtime.ownership.owner,
+        toolsMayBeActive: lifecycle.toolsMayBeActive,
         pendingInputRequest,
+        ...(process
+          ? {
+              processState: process.state,
+              hasPendingBackgroundWork:
+                lifecycle.runtime.hasPendingBackgroundWork === true,
+              ...(lifecycle.runtime.backgroundWork &&
+              lifecycle.runtime.backgroundWork.length > 0
+                ? { backgroundWork: lifecycle.runtime.backgroundWork }
+                : {}),
+              ...(process.lastTurnOutcome
+                ? { lastTurnOutcome: process.lastTurnOutcome }
+                : {}),
+            }
+          : {}),
+        ...(runtimeUnavailable ? { runtimeUnavailable } : {}),
       };
     },
   });
@@ -1079,6 +1114,56 @@ export function createSessionsRoutes(deps: SessionsDeps): Hono {
     });
   });
 
+  // GET /api/projects/:projectId/sessions/:sessionId/source-file - Physical
+  // provider file backing this session.
+  //
+  // "Copy session info" hands a session to an agent on another machine. A bare
+  // id plus a UI link is not openable there, and the client cannot derive the
+  // path: each provider has its own layout, and only the owning reader knows
+  // it. Resolved on demand so session lists never pay a filesystem stat per row.
+  routes.get(
+    "/projects/:projectId/sessions/:sessionId/source-file",
+    async (c) => {
+      const projectId = c.req.param("projectId");
+      if (!isUrlProjectId(projectId)) {
+        return c.json({ error: "Invalid project ID format" }, 400);
+      }
+      const requestedSessionId = c.req.param("sessionId");
+      if (!isLocatableSessionId(requestedSessionId)) {
+        return c.json({ error: "Invalid session id" }, 400);
+      }
+      const project = await deps.scanner.getOrCreateProject(projectId);
+      if (!project) {
+        return c.json({ error: "Project not found" }, 404);
+      }
+      // Mirrors the detail route: a page can still carry a provider's
+      // temporary bootstrap id after it was swapped for the durable one.
+      const sessionId =
+        deps.sessionMetadataService?.getCanonicalSessionId?.(
+          requestedSessionId,
+        ) ?? requestedSessionId;
+
+      const reader = await resolveReaderForSession(deps, project, sessionId);
+      const path = await resolveSessionSourceFile(
+        project,
+        reader,
+        project.sessionDir,
+        sessionId,
+      );
+      const executor = path
+        ? findOwningRemoteExecutor(
+            path,
+            deps.serverSettingsService?.getSetting("remoteExecutors"),
+          )
+        : undefined;
+
+      return c.json({
+        path,
+        ...(executor && { remoteHost: executor.host }),
+      });
+    },
+  );
+
   // GET /api/projects/:projectId/agent-commands?provider=&sessionId= -
   // Commands and skills for the composer. Works without a session (new
   // session form) and for idle sessions; a running process answers live.
@@ -1107,6 +1192,7 @@ export function createSessionsRoutes(deps: SessionsDeps): Hono {
         ? {
             liveCommands: () =>
               runtimeController.getSupportedCommands(liveProcess.id),
+            liveCommandsUpdatedAt: liveProcess.startedAt,
           }
         : {}),
       ...(liveProcess && provider === "codex" && sessionId
@@ -1217,6 +1303,56 @@ export function createSessionsRoutes(deps: SessionsDeps): Hono {
       return c.json(agentSession);
     },
   );
+
+  // GET /api/projects/:projectId/sessions/:sessionId/swarm - Read-only native Swarm board & member snapshot
+  routes.get("/projects/:projectId/sessions/:sessionId/swarm", async (c) => {
+    const projectId = c.req.param("projectId");
+    if (!isUrlProjectId(projectId)) {
+      return c.json({ error: "Invalid project ID format" }, 400);
+    }
+    const project = await deps.scanner.getOrCreateProject(projectId);
+    if (!project) return c.json({ error: "Project not found" }, 404);
+
+    const requestedSessionId = c.req.param("sessionId");
+    const process =
+      await runtimeController.getProcessSnapshotForSession(requestedSessionId);
+    const liveProcess = process?.projectId === projectId ? process : undefined;
+    const sessionId =
+      liveProcess?.sessionId ??
+      deps.sessionMetadataService?.getCanonicalSessionId?.(
+        requestedSessionId,
+      ) ??
+      requestedSessionId;
+
+    let reader = await resolveReaderForSession(deps, project, sessionId);
+    if (
+      !reader.getSwarmSnapshot &&
+      liveProcess?.provider === "agy" &&
+      deps.agyReaderFactory
+    ) {
+      reader = deps.agyReaderFactory(project.path);
+    }
+
+    const rawSince = c.req.query("sinceSeq");
+    const rawLimit = c.req.query("limit");
+    const sinceSeq =
+      rawSince !== undefined && /^\d+$/.test(rawSince)
+        ? Number(rawSince)
+        : undefined;
+    const limit =
+      rawLimit !== undefined && /^\d+$/.test(rawLimit)
+        ? Number(rawLimit)
+        : undefined;
+
+    const snapshot = await reader.getSwarmSnapshot?.(sessionId, {
+      ...(sinceSeq !== undefined ? { sinceSeq } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    if (!snapshot) {
+      return c.json({ error: "Swarm not found" }, 404);
+    }
+    return c.json(snapshot);
+  });
 
   // GET /api/projects/:projectId/sessions/:sessionId/metadata - Get session metadata only (no messages)
   // Lightweight endpoint for refreshing title, status, etc. without re-fetching all messages
@@ -1445,7 +1581,11 @@ export function createSessionsRoutes(deps: SessionsDeps): Hono {
         compactEvents: sessionSummary?.compactEvents,
         lastTurnStatus: bridgedSession
           ? bridgedSession.session.lastTurnStatus
-          : sessionSummary?.lastTurnStatus,
+          : presentRuntimeLastTurnStatus(
+              sessionSummary?.lastTurnStatus,
+              runtime,
+              process,
+            ),
         lastErrorMessage: bridgedSession
           ? bridgedSession.session.lastErrorMessage
           : sessionSummary?.lastErrorMessage,
@@ -1458,6 +1598,7 @@ export function createSessionsRoutes(deps: SessionsDeps): Hono {
         aiTitle: metadata?.aiTitle ?? sessionSummary?.aiTitle,
         isArchived: metadata?.isArchived,
         isStarred: metadata?.isStarred,
+        isProviderPinned: sessionSummary?.isProviderPinned,
         pendingInputType,
         activity: runtime.activity,
         runtime,
@@ -2588,7 +2729,11 @@ export function createSessionsRoutes(deps: SessionsDeps): Hono {
             : undefined),
         lastTurnStatus: bridgedSession
           ? bridgedSession.session.lastTurnStatus
-          : session.lastTurnStatus,
+          : presentRuntimeLastTurnStatus(
+              session.lastTurnStatus,
+              runtime,
+              process,
+            ),
         lastErrorMessage: bridgedSession
           ? bridgedSession.session.lastErrorMessage
           : session.lastErrorMessage,
@@ -2665,18 +2810,24 @@ export function createSessionsRoutes(deps: SessionsDeps): Hono {
     return c.json(result.body, result.status);
   });
 
-  // Dedicated control endpoint: never resume, steer, queue, or acquire parent ownership.
+  // Dedicated control endpoint: never steer, queue, or acquire parent
+  // ownership. Only `create` may restore an inactive parent process (without
+  // a user turn); sessions another process controls are never restored.
   routes.post("/sessions/:sessionId/side-conversation", async (c) => {
     const parsed = SideConversationRequestSchema.safeParse(
       await c.req.json().catch(() => null),
     );
     if (!parsed.success)
       return c.json({ error: "Invalid side conversation request" }, 400);
+    const sessionId = c.req.param("sessionId");
+    const projectId = c.req.query("projectId");
     return c.json(
-      (await runtimeController.sideConversation?.(
-        c.req.param("sessionId"),
-        parsed.data,
-      )) ?? { supported: false, reason: "unsupported" },
+      await sessionCommandService.sideConversation({
+        sessionId,
+        request: parsed.data,
+        ...(projectId && isUrlProjectId(projectId) ? { projectId } : {}),
+        allowRestore: !(deps.externalTracker?.isExternal(sessionId) ?? false),
+      }),
     );
   });
 
@@ -3179,6 +3330,7 @@ export function createSessionsRoutes(deps: SessionsDeps): Hono {
           deps.codexScanner?.invalidateCache();
           deps.cursorScanner?.invalidateCache();
           deps.mcodeScanner?.invalidateCache();
+          deps.agyScanner?.invalidateCache();
           emitArchiveFileEvents(deps, record, "delete");
           archiveResult = { physical: true, action: "archive", record };
         } catch (error) {
@@ -3214,6 +3366,7 @@ export function createSessionsRoutes(deps: SessionsDeps): Hono {
           deps.codexScanner?.invalidateCache();
           deps.cursorScanner?.invalidateCache();
           deps.mcodeScanner?.invalidateCache();
+          deps.agyScanner?.invalidateCache();
           emitArchiveFileEvents(deps, record, "create");
           archiveResult = { physical: true, action: "restore", record };
         }

@@ -34,6 +34,7 @@ import {
   isCodexLifecycleInitialTurnsPageUnsupported,
   isCodexNoActiveTurnToSteer,
 } from "../../../src/sdk/providers/codex-history-compat.js";
+import { getCodexModelSourceRegistry } from "../../../src/sdk/providers/codex-model-sources.js";
 import { CODEX_PROTOCOL_BASELINE } from "../../../src/sdk/providers/codex-protocol/baseline.js";
 import {
   CodexAppServerClient,
@@ -1053,6 +1054,91 @@ process.stdin.on("data", (chunk) => {
         }
       },
     );
+
+    it("carries a live model/effort switch on the next turn/start", async () => {
+      const tempDir = mkdtempSync(
+        join(require("node:os").tmpdir(), "codex-model-switch-"),
+      );
+      const messageCapturePath = join(tempDir, "messages.jsonl");
+      vi.stubEnv("CODEX_FAKE_CAPTURE", join(tempDir, "capture.json"));
+      vi.stubEnv("CODEX_FAKE_MESSAGE_CAPTURE", messageCapturePath);
+      let session:
+        | Awaited<ReturnType<CodexProvider["startSession"]>>
+        | undefined;
+      try {
+        const provider = new CodexProvider({
+          codexPath: writeFakeCodexAppServer(tempDir),
+        });
+        session = await provider.startSession({
+          cwd: tempDir,
+          reasoningEffort: "medium",
+        });
+        await expect(session.iterator.next()).resolves.toMatchObject({
+          value: { type: "system", subtype: "init" },
+        });
+        const runTurn = async (text: string, uuid: string) => {
+          session?.queue.push({ text, uuid });
+          await expect(session?.iterator.next()).resolves.toMatchObject({
+            value: { type: "user" },
+          });
+          await expect(session?.iterator.next()).resolves.toMatchObject({
+            value: { type: "result" },
+          });
+        };
+        await runTurn("Q1", "switch-1");
+        await session.setModel?.("gpt-5.4-mini");
+        await session.setReasoningEffort?.("high");
+        await runTurn("Q2", "switch-2");
+        await runTurn("Q3", "switch-3");
+
+        const turns = readMessageCapture(messageCapturePath).filter(
+          ({ method }) => method === "turn/start",
+        );
+        expect(turns.map(({ params }) => params?.model ?? null)).toEqual([
+          null,
+          "gpt-5.4-mini",
+          "gpt-5.4-mini",
+        ]);
+        expect(turns.map(({ params }) => params?.effort)).toEqual([
+          "medium",
+          "high",
+          "high",
+        ]);
+      } finally {
+        session?.abort();
+        vi.unstubAllEnvs();
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it("refuses a live switch to another Codex model source", async () => {
+      const tempDir = mkdtempSync(
+        join(require("node:os").tmpdir(), "codex-model-switch-source-"),
+      );
+      vi.stubEnv("CODEX_FAKE_CAPTURE", join(tempDir, "capture.json"));
+      let session:
+        | Awaited<ReturnType<CodexProvider["startSession"]>>
+        | undefined;
+      try {
+        const provider = new CodexProvider({
+          codexPath: writeFakeCodexAppServer(tempDir),
+        });
+        session = await provider.startSession({ cwd: tempDir });
+        await session.iterator.next();
+        const otherSourceModel = getCodexModelSourceRegistry()
+          .list()
+          .find((source) => source.catalog?.allowedModelIds.length)?.catalog
+          ?.allowedModelIds[0];
+        if (!otherSourceModel) return;
+        await expect(session.setModel?.(otherSourceModel)).rejects.toThrow(
+          /belongs to source/,
+        );
+      } finally {
+        session?.abort();
+        vi.unstubAllEnvs();
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
 
     it("waits for a local app-server child to exit during shutdown", async () => {
       const tempDir = mkdtempSync(
@@ -3659,7 +3745,6 @@ process.stdin.on("data", (chunk) => {
             mimeType: artifact.mimeType,
             sizeBytes: artifact.sizeBytes,
             sha256: artifact.sha256,
-            expiresAtMs: Date.parse(artifact.retention.expiresAt),
           },
         );
         expect(Buffer.from(restored.bytes)).toEqual(bytes);
@@ -4444,12 +4529,15 @@ process.stdin.on("data", (chunk) => {
         expect(created.sessionId).toBe("thread-provisional");
         expect(created.isUnmaterializedSession).toBe(true);
 
+        // Codex applies an effort-only change on the next turn/start; a
+        // thinking toggle change still needs a restart, which is what this
+        // create-only replacement path exercises.
         const queued = await supervisor.queueMessageToSession(
           created.sessionId,
           tempDir,
           { text: "first after create", tempId: "first-after-create" },
           undefined,
-          { reasoningEffort: "xhigh" },
+          { reasoningEffort: "xhigh", thinking: { type: "disabled" } },
         );
         expect(queued).toMatchObject({ success: true, restarted: true });
         if (!queued.success) throw new Error(queued.error);

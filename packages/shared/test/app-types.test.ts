@@ -3,6 +3,7 @@ import {
   CLAUDE_EXTENDED_CONTEXT_WINDOW,
   CODEX_DEFAULT_CONTEXT_WINDOW,
   DEFAULT_CONTEXT_WINDOW,
+  escalateContextWindow,
   getLlmGatewayModelDefaultLimits,
   getModelContextWindow,
   resolveClaudeModelLabel,
@@ -69,6 +70,35 @@ describe("getModelContextWindow", () => {
   });
 });
 
+describe("agy context windows", () => {
+  it("uses agy's compaction limit instead of the raw Gemini window", () => {
+    expect(getModelContextWindow("gemini-4-neon", "agy")).toBe(512_000);
+    expect(getModelContextWindow("gemini-4-carbon", "agy")).toBe(512_000);
+    expect(getModelContextWindow("gemini-4-carbon-high", "agy")).toBe(512_000);
+    expect(getModelContextWindow("gemini-4-argon-high", "agy")).toBe(512_000);
+    expect(getModelContextWindow("gemini-4-hydrogen-xhigh", "agy")).toBe(
+      512_000,
+    );
+    expect(getModelContextWindow("gemini-pro-orchestrator", "agy")).toBe(
+      512_000,
+    );
+    expect(getModelContextWindow("gemini-pro-orchestrator-neon", "agy")).toBe(
+      512_000,
+    );
+    expect(getModelContextWindow("gemini-pro-orchestrator-argon", "agy")).toBe(
+      512_000,
+    );
+    expect(getModelContextWindow("gemini-3.8-flash-low", "agy")).toBe(256_000);
+    expect(getModelContextWindow("claude-opus-5-5-high", "agy")).toBe(256_000);
+    expect(getModelContextWindow("gpt-oss-120b-medium", "agy")).toBe(80_000);
+    expect(getModelContextWindow(undefined, "agy")).toBe(256_000);
+  });
+
+  it("never escalates an agy window to the Claude 1M tier", () => {
+    expect(escalateContextWindow(512_000, 523_000, "agy")).toBe(512_000);
+  });
+});
+
 describe("getLlmGatewayModelDefaultLimits", () => {
   it("returns curated context/output limits by longest-prefix match", () => {
     expect(getLlmGatewayModelDefaultLimits("deepseek-v4-pro")).toEqual({
@@ -88,6 +118,14 @@ describe("getLlmGatewayModelDefaultLimits", () => {
     ).toEqual({
       context: 256_000,
       output: 128_000,
+    });
+    expect(getLlmGatewayModelDefaultLimits("gemini-4-carbon")).toEqual({
+      context: 1_048_576,
+      output: 1_048_576,
+    });
+    expect(getLlmGatewayModelDefaultLimits("gemini-3.1-pro")).toEqual({
+      context: 1_048_576,
+      output: 65_536,
     });
   });
 

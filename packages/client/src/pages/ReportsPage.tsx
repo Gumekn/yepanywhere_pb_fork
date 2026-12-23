@@ -5,6 +5,7 @@ import type {
   ReportDocumentResponse,
 } from "@yep-anywhere/shared";
 import {
+  type CSSProperties,
   type ChangeEvent,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -18,15 +19,36 @@ import {
 import { createPortal } from "react-dom";
 import { useSearchParams } from "react-router-dom";
 import { api, getDesktopAuthToken } from "../api/client";
+import { useFilePreview } from "../components/FilePreviewPanel";
+import {
+  NewSessionForm,
+  type NewSessionFormStartedInfo,
+} from "../components/NewSessionForm";
 import { PageHeader } from "../components/PageHeader";
 import { Skeleton } from "../components/Skeleton";
 import { Modal } from "../components/ui/Modal";
+import { PanelResizeHandle } from "../components/ui/PanelResizeHandle";
 import { useToastContext } from "../contexts/ToastContext";
 import { useHideSplashOnReady } from "../hooks/useHideSplashOnReady";
+import { isModifiedClick, isSelectingWithin } from "../hooks/useLocalFileLinks";
+import {
+  MIN_SESSION_WIDTH,
+  useResizablePanel,
+} from "../hooks/useResizablePanel";
 import { useI18n } from "../i18n";
 import { useNavigationLayout } from "../layouts";
 import { writeClipboardText } from "../lib/clipboard";
 import { formatSmartTime } from "../lib/datetime";
+import {
+  extractFileLinkTarget,
+  filePageUrl,
+  fileRefFromPath,
+  hydrateLocalFileLinks,
+} from "../lib/fileRef";
+import {
+  buildReportAnalysisPrompt,
+  resolveReportAnalysisProjectId,
+} from "../lib/reportAnalysis";
 import {
   applyReportCommentHighlights,
   createReportCommentAnchor,
@@ -34,6 +56,8 @@ import {
 } from "../lib/reportComments";
 import { enhanceReportImages } from "../lib/reportImages";
 import { UI_KEYS } from "../lib/storageKeys";
+import type { SessionNavigationState } from "../types";
+import { type EmbeddedSessionChange, EmbeddedSessionView } from "./SessionPage";
 
 interface HeadingItem {
   id: string;
@@ -53,6 +77,43 @@ interface ReportCommentEditorState {
   commentId?: string;
   body: string;
 }
+
+interface ReportAnalysisDialogState {
+  projectId: string;
+  document: ReportDocument;
+  anchor: ReportCommentAnchor;
+}
+
+interface ReportAnalysisSessionState {
+  projectId: string;
+  sessionId: string;
+  branchId?: string;
+  navigationState?: SessionNavigationState | null;
+}
+
+const MIN_ANALYSIS_PANEL_WIDTH = 340;
+const MAX_ANALYSIS_PANEL_RATIO = 0.65;
+const defaultAnalysisPanelWidth = (viewportWidth: number) =>
+  Math.min(Math.max(viewportWidth * 0.36, 400), 560);
+
+type ReportReadingSize = "small" | "compact" | "default" | "large" | "xlarge";
+type ReportLineSpacing = "compact" | "normal" | "relaxed" | "loose";
+
+const REPORT_READING_SIZES: readonly ReportReadingSize[] = [
+  "small",
+  "compact",
+  "default",
+  "large",
+  "xlarge",
+];
+const REPORT_LINE_SPACINGS: readonly ReportLineSpacing[] = [
+  "compact",
+  "normal",
+  "relaxed",
+  "loose",
+];
+const DEFAULT_REPORT_READING_SIZE: ReportReadingSize = "default";
+const DEFAULT_REPORT_LINE_SPACING: ReportLineSpacing = "relaxed";
 
 const HEADING_PATTERN = /^(#{1,4})\s+(.+?)\s*#*$/;
 
@@ -80,6 +141,78 @@ function saveDocumentPanelExpanded(expanded: boolean): void {
   }
 }
 
+function loadTocPanelExpanded(): boolean {
+  if (typeof window === "undefined") return true;
+
+  try {
+    const stored = window.localStorage.getItem(UI_KEYS.reportsTocPanelExpanded);
+    return stored === null ? true : stored === "true";
+  } catch {
+    return true;
+  }
+}
+
+function saveTocPanelExpanded(expanded: boolean): void {
+  try {
+    window.localStorage.setItem(
+      UI_KEYS.reportsTocPanelExpanded,
+      String(expanded),
+    );
+  } catch {
+    // Keep the in-memory preference when storage is unavailable.
+  }
+}
+
+function loadReportReadingSize(): ReportReadingSize {
+  if (typeof window === "undefined") return DEFAULT_REPORT_READING_SIZE;
+
+  try {
+    const stored = window.localStorage.getItem(UI_KEYS.reportsReadingSize);
+    if (
+      stored &&
+      (REPORT_READING_SIZES as readonly string[]).includes(stored)
+    ) {
+      return stored as ReportReadingSize;
+    }
+    return DEFAULT_REPORT_READING_SIZE;
+  } catch {
+    return DEFAULT_REPORT_READING_SIZE;
+  }
+}
+
+function saveReportReadingSize(size: ReportReadingSize): void {
+  try {
+    window.localStorage.setItem(UI_KEYS.reportsReadingSize, size);
+  } catch {
+    // Keep the in-memory preference when storage is unavailable.
+  }
+}
+
+function loadReportLineSpacing(): ReportLineSpacing {
+  if (typeof window === "undefined") return DEFAULT_REPORT_LINE_SPACING;
+
+  try {
+    const stored = window.localStorage.getItem(UI_KEYS.reportsLineSpacing);
+    if (
+      stored &&
+      (REPORT_LINE_SPACINGS as readonly string[]).includes(stored)
+    ) {
+      return stored as ReportLineSpacing;
+    }
+    return DEFAULT_REPORT_LINE_SPACING;
+  } catch {
+    return DEFAULT_REPORT_LINE_SPACING;
+  }
+}
+
+function saveReportLineSpacing(spacing: ReportLineSpacing): void {
+  try {
+    window.localStorage.setItem(UI_KEYS.reportsLineSpacing, spacing);
+  } catch {
+    // Keep the in-memory preference when storage is unavailable.
+  }
+}
+
 function DocumentPanelToggleIcon({ expanded }: { expanded: boolean }) {
   return (
     <svg
@@ -96,6 +229,26 @@ function DocumentPanelToggleIcon({ expanded }: { expanded: boolean }) {
       <rect x="3" y="3" width="18" height="18" rx="2" />
       <line x1="9" y1="3" x2="9" y2="21" />
       <polyline points={expanded ? "16 9 13 12 16 15" : "13 9 16 12 13 15"} />
+    </svg>
+  );
+}
+
+function TocPanelToggleIcon({ expanded }: { expanded: boolean }) {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="3" y="3" width="18" height="18" rx="2" />
+      <line x1="15" y1="3" x2="15" y2="21" />
+      <polyline points={expanded ? "8 9 11 12 8 15" : "11 9 8 12 11 15"} />
     </svg>
   );
 }
@@ -181,7 +334,7 @@ function readReportSelection(
   const rect = range.getBoundingClientRect();
   if (rect.width === 0 && rect.height === 0) return null;
 
-  const horizontalMargin = 72;
+  const horizontalMargin = 116;
   const left = Math.min(
     Math.max(horizontalMargin, rect.left + rect.width / 2),
     Math.max(horizontalMargin, window.innerWidth - horizontalMargin),
@@ -214,6 +367,7 @@ function ReportCommentEditor({
     <Modal
       title={editing ? t("reportsEditComment") : t("reportsAddComment")}
       onClose={onClose}
+      draggable
     >
       <form className="report-comment-editor" onSubmit={onSubmit}>
         <blockquote className="report-comment-quote">
@@ -250,6 +404,333 @@ function ReportCommentEditor({
         </div>
       </form>
     </Modal>
+  );
+}
+
+function ReportAnalysisModal({
+  dialog,
+  locale,
+  onClose,
+  onStarted,
+}: {
+  dialog: ReportAnalysisDialogState;
+  locale: string;
+  onClose: () => void;
+  onStarted: (info: NewSessionFormStartedInfo) => void;
+}) {
+  const { t } = useI18n();
+  const displayPath = getDisplayPath(dialog.document);
+  const buildPrompt = useCallback(
+    (typedMessage: string) =>
+      buildReportAnalysisPrompt({
+        document: dialog.document,
+        anchor: dialog.anchor,
+        question: typedMessage,
+        locale,
+      }),
+    [dialog.anchor, dialog.document, locale],
+  );
+
+  return (
+    <Modal title={t("reportsAnalyzeModalTitle")} onClose={onClose} draggable>
+      <div className="report-analysis-dialog">
+        <div className="report-analysis-context">
+          <div className="report-analysis-doc-meta" title={displayPath}>
+            <span className="report-analysis-doc-title">
+              {dialog.document.title}
+            </span>
+            <code className="report-analysis-doc-path">{displayPath}</code>
+          </div>
+          <blockquote className="report-comment-quote">
+            {dialog.anchor.exact}
+          </blockquote>
+        </div>
+        <NewSessionForm
+          variant="dialog"
+          projectId={dialog.projectId}
+          rows={4}
+          allowEmptyMessage
+          placeholder={t("reportsAnalyzePlaceholder")}
+          draftKeySuffix={`report-analysis:${dialog.document.path}`}
+          buildSubmitMessage={buildPrompt}
+          onSessionStarted={onStarted}
+        />
+      </div>
+    </Modal>
+  );
+}
+
+function ReportAnalysisSessionPanel({
+  session,
+  mobile,
+  onSessionChange,
+  onClose,
+}: {
+  session: ReportAnalysisSessionState;
+  mobile: boolean;
+  onSessionChange: (change: EmbeddedSessionChange) => void;
+  onClose: () => void;
+}) {
+  const { t } = useI18n();
+  const panelRef = useRef<HTMLElement>(null);
+  const resize = useResizablePanel({
+    storageKey: UI_KEYS.reportsAnalysisPanelWidthRatio,
+    defaultWidth: defaultAnalysisPanelWidth,
+    minWidth: MIN_ANALYSIS_PANEL_WIDTH,
+    maxRatio: MAX_ANALYSIS_PANEL_RATIO,
+    enabled: !mobile,
+    getLayout: () => {
+      const row = panelRef.current?.parentElement?.getBoundingClientRect();
+      return row && row.width > 0
+        ? { availableWidth: row.width - MIN_SESSION_WIDTH, right: row.right }
+        : null;
+    },
+  });
+
+  const panelStyle = !mobile
+    ? ({
+        "--reports-analysis-panel-width": `${resize.width}px`,
+      } as CSSProperties)
+    : undefined;
+
+  return (
+    <aside
+      ref={panelRef}
+      id="reports-analysis-panel"
+      className={`reports-analysis-panel${
+        mobile ? " reports-analysis-panel--mobile" : ""
+      }${resize.isResizing ? " reports-analysis-panel--resizing" : ""}`}
+      aria-label={t("reportsAnalysisPanelLabel")}
+      style={panelStyle}
+    >
+      {!mobile && (
+        <PanelResizeHandle
+          panel={resize}
+          label={t("actionResizeAnalysisPanel")}
+          hint={t("actionResizeAnalysisPanelHint")}
+        />
+      )}
+      <EmbeddedSessionView
+        projectId={session.projectId}
+        sessionId={session.sessionId}
+        branchId={session.branchId}
+        initialNavigationState={session.navigationState}
+        onSessionChange={onSessionChange}
+        onClose={onClose}
+        closeLabel={t("reportsAnalysisClosePanel")}
+        openFullSessionLabel={t("reportsAnalysisOpenFullSession")}
+      />
+    </aside>
+  );
+}
+
+function ReportsTypographyControl({
+  readingSize,
+  lineSpacing,
+  onReadingSizeChange,
+  onLineSpacingChange,
+  onReset,
+}: {
+  readingSize: ReportReadingSize;
+  lineSpacing: ReportLineSpacing;
+  onReadingSizeChange: (size: ReportReadingSize) => void;
+  onLineSpacingChange: (spacing: ReportLineSpacing) => void;
+  onReset: () => void;
+}) {
+  const { t } = useI18n();
+  const [isOpen, setIsOpen] = useState(false);
+  const [popoverPosition, setPopoverPosition] = useState<{
+    top: number;
+    left?: number;
+    right?: number;
+  } | null>(null);
+  const wrapperRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+
+  const isCustomized =
+    readingSize !== DEFAULT_REPORT_READING_SIZE ||
+    lineSpacing !== DEFAULT_REPORT_LINE_SPACING;
+
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const close = () => {
+      setIsOpen(false);
+      setPopoverPosition(null);
+      triggerRef.current?.blur();
+    };
+    const handleClickOutside = (event: MouseEvent) => {
+      const target = event.target as Node;
+      const clickedInWrapper = wrapperRef.current?.contains(target);
+      const clickedInPopover = popoverRef.current?.contains(target);
+      if (!clickedInWrapper && !clickedInPopover) {
+        close();
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+    };
+
+    document.addEventListener("mousedown", handleClickOutside);
+    document.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("resize", close);
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("resize", close);
+    };
+  }, [isOpen]);
+
+  const togglePopover = () => {
+    if (isOpen) {
+      setIsOpen(false);
+      setPopoverPosition(null);
+      triggerRef.current?.blur();
+      return;
+    }
+
+    const rect = triggerRef.current?.getBoundingClientRect();
+    if (rect) {
+      const popoverWidth = 288;
+      const popoverHeight = 168;
+      const margin = 8;
+      const top =
+        rect.bottom + margin + popoverHeight > window.innerHeight
+          ? Math.max(margin, rect.top - popoverHeight - margin)
+          : rect.bottom + margin;
+
+      if (rect.right - popoverWidth < margin) {
+        setPopoverPosition({ top, left: Math.max(margin, rect.left) });
+      } else {
+        setPopoverPosition({
+          top,
+          right: Math.max(margin, window.innerWidth - rect.right),
+        });
+      }
+    }
+    setIsOpen(true);
+  };
+
+  const readingSizeLabels: Record<ReportReadingSize, string> = {
+    small: t("reportsReadingSizeSmall"),
+    compact: t("reportsReadingSizeCompact"),
+    default: t("reportsReadingSizeDefault"),
+    large: t("reportsReadingSizeLarge"),
+    xlarge: t("reportsReadingSizeXLarge"),
+  };
+
+  const lineSpacingLabels: Record<ReportLineSpacing, string> = {
+    compact: t("reportsLineSpacingCompact"),
+    normal: t("reportsLineSpacingNormal"),
+    relaxed: t("reportsLineSpacingRelaxed"),
+    loose: t("reportsLineSpacingLoose"),
+  };
+
+  return (
+    <div className="reports-typography-control" ref={wrapperRef}>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={`reports-typography-trigger${isOpen ? " is-open" : ""}${
+          isCustomized ? " is-customized" : ""
+        }`}
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          togglePopover();
+        }}
+        title={t("reportsReadingSettings")}
+        aria-label={t("reportsReadingSettings")}
+        aria-expanded={isOpen}
+      >
+        <span aria-hidden="true">Aa</span>
+      </button>
+      {isOpen &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            className="reports-typography-popover"
+            role="dialog"
+            aria-label={t("reportsReadingSettings")}
+            style={{
+              position: "fixed",
+              top: popoverPosition?.top ?? 100,
+              ...(popoverPosition?.left !== undefined
+                ? { left: popoverPosition.left }
+                : { right: popoverPosition?.right ?? 20 }),
+            }}
+          >
+            <div className="reports-typography-header">
+              <span className="reports-typography-title">
+                {t("reportsReadingSettings")}
+              </span>
+              <button
+                type="button"
+                className="reports-typography-reset"
+                onClick={onReset}
+                disabled={!isCustomized}
+              >
+                {t("reportsReadingReset")}
+              </button>
+            </div>
+
+            <div className="reports-typography-group">
+              <span className="reports-typography-label">
+                {t("reportsReadingSizeLabel")}
+              </span>
+              <div
+                className="reports-typography-segmented"
+                role="group"
+                aria-label={t("reportsReadingSizeLabel")}
+              >
+                {REPORT_READING_SIZES.map((option) => (
+                  <button
+                    key={option}
+                    type="button"
+                    className={`reports-typography-option${
+                      readingSize === option ? " active" : ""
+                    }`}
+                    aria-pressed={readingSize === option}
+                    onClick={() => onReadingSizeChange(option)}
+                  >
+                    {readingSizeLabels[option]}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="reports-typography-group">
+              <span className="reports-typography-label">
+                {t("reportsLineSpacingLabel")}
+              </span>
+              <div
+                className="reports-typography-segmented"
+                role="group"
+                aria-label={t("reportsLineSpacingLabel")}
+              >
+                {REPORT_LINE_SPACINGS.map((option) => (
+                  <button
+                    key={option}
+                    type="button"
+                    className={`reports-typography-option${
+                      lineSpacing === option ? " active" : ""
+                    }`}
+                    aria-pressed={lineSpacing === option}
+                    onClick={() => onLineSpacingChange(option)}
+                  >
+                    {lineSpacingLabels[option]}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+    </div>
   );
 }
 
@@ -420,6 +901,8 @@ export function ReportsPage() {
   const { openSidebar, isWideScreen } = useNavigationLayout();
   const [searchParams, setSearchParams] = useSearchParams();
   const selectedPath = searchParams.get("path") || "";
+  const urlAnalysisProject = searchParams.get("analysisProject") || "";
+  const urlAnalysisSession = searchParams.get("analysisSession") || "";
 
   const [documents, setDocuments] = useState<ReportDocument[]>([]);
   const [rootPath, setRootPath] = useState("");
@@ -439,10 +922,32 @@ export function ReportsPage() {
     useState<ReportSelectionDraft | null>(null);
   const [commentEditor, setCommentEditor] =
     useState<ReportCommentEditorState | null>(null);
+  const [analysisDialog, setAnalysisDialog] =
+    useState<ReportAnalysisDialogState | null>(null);
+  const [analysisSession, setAnalysisSession] =
+    useState<ReportAnalysisSessionState | null>(() =>
+      urlAnalysisProject && urlAnalysisSession
+        ? {
+            projectId: urlAnalysisProject,
+            sessionId: urlAnalysisSession,
+          }
+        : null,
+    );
+  const [isAnalysisPanelOpen, setIsAnalysisPanelOpen] = useState(() =>
+    Boolean(urlAnalysisProject && urlAnalysisSession),
+  );
   const [savingComment, setSavingComment] = useState(false);
   const [activeHeadingId, setActiveHeadingId] = useState<string | null>(null);
   const [isDocumentPanelExpanded, setIsDocumentPanelExpanded] = useState(
     loadDocumentPanelExpanded,
+  );
+  const [isTocPanelExpanded, setIsTocPanelExpanded] =
+    useState(loadTocPanelExpanded);
+  const [readingSize, setReadingSize] = useState<ReportReadingSize>(
+    loadReportReadingSize,
+  );
+  const [lineSpacing, setLineSpacing] = useState<ReportLineSpacing>(
+    loadReportLineSpacing,
   );
   const articleRef = useRef<HTMLElement | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
@@ -476,8 +981,34 @@ export function ReportsPage() {
   }, [t]);
 
   useEffect(() => {
-    if (!loadingList && !selectedPath && documents[0]) {
-      setSearchParams({ path: documents[0].path }, { replace: true });
+    if (!urlAnalysisProject || !urlAnalysisSession) return;
+    setAnalysisSession((current) => {
+      if (
+        current &&
+        current.projectId === urlAnalysisProject &&
+        current.sessionId === urlAnalysisSession
+      ) {
+        return current;
+      }
+      return {
+        projectId: urlAnalysisProject,
+        sessionId: urlAnalysisSession,
+      };
+    });
+    setIsAnalysisPanelOpen(true);
+  }, [urlAnalysisProject, urlAnalysisSession]);
+
+  useEffect(() => {
+    const firstDocument = documents[0];
+    if (!loadingList && !selectedPath && firstDocument) {
+      setSearchParams(
+        (current) => {
+          const next = new URLSearchParams(current);
+          next.set("path", firstDocument.path);
+          return next;
+        },
+        { replace: true },
+      );
     }
   }, [documents, loadingList, selectedPath, setSearchParams]);
 
@@ -492,6 +1023,7 @@ export function ReportsPage() {
     let cancelled = false;
     setSelectionDraft(null);
     setCommentEditor(null);
+    setAnalysisDialog(null);
     setLoadingDocument(true);
     setDocumentError(null);
 
@@ -530,6 +1062,10 @@ export function ReportsPage() {
     () => documentData?.comments ?? [],
     [documentData?.comments],
   );
+  const analysisProjectId = useMemo(
+    () => resolveReportAnalysisProjectId(rootPath, documentData?.metadata),
+    [documentData?.metadata, rootPath],
+  );
 
   useEffect(() => {
     if (!renderedHtml) return;
@@ -552,6 +1088,8 @@ export function ReportsPage() {
       anchor.target = "_blank";
       anchor.rel = "noreferrer";
     }
+
+    hydrateLocalFileLinks(article);
   }, [headings, renderedHtml]);
 
   useEffect(() => {
@@ -657,13 +1195,38 @@ export function ReportsPage() {
     [comments, openComment],
   );
 
+  const { openFile, filePreview } = useFilePreview();
+
   const handleArticleClick = useCallback(
     (event: ReactMouseEvent<HTMLElement>) => {
-      if (!openCommentFromHighlight(event.target)) return;
+      if (openCommentFromHighlight(event.target)) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+
+      const anchor = (event.target as HTMLElement).closest?.("a[href]");
+      if (anchor && isSelectingWithin(anchor)) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      if (!(anchor instanceof HTMLAnchorElement)) return;
+      const target = extractFileLinkTarget(anchor);
+      if (!target) return;
       event.preventDefault();
       event.stopPropagation();
+      const ref = fileRefFromPath(target.path, null, {
+        lineNumber: target.lineNumber,
+        lineEnd: target.lineEnd,
+      });
+      if (isModifiedClick(event)) {
+        window.open(filePageUrl(ref), "_blank");
+        return;
+      }
+      openFile(ref);
     },
-    [openCommentFromHighlight],
+    [openCommentFromHighlight, openFile],
   );
 
   const handleArticleKeyDown = useCallback(
@@ -677,10 +1240,107 @@ export function ReportsPage() {
   );
 
   const updateSelectionDraft = useCallback(() => {
-    if (commentEditor) return;
+    if (commentEditor || analysisDialog) return;
     const article = articleRef.current;
     setSelectionDraft(article ? readReportSelection(article) : null);
-  }, [commentEditor]);
+  }, [analysisDialog, commentEditor]);
+
+  const handleOpenSelectionAnalysis = useCallback(() => {
+    if (!selectionDraft || !documentData || !analysisProjectId) return;
+
+    window.getSelection()?.removeAllRanges();
+    setSelectionDraft(null);
+    setAnalysisDialog({
+      projectId: analysisProjectId,
+      document: documentData.metadata,
+      anchor: selectionDraft.anchor,
+    });
+  }, [analysisProjectId, documentData, selectionDraft]);
+
+  const handleCloseAnalysisDialog = useCallback(() => {
+    setAnalysisDialog(null);
+  }, []);
+
+  const syncAnalysisSearchParams = useCallback(
+    (
+      nextSession: { projectId: string; sessionId: string } | null,
+      replace = true,
+    ) => {
+      setSearchParams(
+        (current) => {
+          const next = new URLSearchParams(current);
+          if (nextSession) {
+            next.set("analysisProject", nextSession.projectId);
+            next.set("analysisSession", nextSession.sessionId);
+          } else {
+            next.delete("analysisProject");
+            next.delete("analysisSession");
+          }
+          return next;
+        },
+        { replace },
+      );
+    },
+    [setSearchParams],
+  );
+
+  const handleAnalysisSessionStarted = useCallback(
+    ({ projectId, sessionId, navigationState }: NewSessionFormStartedInfo) => {
+      setAnalysisDialog(null);
+      setAnalysisSession({
+        projectId,
+        sessionId,
+        navigationState,
+      });
+      setIsAnalysisPanelOpen(true);
+      syncAnalysisSearchParams({ projectId, sessionId }, true);
+    },
+    [syncAnalysisSearchParams],
+  );
+
+  const handleAnalysisSessionChange = useCallback(
+    (change: EmbeddedSessionChange) => {
+      setAnalysisSession((current) => {
+        if (!current) return current;
+        syncAnalysisSearchParams(
+          { projectId: current.projectId, sessionId: change.sessionId },
+          change.replace ?? true,
+        );
+        return {
+          ...current,
+          sessionId: change.sessionId,
+          branchId: change.branchId,
+          navigationState:
+            change.navigationState !== undefined
+              ? change.navigationState
+              : current.navigationState,
+        };
+      });
+    },
+    [syncAnalysisSearchParams],
+  );
+
+  const handleCloseAnalysisPanel = useCallback(() => {
+    setIsAnalysisPanelOpen(false);
+    syncAnalysisSearchParams(null, true);
+  }, [syncAnalysisSearchParams]);
+
+  const handleToggleAnalysisPanel = useCallback(() => {
+    if (!analysisSession) return;
+    setIsAnalysisPanelOpen((open) => {
+      const nextOpen = !open;
+      syncAnalysisSearchParams(
+        nextOpen
+          ? {
+              projectId: analysisSession.projectId,
+              sessionId: analysisSession.sessionId,
+            }
+          : null,
+        true,
+      );
+      return nextOpen;
+    });
+  }, [analysisSession, syncAnalysisSearchParams]);
 
   const handleOpenSelectionComment = useCallback(() => {
     if (!selectionDraft || !documentData) return;
@@ -777,7 +1437,11 @@ export function ReportsPage() {
   const handleSelectDocument = useCallback(
     (path: string) => {
       if (!path) return;
-      setSearchParams({ path });
+      setSearchParams((current) => {
+        const next = new URLSearchParams(current);
+        next.set("path", path);
+        return next;
+      });
     },
     [setSearchParams],
   );
@@ -819,7 +1483,11 @@ export function ReportsPage() {
             "success",
           );
           if (lastUploadedPath) {
-            setSearchParams({ path: lastUploadedPath });
+            setSearchParams((current) => {
+              const next = new URLSearchParams(current);
+              next.set("path", lastUploadedPath);
+              return next;
+            });
           }
         }
       } finally {
@@ -879,6 +1547,31 @@ export function ReportsPage() {
       saveDocumentPanelExpanded(next);
       return next;
     });
+  }, []);
+
+  const toggleTocPanel = useCallback(() => {
+    setIsTocPanelExpanded((expanded) => {
+      const next = !expanded;
+      saveTocPanelExpanded(next);
+      return next;
+    });
+  }, []);
+
+  const handleReadingSizeChange = useCallback((next: ReportReadingSize) => {
+    setReadingSize(next);
+    saveReportReadingSize(next);
+  }, []);
+
+  const handleLineSpacingChange = useCallback((next: ReportLineSpacing) => {
+    setLineSpacing(next);
+    saveReportLineSpacing(next);
+  }, []);
+
+  const handleResetTypography = useCallback(() => {
+    setReadingSize(DEFAULT_REPORT_READING_SIZE);
+    saveReportReadingSize(DEFAULT_REPORT_READING_SIZE);
+    setLineSpacing(DEFAULT_REPORT_LINE_SPACING);
+    saveReportLineSpacing(DEFAULT_REPORT_LINE_SPACING);
   }, []);
 
   const scrollToHeading = useCallback((heading: HeadingItem) => {
@@ -1040,39 +1733,27 @@ export function ReportsPage() {
     </aside>
   );
 
-  const renderToc = (mobile = false) => {
-    if (showReaderSkeleton) {
-      return mobile ? (
-        <div className="reports-mobile-toc" aria-hidden="true">
-          <div className="reports-toc-placeholder">
-            <Skeleton width="6em" />
-          </div>
-        </div>
-      ) : (
-        <aside className="reports-toc-panel" aria-busy="true">
-          <h2>{t("reportsToc")}</h2>
-          <div className="reports-toc-list" aria-hidden="true">
-            <Skeleton width="80%" />
-            <Skeleton width="60%" />
-            <Skeleton width="70%" />
-          </div>
-        </aside>
-      );
-    }
-    if (headings.length === 0) {
-      return mobile ? (
-        <details className="reports-mobile-toc">
-          <summary>{t("reportsToc")}</summary>
-          <p className="reports-toc-empty">{t("reportsNoToc")}</p>
-        </details>
-      ) : (
-        <aside className="reports-toc-panel">
-          <h2>{t("reportsToc")}</h2>
-          <p className="reports-toc-empty">{t("reportsNoToc")}</p>
-        </aside>
-      );
-    }
+  const renderTocPanelToggle = () => {
+    const label = isTocPanelExpanded
+      ? t("reportsCollapseToc")
+      : t("reportsExpandToc");
 
+    return (
+      <button
+        type="button"
+        className="reports-toc-panel-toggle"
+        onClick={toggleTocPanel}
+        title={label}
+        aria-label={label}
+        aria-controls="reports-toc-panel"
+        aria-expanded={isTocPanelExpanded}
+      >
+        <TocPanelToggleIcon expanded={isTocPanelExpanded} />
+      </button>
+    );
+  };
+
+  const renderToc = (mobile = false) => {
     const content = (
       <nav className="reports-toc-list" aria-label={t("reportsToc")}>
         {headings.map((heading) => (
@@ -1091,29 +1772,73 @@ export function ReportsPage() {
     );
 
     if (mobile) {
+      if (showReaderSkeleton) {
+        return (
+          <div className="reports-mobile-toc" aria-hidden="true">
+            <div className="reports-toc-placeholder">
+              <Skeleton width="6em" />
+            </div>
+          </div>
+        );
+      }
       return (
         <details className="reports-mobile-toc">
           <summary>{t("reportsToc")}</summary>
-          {content}
+          {headings.length === 0 ? (
+            <p className="reports-toc-empty">{t("reportsNoToc")}</p>
+          ) : (
+            content
+          )}
         </details>
       );
     }
 
     return (
-      <aside className="reports-toc-panel">
-        <h2>{t("reportsToc")}</h2>
-        {content}
+      <aside
+        id="reports-toc-panel"
+        className={`reports-toc-panel ${
+          isTocPanelExpanded ? "" : "is-collapsed"
+        }`}
+        aria-label={t("reportsToc")}
+        aria-busy={isTocPanelExpanded && showReaderSkeleton ? true : undefined}
+      >
+        <div className="reports-toc-panel-header">
+          {isTocPanelExpanded && <h2>{t("reportsToc")}</h2>}
+          {renderTocPanelToggle()}
+        </div>
+        {isTocPanelExpanded &&
+          (showReaderSkeleton ? (
+            <div className="reports-toc-list" aria-hidden="true">
+              <Skeleton width="80%" />
+              <Skeleton width="60%" />
+              <Skeleton width="70%" />
+            </div>
+          ) : headings.length === 0 ? (
+            <p className="reports-toc-empty">{t("reportsNoToc")}</p>
+          ) : (
+            content
+          ))}
       </aside>
     );
   };
 
   const hasDocuments = documents.length > 0;
+  const isAnalysisPanelVisible = Boolean(
+    analysisSession && isAnalysisPanelOpen,
+  );
 
   return (
     <div
-      className={isWideScreen ? "main-content-wrapper" : "main-content-mobile"}
+      className={
+        isWideScreen
+          ? `main-content-wrapper reports-main-wrapper${
+              isAnalysisPanelVisible ? " has-analysis-panel" : ""
+            }`
+          : "main-content-mobile"
+      }
     >
       <div
+        inert={isAnalysisPanelVisible && !isWideScreen ? true : undefined}
         className={
           isWideScreen
             ? "main-content-constrained reports-main"
@@ -1128,17 +1853,57 @@ export function ReportsPage() {
 
         {selectionDraft &&
           createPortal(
-            <button
-              type="button"
-              className="report-comment-selection-action"
+            <div
+              className="report-selection-actions"
+              role="toolbar"
+              aria-label={t("reportsSelectionActions")}
               style={{ top: selectionDraft.top, left: selectionDraft.left }}
-              onPointerDown={(event) => event.preventDefault()}
-              onClick={handleOpenSelectionComment}
             >
-              {t("reportsAddComment")}
-            </button>,
+              {analysisProjectId && (
+                <button
+                  type="button"
+                  className="report-selection-action report-selection-action--primary"
+                  onPointerDown={(event) => event.preventDefault()}
+                  onClick={handleOpenSelectionAnalysis}
+                >
+                  <svg
+                    width="13"
+                    height="13"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3Z" />
+                  </svg>
+                  <span>{t("reportsAnalyzeSelection")}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className={`report-selection-action${
+                  analysisProjectId ? "" : " report-selection-action--primary"
+                }`}
+                onPointerDown={(event) => event.preventDefault()}
+                onClick={handleOpenSelectionComment}
+              >
+                {t("reportsAddComment")}
+              </button>
+            </div>,
             document.body,
           )}
+
+        {analysisDialog && (
+          <ReportAnalysisModal
+            dialog={analysisDialog}
+            locale={locale}
+            onClose={handleCloseAnalysisDialog}
+            onStarted={handleAnalysisSessionStarted}
+          />
+        )}
 
         {commentEditor && (
           <ReportCommentEditor
@@ -1171,11 +1936,16 @@ export function ReportsPage() {
             onChange={handleImageInputChange}
           />
           <div
-            className={`reports-content-inner ${
+            className={[
+              "reports-content-inner",
               isWideScreen && !isDocumentPanelExpanded
                 ? "documents-collapsed"
-                : ""
-            }`}
+                : "",
+              isWideScreen && !isTocPanelExpanded ? "toc-collapsed" : "",
+              isWideScreen && isAnalysisPanelVisible ? "analysis-open" : "",
+            ]
+              .filter(Boolean)
+              .join(" ")}
           >
             {isWideScreen && renderDocumentList()}
 
@@ -1245,6 +2015,44 @@ export function ReportsPage() {
                       </p>
                     </div>
                     <div className="reports-reader-actions">
+                      {analysisSession && (
+                        <button
+                          type="button"
+                          className={`reports-analysis-toggle${
+                            isAnalysisPanelVisible ? " is-active" : ""
+                          }`}
+                          onClick={handleToggleAnalysisPanel}
+                          aria-expanded={isAnalysisPanelVisible}
+                          aria-controls="reports-analysis-panel"
+                          title={
+                            isAnalysisPanelVisible
+                              ? t("reportsAnalysisPanelHide")
+                              : t("reportsAnalysisPanelShow")
+                          }
+                        >
+                          <svg
+                            width="13"
+                            height="13"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden="true"
+                          >
+                            <path d="M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3Z" />
+                          </svg>
+                          <span>{t("reportsAnalysisPanelLabel")}</span>
+                        </button>
+                      )}
+                      <ReportsTypographyControl
+                        readingSize={readingSize}
+                        lineSpacing={lineSpacing}
+                        onReadingSizeChange={handleReadingSizeChange}
+                        onLineSpacingChange={handleLineSpacingChange}
+                        onReset={handleResetTypography}
+                      />
                       <button
                         type="button"
                         className="reports-upload-button"
@@ -1321,6 +2129,8 @@ export function ReportsPage() {
                   ref={articleRef}
                   aria-busy={loadingDocument}
                   className="reports-markdown"
+                  data-reading-size={readingSize}
+                  data-line-spacing={lineSpacing}
                   onClick={handleArticleClick}
                   onKeyDown={handleArticleKeyDown}
                   onKeyUp={updateSelectionDraft}
@@ -1338,6 +2148,15 @@ export function ReportsPage() {
           </div>
         </main>
       </div>
+      {isAnalysisPanelVisible && analysisSession && (
+        <ReportAnalysisSessionPanel
+          session={analysisSession}
+          mobile={!isWideScreen}
+          onSessionChange={handleAnalysisSessionChange}
+          onClose={handleCloseAnalysisPanel}
+        />
+      )}
+      {filePreview}
     </div>
   );
 }

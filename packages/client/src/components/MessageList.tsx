@@ -1118,9 +1118,7 @@ export const MessageList = memo(function MessageList({
               );
             })}
             <MessageActions
-              timestamp={
-                usesLastUpdateTimestamp ? turnEndTimestamp : row.turnTimestamp
-              }
+              timestamp={turnEndTimestamp}
               timestampIsLastUpdate={usesLastUpdateTimestamp}
               durationMs={turnDurationMs}
               durationIsRunning={usesLastUpdateTimestamp && isProcessing}
@@ -1176,7 +1174,7 @@ export const MessageList = memo(function MessageList({
         const deferredFiles = (row.deferred.attachments ?? []).map((file) => ({
           originalName: file.originalName,
           mimeType: file.mimeType,
-          path: file.path,
+          path: file.ref,
           size: formatFileSize(file.size),
         }));
         // Files referenced by an inline token render inside the text itself.

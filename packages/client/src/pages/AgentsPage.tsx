@@ -3,6 +3,7 @@ import { ContextUsageIndicator } from "../components/ContextUsageIndicator";
 import { PageHeader } from "../components/PageHeader";
 import { CardListSkeleton } from "../components/Skeleton";
 import { ThinkingIndicator } from "../components/ThinkingIndicator";
+import { useHideSplashOnReady } from "../hooks/useHideSplashOnReady";
 import { type ProcessInfo, useProcesses } from "../hooks/useProcesses";
 import { useI18n } from "../i18n";
 import { useNavigationLayout } from "../layouts";
@@ -202,6 +203,7 @@ function ProcessCard({ process, isTerminated = false }: ProcessCardProps) {
 export function AgentsPage() {
   const { t } = useI18n();
   const { processes, terminatedProcesses, loading, error } = useProcesses();
+  useHideSplashOnReady(!loading || error !== null);
 
   const { openSidebar, isWideScreen } = useNavigationLayout();
 

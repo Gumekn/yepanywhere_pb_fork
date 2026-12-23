@@ -1,5 +1,6 @@
 import type {
   AgentActivity,
+  BackgroundWorkItem,
   CodexAsyncMessage,
   CodexBranchState,
   ContextCompactEvent,
@@ -17,8 +18,8 @@ import type {
   SessionQuestion,
   SessionRetryStatus,
   SessionRuntime,
+  StoredUpload,
   ThinkingConfig,
-  UploadedFile,
   UrlProjectId,
 } from "@yep-anywhere/shared";
 import type { PermissionMode, SDKMessage } from "../sdk/types.js";
@@ -61,6 +62,7 @@ export interface Project {
   hasPiSessions?: boolean; // whether this project also has Pi sessions
   hasCursorSessions?: boolean; // whether this project also has Cursor ACP sessions
   hasMcodeSessions?: boolean; // whether this project also has MiniMax Code sessions
+  hasAgySessions?: boolean; // whether this project also has Antigravity CLI sessions
   hasDshSessions?: boolean; // whether this project also has read-only DeepSeek Harness sessions
   activeOwnedCount: number; // sessions owned by this server
   activeExternalCount: number; // sessions controlled by external processes
@@ -122,6 +124,8 @@ export interface SessionSummary {
   isArchived?: boolean;
   /** Whether the session is pinned (legacy field name) */
   isStarred?: boolean;
+  /** Whether the session is pinned in the native provider app (e.g. Cursor App), distinct from Yep's own pin */
+  isProviderPinned?: boolean;
   /** Context usage from the last assistant message */
   contextUsage?: ContextUsage;
   /** Cumulative input/output/cache token spend across the whole session.
@@ -264,6 +268,13 @@ export type ProcessState =
   | { type: "terminated"; reason: string; error?: Error };
 
 // Process info (for API responses)
+/** How a turn ended, as the owning process observed its closing `result`. */
+export interface ProcessTurnOutcome {
+  status: "completed" | "interrupted" | "failed";
+  /** Epoch ms when the result arrived. */
+  endedAt: number;
+}
+
 export interface ProcessInfo {
   id: string;
   sessionId: string;
@@ -299,6 +310,15 @@ export interface ProcessInfo {
   executor?: string;
   /** OS PID of the spawned agent child process */
   pid?: number;
+  /**
+   * Idle, but the provider still holds background work (an agy background
+   * command or timer) that will start a turn on its own.
+   */
+  hasPendingBackgroundWork?: boolean;
+  /** Structured details for active background work items, when available. */
+  backgroundWork?: BackgroundWorkItem[];
+  /** Outcome of the most recent turn, cleared when the next turn starts. */
+  lastTurnOutcome?: ProcessTurnOutcome;
 }
 
 // Process events for subscribers
@@ -311,13 +331,14 @@ export type ProcessEvent =
   | { type: "complete" }
   | { type: "terminated"; reason: string; error?: Error }
   | { type: "retry-status"; retryStatus?: SessionRetryStatus }
+  | { type: "background-work-change" }
   | {
       type: "deferred-queue";
       messages: {
         tempId?: string;
         content: string;
         timestamp: string;
-        attachments?: UploadedFile[];
+        attachments?: StoredUpload[];
         blocked?: boolean;
       }[];
     };

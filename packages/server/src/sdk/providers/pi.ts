@@ -12,6 +12,7 @@ import type {
   SlashCommand,
   ThinkingConfig,
 } from "@yep-anywhere/shared";
+import { PI_GOOGLE_AI_ULTRA_PROVIDER_ID } from "@yep-anywhere/shared";
 import { getDataDir } from "../../config.js";
 import { resolveGatewayKeyForChannel } from "../../llm-gateways/gateway-keys.js";
 import {
@@ -44,6 +45,10 @@ import {
 } from "../../sessions/pi-tools.js";
 import { PI_SIDE_COMMAND, PiSideChannel } from "../../side-conversations/pi.js";
 import { SideConversationSession } from "../../side-conversations/session.js";
+import {
+  OWN_PROCESS_GROUP,
+  terminateProcessTree,
+} from "../../utils/processTree.js";
 import { findPiCliPath } from "../cli-detection.js";
 import {
   MessageQueue,
@@ -56,12 +61,18 @@ import type {
   SDKMessage,
   UserMessage,
 } from "../types.js";
+import { googleSplitProxyEnv } from "./agy-network.js";
 import { filterEnvForChildProcess } from "./env-filter.js";
 import {
   piCommandCachePath,
   readPiCommandCache,
   writePiCommandCache,
 } from "./pi-command-cache.js";
+import {
+  type GoogleAiUltraCatalog,
+  isGoogleAiUltraDisabled,
+  loadGoogleAiUltraCatalog,
+} from "./pi-google-ultra.js";
 import {
   type PiAnthropicModelTraits,
   type PiThinkingLevelMap,
@@ -71,6 +82,7 @@ import {
 } from "./pi-model-compat.js";
 import {
   isPiNativeConfigEnabled,
+  linkPiUserAuth,
   restorePiIsolatedAgentDir,
   syncPiNativeAgentDir,
 } from "./pi-native-agent-dir.js";
@@ -90,6 +102,7 @@ const PI_PARTIAL_OUTPUT_LIMIT = 16_000;
 // many tool calls cannot grow the map without limit.
 const PI_PARTIAL_OUTPUT_OWNERS_LIMIT = 64;
 const PI_MODEL_CATALOG_TTL_MS = 60_000;
+const PI_CLOSE_GRACE_MS = 3_000;
 const PI_THINKING_LEVELS = new Set([
   "off",
   "minimal",
@@ -130,6 +143,11 @@ export interface PiProviderConfig {
   extensionPath?: string;
   /** RPC command timeout. */
   timeout?: number;
+  /**
+   * Test seam for the Google AI Ultra catalog. Production probes `pi`.
+   * `YEP_PI_GOOGLE_AI_ULTRA=off` skips that probe.
+   */
+  googleAiUltraCatalog?: () => Promise<GoogleAiUltraCatalog>;
 }
 
 interface JsonRecord {
@@ -146,8 +164,13 @@ interface PiRpcResponse extends JsonRecord {
 }
 
 interface PiModelRoute {
-  /** Gateway channel this model is served by. */
-  channel: LlmGatewayChannel;
+  /** Gateway channel this model is served by. Absent for a native Pi provider. */
+  channel?: LlmGatewayChannel;
+  /**
+   * Official Pi provider id, such as `google-ai-ultra`. The model is not
+   * registered through Yep's extension; Pi already knows it.
+   */
+  nativeProviderId?: string;
   /** Model id as the gateway (and therefore Pi) knows it. */
   bareModelId: string;
   protocols: LlmGatewayRequestProtocol[];
@@ -158,6 +181,7 @@ interface PiCatalogRoute {
   channelId: string;
   bareModelId: string;
   protocols: LlmGatewayRequestProtocol[];
+  nativeProviderId?: string;
 }
 
 interface PiModelCatalog {
@@ -174,6 +198,11 @@ interface PiRuntimeRef {
   routes: Map<string, PiModelRoute>;
   currentProtocol?: LlmGatewayRequestProtocol;
   currentModel?: string;
+  /** True while a Pi turn is streaming so model/thinking changes wait for the next prompt. */
+  inTurn?: boolean;
+  pendingModel?: string;
+  pendingThinkingLevel?: string;
+  applyModel?: (modelId: string) => Promise<void>;
   sessionId?: string;
   contextWindow?: number;
   /**
@@ -194,6 +223,12 @@ interface PiRuntimeRef {
    * `compaction_end` is processed, so the entry is remembered here.
    */
   pendingCompactionEntry?: JsonRecord;
+  /**
+   * Steering prompts accepted by Pi and not yet echoed under their persisted
+   * entry id. Pi delivers them mid-turn, after the current tool batch, so the
+   * echo cannot ride the prompt's own `message_end`.
+   */
+  pendingSteers: PiPendingUserPrompt[];
 }
 
 interface PiCompactJob {
@@ -463,12 +498,14 @@ function buildPiExtensionConfig(
   >();
 
   for (const [qualifiedId, route] of routes) {
+    if (route.nativeProviderId || !route.channel) continue;
+    const channel = route.channel;
     const model = modelsById.get(qualifiedId);
     if (!model) continue;
     for (const protocol of route.protocols) {
-      const id = piProviderId(protocol, route.channel);
+      const id = piProviderId(protocol, channel);
       const entry = byProvider.get(id) ?? {
-        channel: route.channel,
+        channel,
         protocol,
         models: [],
       };
@@ -553,6 +590,14 @@ function buildPiModelRoutes(
   );
   const routes = new Map<string, PiModelRoute>();
   for (const [modelId, catalogRoute] of catalogRoutes) {
+    if (catalogRoute.nativeProviderId) {
+      routes.set(modelId, {
+        nativeProviderId: catalogRoute.nativeProviderId,
+        bareModelId: catalogRoute.bareModelId,
+        protocols: [],
+      });
+      continue;
+    }
     const channel = channelsById.get(catalogRoute.channelId);
     if (!channel) continue;
     routes.set(modelId, {
@@ -572,6 +617,34 @@ function buildPiModelRoutes(
  * falls back to any channel that serves that bare model (preferring the
  * default channel) instead of failing the session start.
  */
+/**
+ * Provider id Pi should use for a route. Native plans (Google AI Ultra) keep
+ * Pi's own provider id; gateway models use the generated extension provider.
+ */
+function resolvePiRouteTarget(
+  route: PiModelRoute,
+  preferredProtocol: LlmGatewayRequestProtocol | undefined,
+  currentProtocol: LlmGatewayRequestProtocol | undefined,
+): { providerId: string; protocol?: LlmGatewayRequestProtocol } {
+  if (route.nativeProviderId) return { providerId: route.nativeProviderId };
+  if (!route.channel) {
+    throw new Error(`Pi model "${route.bareModelId}" has no endpoint`);
+  }
+  const protocol =
+    preferredProtocol && route.protocols.includes(preferredProtocol)
+      ? preferredProtocol
+      : currentProtocol && route.protocols.includes(currentProtocol)
+        ? currentProtocol
+        : route.protocols[0];
+  if (!protocol) {
+    throw new Error(`Pi model "${route.bareModelId}" has no endpoint`);
+  }
+  return {
+    providerId: piProviderId(protocol, route.channel),
+    protocol,
+  };
+}
+
 function resolvePiModelRoute(
   routes: Map<string, PiModelRoute>,
   requested: string,
@@ -583,7 +656,7 @@ function resolvePiModelRoute(
     ([, route]) => route.bareModelId === requested,
   );
   const preferred =
-    candidates.find(([, route]) => route.channel.isDefault) ?? candidates[0];
+    candidates.find(([, route]) => route.channel?.isDefault) ?? candidates[0];
   if (!preferred) return null;
   return { modelId: preferred[0], route: preferred[1] };
 }
@@ -720,6 +793,8 @@ class PiRpcClient {
       cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
+      // Tool commands Pi runs must end with it, not outlive a close.
+      detached: OWN_PROCESS_GROUP,
     });
     this.child = child;
     child.stdout.setEncoding("utf8");
@@ -807,7 +882,8 @@ class PiRpcClient {
     const child = this.child;
     if (!child) return;
     if (child.stdin.writable) child.stdin.end();
-    if (child.exitCode === null && !child.killed) child.kill("SIGTERM");
+    if (child.exitCode === null && !child.killed)
+      void terminateProcessTree(child, PI_CLOSE_GRACE_MS);
   }
 
   private acceptStdout(chunk: string): void {
@@ -884,6 +960,7 @@ export class PiProvider implements AgentProvider {
   private readonly userAgentDir: string;
   private readonly extensionPath: string;
   private readonly timeout: number;
+  private readonly googleAiUltraCatalog?: () => Promise<GoogleAiUltraCatalog>;
   private modelCache?: { catalog: PiModelCatalog; at: number };
   /** In-flight background refresh, shared so concurrent callers fetch once. */
   private modelRefresh?: Promise<PiModelCatalog>;
@@ -902,6 +979,13 @@ export class PiProvider implements AgentProvider {
       config.extensionPath ??
       resolve(import.meta.dirname, "../../../resources/pi-yep-extension.mjs");
     this.timeout = config.timeout ?? 300_000;
+    this.googleAiUltraCatalog = config.googleAiUltraCatalog;
+  }
+
+  /** Drop cached gateway and Google AI Ultra catalogs after sign-in or sign-out. */
+  invalidateModelCatalog(): void {
+    this.modelCache = undefined;
+    this.modelRefresh = undefined;
   }
 
   async isInstalled(): Promise<boolean> {
@@ -914,12 +998,26 @@ export class PiProvider implements AgentProvider {
 
   async getAuthStatus(): Promise<AuthStatus> {
     const installed = await this.isInstalled();
-    const authenticated = resolveLlmGatewayChannels(process.env).length > 0;
+    const gateway = resolveLlmGatewayChannels(process.env).length > 0;
+    const ultra = installed
+      ? (await this.googleUltraState()).authenticated
+      : false;
+    const authenticated = gateway || ultra;
     return {
       installed,
       authenticated: installed && authenticated,
       enabled: installed && authenticated,
     };
+  }
+
+  private async googleUltraState(): Promise<GoogleAiUltraCatalog> {
+    if (this.googleAiUltraCatalog) return this.googleAiUltraCatalog();
+    if (isGoogleAiUltraDisabled()) {
+      return { authenticated: false, models: [] };
+    }
+    const piPath = await this.findPiPath();
+    if (!piPath) return { authenticated: false, models: [] };
+    return loadGoogleAiUltraCatalog(piPath);
   }
 
   /**
@@ -940,7 +1038,10 @@ export class PiProvider implements AgentProvider {
   }): Promise<ModelInfo[]> {
     const catalog = await this.loadRoutableCatalog(options);
     return catalog.models.filter((model) => {
-      const bareModelId = catalog.routes.get(model.id)?.bareModelId ?? model.id;
+      const route = catalog.routes.get(model.id);
+      if (route?.nativeProviderId === PI_GOOGLE_AI_ULTRA_PROVIDER_ID)
+        return true;
+      const bareModelId = route?.bareModelId ?? model.id;
       return (
         isVisibleGatewayModel(bareModelId) && !isHiddenGatewayModel(model.id)
       );
@@ -995,7 +1096,11 @@ export class PiProvider implements AgentProvider {
   private async fetchRoutableCatalog(): Promise<PiModelCatalog> {
     const cached = this.modelCache;
     const channels = resolveLlmGatewayChannels(process.env);
-    if (channels.length === 0) return { models: [], routes: new Map() };
+    const ultra = await this.googleUltraState();
+    const ultraModels = ultra.authenticated ? ultra.models : [];
+    if (channels.length === 0 && ultraModels.length === 0) {
+      return { models: [], routes: new Map() };
+    }
 
     const results = await Promise.allSettled(
       channels.map((channel) => fetchLlmGatewayModels(channel)),
@@ -1067,13 +1172,43 @@ export class PiProvider implements AgentProvider {
       if (!configured.has(channelId)) this.channelModelCache.delete(channelId);
     }
 
+    for (const model of ultraModels) {
+      if (routes.has(model.id)) continue;
+      const bareModelId = model.id.startsWith(
+        `${PI_GOOGLE_AI_ULTRA_PROVIDER_ID}/`,
+      )
+        ? model.id.slice(PI_GOOGLE_AI_ULTRA_PROVIDER_ID.length + 1)
+        : model.id;
+      routes.set(model.id, {
+        channelId: PI_GOOGLE_AI_ULTRA_PROVIDER_ID,
+        bareModelId,
+        protocols: [],
+        nativeProviderId: PI_GOOGLE_AI_ULTRA_PROVIDER_ID,
+      });
+      merged.push(model);
+    }
+
     if (!anyFresh && merged.length === 0) {
       return cached
         ? clonePiModelCatalog(cached.catalog)
         : { models: [], routes: new Map() };
     }
 
-    const models = withPiReasoningCapabilities(merged, routes);
+    const models = [
+      ...merged.filter(
+        (model) =>
+          routes.get(model.id)?.nativeProviderId ===
+          PI_GOOGLE_AI_ULTRA_PROVIDER_ID,
+      ),
+      ...withPiReasoningCapabilities(
+        merged.filter(
+          (model) =>
+            routes.get(model.id)?.nativeProviderId !==
+            PI_GOOGLE_AI_ULTRA_PROVIDER_ID,
+        ),
+        routes,
+      ),
+    ];
     const catalog = { models, routes };
     this.modelCache = { catalog: clonePiModelCatalog(catalog), at: Date.now() };
     return clonePiModelCatalog(catalog);
@@ -1091,6 +1226,7 @@ export class PiProvider implements AgentProvider {
       models: [],
       routes: new Map(),
       controlJobs: new AsyncEventQueue<PiCompactJob>(),
+      pendingSteers: [],
     };
     const iterator = this.runSession(
       options,
@@ -1123,28 +1259,25 @@ export class PiProvider implements AgentProvider {
         );
       }
       const { modelId, route } = resolved;
-      const protocols = route.protocols;
-      const protocol =
-        preferredProtocol && protocols.includes(preferredProtocol)
-          ? preferredProtocol
-          : runtime.currentProtocol &&
-              protocols.includes(runtime.currentProtocol)
-            ? runtime.currentProtocol
-            : protocols[0];
-      if (!protocol) throw new Error(`Pi model "${modelId}" has no endpoint`);
+      const target = resolvePiRouteTarget(
+        route,
+        preferredProtocol,
+        runtime.currentProtocol,
+      );
       await requireClient().send({
         type: "set_model",
-        provider: piProviderId(protocol, route.channel),
-        // Pi knows the model under its bare gateway id; the channel namespace
-        // only exists on Yep's side.
+        provider: target.providerId,
+        // Pi knows the model under its bare id; the channel namespace only
+        // exists on Yep's side.
         modelId: route.bareModelId,
       });
       runtime.currentModel = modelId;
-      runtime.currentProtocol = protocol;
+      runtime.currentProtocol = target.protocol;
       runtime.contextWindow = runtime.models.find(
         (model) => model.id === modelId,
       )?.contextWindow;
     };
+    runtime.applyModel = routeModel;
 
     return {
       iterator,
@@ -1153,6 +1286,7 @@ export class PiProvider implements AgentProvider {
       abort: () => {
         abortController.abort();
         queue.close();
+        runtime.pendingSteers = [];
         const client = runtime.client;
         if (client?.isAlive()) {
           void client.send({ type: "abort" }).catch(() => undefined);
@@ -1172,6 +1306,14 @@ export class PiProvider implements AgentProvider {
           type: "steer",
           message: projection.internalPrompt,
           images: this.imagesFromUserMessage(message),
+        });
+        // Delivered later in this turn; the echo at delivery keeps the display
+        // projection keyed to the optimistic row the client already shows.
+        runtime.pendingSteers.push({
+          uuid: message.uuid ?? `pi-steer-${Date.now()}`,
+          ...(message.tempId ? { tempId: message.tempId } : {}),
+          internalPrompt: projection.internalPrompt,
+          publicPrompt: projection.publicPrompt,
         });
         return true;
       },
@@ -1199,16 +1341,35 @@ export class PiProvider implements AgentProvider {
       },
       setModel: async (model) => {
         if (!model) throw new Error("Pi requires an explicit model");
+        if (runtime.inTurn) {
+          if (!resolvePiModelRoute(runtime.routes, model)) {
+            throw new Error(`Pi model "${model}" is not in the active catalog`);
+          }
+          runtime.pendingModel = model;
+          return;
+        }
+        runtime.pendingModel = undefined;
         await routeModel(model);
       },
       setMaxThinkingTokens: async (tokens) => {
         const level = tokens && tokens > 0 ? "medium" : "off";
+        if (runtime.inTurn) {
+          runtime.pendingThinkingLevel = level;
+          return;
+        }
+        runtime.pendingThinkingLevel = undefined;
         await requireClient().send({ type: "set_thinking_level", level });
       },
       setReasoningEffort: async (effort) => {
+        const level = normalizePiThinkingLevel(effort);
+        if (runtime.inTurn) {
+          runtime.pendingThinkingLevel = level;
+          return;
+        }
+        runtime.pendingThinkingLevel = undefined;
         await requireClient().send({
           type: "set_thinking_level",
-          level: normalizePiThinkingLevel(effort),
+          level,
         });
       },
       compact: async (compactOptions) => {
@@ -1288,30 +1449,33 @@ export class PiProvider implements AgentProvider {
     }
 
     const channels = resolveLlmGatewayChannels(process.env);
-    if (channels.length === 0) {
-      yield {
-        type: "error",
-        error:
-          "Pi requires an LLM gateway (YEP_LLM_GATEWAY_API_KEY or a compatible legacy alias, plus any extra channels in YEP_LLM_GATEWAYS).",
-      };
-      return;
-    }
 
     try {
       const catalog = await this.loadRoutableCatalog();
       const gatewaySessionConfig = options.llmGatewayConfig;
+      const explicitModel = options.model?.trim();
+      const requestedModelId =
+        explicitModel && explicitModel !== gatewaySessionConfig?.model
+          ? explicitModel
+          : (gatewaySessionConfig?.model ??
+            explicitModel ??
+            catalog.models[0]?.id);
+      const activeGatewayConfig =
+        gatewaySessionConfig && requestedModelId === gatewaySessionConfig.model
+          ? gatewaySessionConfig
+          : undefined;
       const models = applyPiSessionModelConfig(
         catalog.models,
-        gatewaySessionConfig,
+        activeGatewayConfig,
       );
       if (models.length === 0) {
-        throw new Error("No LLM gateway channel returned any model for Pi");
+        throw new Error(
+          "Pi needs a signed-in Google AI Ultra plan or an LLM gateway (YEP_LLM_GATEWAY_API_KEY, or extra channels in YEP_LLM_GATEWAYS).",
+        );
       }
       runtime.models = models;
       runtime.routes = buildPiModelRoutes(channels, catalog.routes);
 
-      const requestedModelId =
-        gatewaySessionConfig?.model ?? options.model ?? models[0]?.id;
       if (!requestedModelId) throw new Error("No Pi model is available");
       // Sessions created before multi-gateway support stored bare model ids,
       // so an unqualified id resolves against any serving channel instead of
@@ -1330,24 +1494,19 @@ export class PiProvider implements AgentProvider {
           {
             requestedModel: requestedModelId,
             resolvedModel: requestedModel,
-            channel: requestedRoute.channel.id,
+            channel:
+              requestedRoute.channel?.id ?? requestedRoute.nativeProviderId,
           },
           "Resolved a Pi model id without a channel prefix to a gateway channel",
         );
       }
-      const requestedProtocols = requestedRoute.protocols;
-      const requestedProtocol =
-        gatewaySessionConfig?.requestProtocol &&
-        requestedProtocols.includes(gatewaySessionConfig.requestProtocol)
-          ? gatewaySessionConfig.requestProtocol
-          : requestedProtocols[0];
-      if (!requestedProtocol) {
-        throw new Error(`Pi model "${requestedModel}" has no usable endpoint`);
-      }
-      const requestedProviderId = piProviderId(
-        requestedProtocol,
-        requestedRoute.channel,
+      const requestedTarget = resolvePiRouteTarget(
+        requestedRoute,
+        activeGatewayConfig?.requestProtocol,
+        undefined,
       );
+      const requestedProtocol = requestedTarget.protocol;
+      const requestedProviderId = requestedTarget.providerId;
 
       const existing = options.resumeSessionId
         ? await findPiSessionFile(options.resumeSessionId, this.sessionsDir)
@@ -1379,6 +1538,19 @@ export class PiProvider implements AgentProvider {
           },
           "Failed to prepare Pi agent dir; starting with its current contents",
         );
+      }
+      if (requestedRoute.nativeProviderId) {
+        try {
+          await linkPiUserAuth(this.userAgentDir, this.agentDir);
+        } catch (error) {
+          getLogger().warn(
+            {
+              event: "pi_auth_link_failed",
+              error: error instanceof Error ? error.message : String(error),
+            },
+            "Failed to link Pi auth.json into the agent dir",
+          );
+        }
       }
       const args = [
         "--mode",
@@ -1475,6 +1647,10 @@ export class PiProvider implements AgentProvider {
 
       if (runtime.sideChannel)
         childEnv.YEP_PI_SIDE_TOKEN = runtime.sideChannel.token;
+      // Google AI Ultra refreshes OAuth and calls Gemini on Google hosts.
+      // launchd does not inherit the shell proxy, so reuse the Antigravity
+      // splitter: only those domains go out through YEP_AGY_PROXY.
+      Object.assign(childEnv, await googleSplitProxyEnv());
       const client = new PiRpcClient(this.timeout, runtime.sideChannel);
       runtime.client = client;
       client.start(piPath, args, options.cwd, childEnv);
@@ -1554,11 +1730,42 @@ export class PiProvider implements AgentProvider {
       // Wait on user input and manual compactions together. A compaction is
       // only picked up here, between turns, so Pi never sees a prompt while it
       // is compacting; a pending user read survives the compaction.
+      //
+      // Pi events are read here too. An extension can start a run on its own
+      // while Yep is idle (`sendMessage(..., { triggerTurn })`: async subagent
+      // results, goal continuation, schedulers). Those events used to sit in
+      // the RPC queue unread: the session looked idle while Pi worked, and the
+      // next prompt consumed the stale `agent_settled` as its own end.
       const userMessages = queue.generator();
       let pendingUser: ReturnType<typeof userMessages.next> | undefined;
+      let pendingInput:
+        | Promise<
+            | { value: PiCompactJob | null }
+            | { other: Awaited<ReturnType<typeof userMessages.next>> }
+          >
+        | undefined;
       while (!signal.aborted) {
         pendingUser ??= userMessages.next();
-        const next = await runtime.controlJobs.nextOr(pendingUser);
+        pendingInput ??= runtime.controlJobs.nextOr(pendingUser);
+        const raced = await client.nextEventOr(pendingInput);
+        if ("value" in raced) {
+          const event = raced.value;
+          if (!event) {
+            if (signal.aborted) break;
+            throw new Error("Pi RPC exited while the session was idle");
+          }
+          yield* this.runIdleEvent(
+            event,
+            client,
+            runtime,
+            sessionId,
+            options,
+            signal,
+          );
+          continue;
+        }
+        pendingInput = undefined;
+        const next = raced.other;
         if ("value" in next) {
           if (!next.value) break;
           yield* this.runCompactJob(
@@ -1575,6 +1782,19 @@ export class PiProvider implements AgentProvider {
         if (next.other.done) break;
         const message = next.other.value;
         if (signal.aborted) break;
+        const pendingModel = runtime.pendingModel;
+        const pendingThinkingLevel = runtime.pendingThinkingLevel;
+        runtime.pendingModel = undefined;
+        runtime.pendingThinkingLevel = undefined;
+        if (pendingModel) {
+          await runtime.applyModel?.(pendingModel);
+        }
+        if (pendingThinkingLevel) {
+          await client.send({
+            type: "set_thinking_level",
+            level: pendingThinkingLevel,
+          });
+        }
         const projection = getUserPromptProjection(message);
         const userId = message.uuid ?? `pi-user-${Date.now()}`;
         yield {
@@ -1585,11 +1805,27 @@ export class PiProvider implements AgentProvider {
         };
 
         if (signal.aborted) break;
-        await client.send({
+        runtime.inTurn = true;
+        const promptResponse = await client.send({
           type: "prompt",
           message: projection.internalPrompt,
           images: this.imagesFromQueuedMessage(message),
+          // An extension may have started a run in the instant before this
+          // prompt: Pi rejects a bare prompt while streaming. A follow-up
+          // joins that run (ignored when Pi is idle) and settles with it.
+          streamingBehavior: "followUp",
         });
+        // An extension command (`/goal`, `/subagents ...`) answers the prompt
+        // itself and starts no run of its own, so no `agent_settled` follows.
+        // Any run it triggered arrives as agent-initiated events instead.
+        if (
+          isRecord(promptResponse.data) &&
+          promptResponse.data.disposition === "handled"
+        ) {
+          runtime.inTurn = false;
+          yield { type: "result", session_id: runtime.sessionId ?? sessionId };
+          continue;
+        }
 
         const stream: PiStreamState = {
           assistantId: null,
@@ -1604,35 +1840,17 @@ export class PiProvider implements AgentProvider {
             publicPrompt: projection.publicPrompt,
           },
         };
-        let settled = false;
-        while (!signal.aborted && !settled) {
-          const event = await client.nextEvent();
-          if (!event) {
-            throw new Error("Pi RPC exited before the turn settled");
-          }
-          if (event.type === "agent_settled") {
-            settled = true;
-            // A settled turn cannot still be backing off. Clear defensively in
-            // case the provider skipped `auto_retry_end` (an aborted turn does).
-            options.onRetryStatus?.(undefined);
-            yield {
-              type: "result",
-              session_id: runtime.sessionId ?? sessionId,
-            };
-            continue;
-          }
-          const emitted = await this.convertEvent(
-            event,
-            runtime.sessionId ?? sessionId,
+        try {
+          yield* this.streamUntilSettled(
+            client,
+            runtime,
+            sessionId,
             stream,
             options,
-            client,
             signal,
-            runtime,
           );
-          for (const sdkMessage of emitted) {
-            yield sdkMessage;
-          }
+        } finally {
+          runtime.inTurn = false;
         }
       }
     } catch (error) {
@@ -1651,6 +1869,165 @@ export class PiProvider implements AgentProvider {
       }
       runtime.client?.close();
     }
+  }
+
+  /**
+   * Stream one Pi run until `agent_settled`, then close it with a `result`.
+   * `aborted` on the settle event is the authoritative interrupt fact.
+   */
+  private async *streamUntilSettled(
+    client: PiRpcClient,
+    runtime: PiRuntimeRef,
+    fallbackSessionId: string,
+    stream: PiStreamState,
+    options: StartSessionOptions,
+    signal: AbortSignal,
+  ): AsyncGenerator<SDKMessage> {
+    while (!signal.aborted) {
+      const event = await client.nextEvent();
+      if (!event) {
+        if (signal.aborted) return;
+        throw new Error("Pi RPC exited before the turn settled");
+      }
+      if (event.type === "agent_settled") {
+        // Steering still queued here was dropped by the provider.
+        runtime.pendingSteers = [];
+        // A settled turn cannot still be backing off. Clear defensively in
+        // case the provider skipped `auto_retry_end` (an aborted turn does).
+        options.onRetryStatus?.(undefined);
+        yield {
+          type: "result",
+          session_id: runtime.sessionId ?? fallbackSessionId,
+          ...(event.aborted === true
+            ? { turnStatus: "interrupted" as const }
+            : {}),
+        };
+        return;
+      }
+      const emitted = await this.convertEvent(
+        event,
+        runtime.sessionId ?? fallbackSessionId,
+        stream,
+        options,
+        client,
+        signal,
+        runtime,
+      );
+      for (const sdkMessage of emitted) yield sdkMessage;
+    }
+  }
+
+  /**
+   * A Pi event that arrived while Yep had no prompt in flight.
+   *
+   * `agent_start` is a run Pi began on its own (an extension called
+   * `sendMessage(..., { triggerTurn })`). It is announced as an
+   * agent-initiated turn so the process is busy until it settles, exactly
+   * like a Yep prompt. An automatic compaction outside a run is framed the
+   * same way. Anything else (extension UI, queue updates) is converted
+   * without changing the turn state.
+   */
+  private async *runIdleEvent(
+    event: JsonRecord,
+    client: PiRpcClient,
+    runtime: PiRuntimeRef,
+    fallbackSessionId: string,
+    options: StartSessionOptions,
+    signal: AbortSignal,
+  ): AsyncGenerator<SDKMessage> {
+    const sessionId = () => runtime.sessionId ?? fallbackSessionId;
+    const stream: PiStreamState = {
+      assistantId: null,
+      blocks: new Map(),
+      sequence: 0,
+      toolCallOwners: new Map(),
+      toolOutputSnapshots: new Map(),
+    };
+    if (event.type === "agent_start") {
+      getLogger().info(
+        { event: "pi_agent_initiated_turn", sessionId: sessionId() },
+        "Pi started a run without a Yep prompt",
+      );
+      yield {
+        type: "system",
+        subtype: "turn_started",
+        session_id: sessionId(),
+        origin: "agent",
+      };
+      runtime.inTurn = true;
+      try {
+        yield* this.streamUntilSettled(
+          client,
+          runtime,
+          fallbackSessionId,
+          stream,
+          options,
+          signal,
+        );
+      } finally {
+        runtime.inTurn = false;
+      }
+      return;
+    }
+    if (event.type === "compaction_start") {
+      yield {
+        type: "system",
+        subtype: "turn_started",
+        session_id: sessionId(),
+        origin: "agent",
+      };
+      yield* await this.convertEvent(
+        event,
+        sessionId(),
+        stream,
+        options,
+        client,
+        signal,
+        runtime,
+      );
+      while (!signal.aborted) {
+        const next = await client.nextEvent();
+        if (!next) return;
+        if (next.type === "agent_start") {
+          // Overflow recovery retries the run right after compacting.
+          yield* this.streamUntilSettled(
+            client,
+            runtime,
+            fallbackSessionId,
+            stream,
+            options,
+            signal,
+          );
+          return;
+        }
+        yield* await this.convertEvent(
+          next,
+          sessionId(),
+          stream,
+          options,
+          client,
+          signal,
+          runtime,
+        );
+        if (next.type === "compaction_end") {
+          yield { type: "result", session_id: sessionId() };
+          return;
+        }
+      }
+      return;
+    }
+    // A late `agent_settled` (e.g. after an abort raced the prompt loop) has
+    // no open turn to close.
+    if (event.type === "agent_settled") return;
+    yield* await this.convertEvent(
+      event,
+      sessionId(),
+      stream,
+      options,
+      client,
+      signal,
+      runtime,
+    );
   }
 
   /**
@@ -2050,6 +2427,31 @@ export class PiProvider implements AgentProvider {
           sessionId,
         );
         return echo ? [echo] : [];
+      }
+      if (message.role === "user" && runtime) {
+        // A steering prompt delivered mid-turn: same echo, keyed by text
+        // because Pi drops Yep's uuid when it queues it. Pi may expand skill
+        // or template text, so fall back to the single outstanding steer.
+        const text = piUserEntryText({ message });
+        const index = runtime.pendingSteers.findIndex(
+          (pending) => pending.internalPrompt === text,
+        );
+        const pending =
+          index >= 0
+            ? runtime.pendingSteers.splice(index, 1)[0]
+            : runtime.pendingSteers.length === 1
+              ? runtime.pendingSteers.shift()
+              : undefined;
+        if (pending) {
+          const echo = await this.persistedUserEchoSdkMessage(
+            client,
+            runtime,
+            pending,
+            message,
+            sessionId,
+          );
+          return echo ? [echo] : [];
+        }
       }
       return [];
     }

@@ -7,10 +7,15 @@ import type {
 } from "@yep-anywhere/shared";
 import { createStreamAugmenter, markSubagent } from "../augments/index.js";
 import {
+  closeAllAgyWarmClients,
+  warmAgyClient as warmAgyClientState,
+} from "../sdk/providers/agy-prepare.js";
+import {
   type CodexNativeCapabilities,
   codexControlFailure,
 } from "../sdk/providers/codex-controls.js";
 import {
+  closeAllCursorPrepares,
   discardCursorPrepare as discardCursorPrepareState,
   prepareCursorSession as prepareCursorSessionState,
   warmCursorAuth as warmCursorAuthState,
@@ -25,7 +30,7 @@ import {
   normalizeStreamMessage,
 } from "../subscriptions.js";
 import type { Process } from "../supervisor/Process.js";
-import type { Supervisor } from "../supervisor/Supervisor.js";
+import type { ModelSettings, Supervisor } from "../supervisor/Supervisor.js";
 import type { ProcessEvent, ProcessInfo } from "../supervisor/types.js";
 import type { EventBus } from "../watcher/index.js";
 import type { RuntimeEventStore } from "./RuntimeEventStore.js";
@@ -192,6 +197,8 @@ export class EmbeddedRuntimeController implements RuntimeController {
     }
 
     await this.supervisor.shutdown();
+    await closeAllCursorPrepares();
+    await closeAllAgyWarmClients();
     await codexProvider.disposeBridgeSideConversations();
     for (const cleanup of this.journalSubscriptions.values()) cleanup();
     this.journalSubscriptions.clear();
@@ -229,8 +236,16 @@ export class EmbeddedRuntimeController implements RuntimeController {
     await discardCursorPrepareState(input);
   }
 
-  async warmCursorAuth(model?: string): Promise<void> {
-    await warmCursorAuthState(model);
+  async warmCursorAuth(input: { cwd: string; model?: string }): Promise<void> {
+    await warmCursorAuthState(input);
+  }
+
+  async warmAgy(input: { cwd: string }): Promise<void> {
+    await warmAgyClientState(input);
+  }
+
+  async closeAgyWarm(): Promise<void> {
+    await closeAllAgyWarmClients();
   }
 
   async listProcesses(): Promise<ProcessInfo[]> {
@@ -403,7 +418,10 @@ export class EmbeddedRuntimeController implements RuntimeController {
     await this.ensureJournalSubscription(result.process.sessionId);
     return {
       success: true,
-      process: { id: result.process.id },
+      process: {
+        id: result.process.id,
+        permissionMode: result.process.permissionMode,
+      },
       restarted: result.restarted,
     };
   }
@@ -545,10 +563,11 @@ export class EmbeddedRuntimeController implements RuntimeController {
   async deferMessage(
     sessionId: string,
     message: UserMessage,
+    modelSettings?: ModelSettings,
   ): Promise<{ queued: boolean }> {
     const process = this.supervisor.getProcessForSession(sessionId);
     if (!process) return { queued: false };
-    process.deferMessage(message);
+    process.deferMessage(message, modelSettings);
     return { queued: true };
   }
 
@@ -858,9 +877,9 @@ export class EmbeddedRuntimeController implements RuntimeController {
           data: { message: event.error?.message ?? event.reason },
         };
       case "retry-status":
-        // Transient backoff state, broadcast to clients through the event bus
-        // instead. Journaled records are replayed to late joiners, and a stale
-        // "retrying" replayed after the turn finished would be misleading.
+      case "background-work-change":
+        // Transient live state, broadcast to clients through the event bus /
+        // live subscription instead of the replayable journal.
         return null;
     }
   }

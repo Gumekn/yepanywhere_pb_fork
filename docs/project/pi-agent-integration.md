@@ -50,6 +50,15 @@ Pi RPC 是严格的一行一个 JSON 对象的 stdin/stdout 协议。Yep 使用�
 
 ## 模型范围
 
+Google AI Ultra 是官方 Pi 的一条原生 provider（`google-ai-ultra`）。Yep 用
+`pi auth check` 和 `pi --list-models google-ai-ultra` 判断登录和模型，不读取
+`~/.pi/agent/auth.json`。新建会话可以在「用 Google 账号登录」里走
+`pi auth login google-ai-ultra`；浏览器在 Yep 主机上时回调会自动完成，否则把
+最终的 `http://127.0.0.1` 网址粘回来。开会话时执行
+`pi --mode rpc --provider google-ai-ultra --model <id>`。没有保存过其他 Pi
+模型时，默认是 `gemini-4-hydrogen`。Gateway 的 API key 选择保持不变；选中
+某把 key 时不列出 Ultra 模型。`YEP_PI_GOOGLE_AI_ULTRA=off` 会隐藏这条订阅。设置了 `YEP_AGY_PROXY` 时，Pi 的 Google 登录、额度检查和模型请求走 Antigravity 同一个本机分流代理，只有 Google 域名走那个出口，工具命令仍直连。
+
 Pi 通过 provider-neutral `fetchLlmGatewayModels()` 读取 gateway
 `/v1/models` 结果，并复用每个模型声明的 endpoint 范围：
 
@@ -150,6 +159,17 @@ Supervisor 先用随机临时 ID 创建 `Process`，Pi 的真实 ID 要等 provi
 会话页的 display 订阅在请求 ID 已被替换时补发 `session-id-changed`；
 `/metadata` 按 `sessionIdAliases` / 进程当前 ID 返回真实 `session.id`；
 访问记录与已读标记在写入时解析别名，并在 ID 变更时迁移。
+
+### agent 自己发起的轮次与轮次状态
+
+扩展可以在 Yep 没有发 prompt 时启动新的一轮：`pi.sendMessage(..., { triggerTurn: true })`，例如 pi-subagents 异步子任务完成后的唤醒、goal 续跑。Pi RPC 照常输出 `agent_start` … `agent_settled`。Provider 在两次提问之间也读取 RPC 事件：
+
+- 空闲时收到 `agent_start`，发出 `system/turn_started`（`origin: "agent"`），`Process` 切到运行中，直到 `agent_settled` 的 `result` 才回到空闲；`agent_settled.aborted` 映射为 `turnStatus: "interrupted"`。空闲时的 `compaction_start` 同样包成一轮。
+- 此前这些事件留在 RPC 队列里没人读：会话显示空闲、transcript 停在一半就被判成中断；下一次提问还会先读到残留的 `agent_settled`，把新的一轮提前结束。
+- 提问一律带 `streamingBehavior: "followUp"`：如果扩展恰好在发送前启动了一轮，提问并入那一轮（Pi 空闲时忽略这个参数），不会被 Pi 以「Agent is already processing」拒绝。
+- 扩展命令（如 `/goal`）回应 `disposition: "handled"` 时没有自己的一轮，Yep 直接发 `result` 收尾；命令触发的一轮按 agent 自己发起的轮次处理。此前这种提问会一直等不到 `agent_settled`。
+
+会话的「上一轮状态」（`lastTurnStatus`）从原生记录派生：`stop`/`length` 为完成，`error` 为失败，`aborted`（以及记成错误的 abort）为**已中断**；记录停在一轮中间（结尾是提问、工具结果或 `toolUse`）为 **`incomplete`（未完成）**。同样的形状在 agent 仍在写入时也会出现，所以 `incomplete` 只在没有进程持有、也没有外部 agent 运行这个会话时展示（`presentLastTurnStatus`）。agy、MiniMax Code、dsh 复用同一套派生。
 
 ## 当前边界
 

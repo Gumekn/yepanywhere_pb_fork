@@ -1,4 +1,5 @@
 import {
+  type BackgroundWorkItem,
   type SessionKind,
   collapseEditForkFamilies,
   getSessionArchiveBlock,
@@ -123,15 +124,32 @@ function updateRuntimeSnapshot(
   session: GlobalSessionItem,
   ownership: GlobalSessionItem["ownership"],
   activity: GlobalSessionItem["activity"],
+  hasPendingBackgroundWork = false,
+  backgroundWork?: BackgroundWorkItem[],
 ): GlobalSessionItem["runtime"] {
-  const isBusy = isBusyActivity(activity) || ownership.owner === "external";
-  const block = isBusy ? getSessionArchiveBlock(ownership, activity) : {};
+  // Background work only counts for an owned process that is idle.
+  const background =
+    (hasPendingBackgroundWork || Boolean(backgroundWork?.length)) &&
+    ownership.owner === "self" &&
+    activity === "idle";
+  const isBusy =
+    isBusyActivity(activity) || ownership.owner === "external" || background;
+  const block = isBusy
+    ? getSessionArchiveBlock(ownership, activity, {
+        hasPendingBackgroundWork: background,
+      })
+    : {};
   return {
     ...session.runtime,
     ownership,
     activity,
     isBusy,
     hasResidentWorker: ownership.owner === "self" && activity === "idle",
+    hasPendingBackgroundWork: background || undefined,
+    backgroundWork:
+      background && backgroundWork && backgroundWork.length > 0
+        ? backgroundWork
+        : undefined,
     canArchive: !isBusy,
     archiveBlockCode: block.archiveBlockCode,
     archiveBlockReason: block.archiveBlockReason,
@@ -470,6 +488,7 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
             hasUnread: data.session.hasUnread ?? existing?.hasUnread,
             isArchived: data.session.isArchived ?? false,
             isStarred: data.session.isStarred ?? false,
+            isProviderPinned: data.session.isProviderPinned,
             lastTurnStatus: data.session.lastTurnStatus,
             lastErrorMessage: data.session.lastErrorMessage,
             retryStatus: data.session.retryStatus,
@@ -607,7 +626,13 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
                 ? undefined
                 : session.pendingInputType,
             activity,
-            runtime: updateRuntimeSnapshot(session, event.ownership, activity),
+            runtime: updateRuntimeSnapshot(
+              session,
+              event.ownership,
+              activity,
+              session.runtime?.hasPendingBackgroundWork,
+              session.runtime?.backgroundWork,
+            ),
           };
         }),
       );
@@ -658,6 +683,8 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
               session,
               session.ownership,
               event.activity,
+              event.hasPendingBackgroundWork,
+              event.backgroundWork,
             ),
           };
         }),
@@ -735,6 +762,7 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
           aiTitle: event.session.aiTitle,
           isArchived: event.session.isArchived,
           isStarred: event.session.isStarred,
+          isProviderPinned: event.session.isProviderPinned,
           createdBy: event.session.createdBy,
           originator: event.session.originator,
           source: event.session.source,

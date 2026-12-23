@@ -23,7 +23,11 @@ export interface CodexSessionContent {
  */
 export interface CursorTranscriptMessage {
   id: string;
-  role: "user" | "assistant" | "tool" | "compaction";
+  /**
+   * `notice` is a Cursor `<system_notification>` (a finished background task).
+   * It is not a user prompt and must not take a turn index.
+   */
+  role: "user" | "assistant" | "tool" | "compaction" | "notice";
   text: string;
   reasoning?: string;
   /** Ordered visible content, including native tool calls and results. */
@@ -63,6 +67,12 @@ export type UnifiedSession =
    * a linear Pi session so Pi's transcript projection can be reused.
    */
   | { provider: "mcode"; session: PiSessionContent }
+  /**
+   * Antigravity CLI steps (`~/.gemini/antigravity-cli/brain/<id>/
+   * .system_generated/logs/transcript_full.jsonl`) are adapted into a linear
+   * Pi session by the agy reader.
+   */
+  | { provider: "agy"; session: PiSessionContent }
   /**
    * DeepSeek Harness logs (`~/.dsh/sessions/.../session.v*.jsonl.zstd`) are
    * projected into a linear Pi session by the read-only dsh reader.

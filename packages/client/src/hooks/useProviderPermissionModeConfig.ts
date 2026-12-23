@@ -52,6 +52,50 @@ export function useProviderPermissionModeConfig(
     };
   }
 
+  if (provider === "agy") {
+    return {
+      labels: {
+        ...genericLabels,
+        default: t("modeAgyDefaultLabel"),
+        acceptEdits: t("modeAgyAcceptEditsLabel"),
+        auto: t("modeAgyAutoLabel"),
+        plan: t("modeAgyPlanLabel"),
+        bypassPermissions: t("modeAgyFullAccessLabel"),
+      },
+      descriptions: {
+        ...genericDescriptions,
+        default: t("modeAgyDefaultDescription"),
+        acceptEdits: t("modeAgyAcceptEditsDescription"),
+        auto: t("modeAgyAutoDescription"),
+        plan: t("modeAgyPlanDescription"),
+        bypassPermissions: t("modeAgyFullAccessDescription"),
+      },
+      title: t("newSessionAgyPermissionTitle"),
+      description: t("newSessionAgyPermissionDescription"),
+    };
+  }
+
+  if (provider === "dsh") {
+    return {
+      labels: {
+        ...genericLabels,
+        default: t("modeDshDefaultLabel"),
+        acceptEdits: t("modeDshAcceptEditsLabel"),
+        plan: t("modeDshPlanLabel"),
+        bypassPermissions: t("modeDshFullAccessLabel"),
+      },
+      descriptions: {
+        ...genericDescriptions,
+        default: t("modeDshDefaultDescription"),
+        acceptEdits: t("modeDshAcceptEditsDescription"),
+        plan: t("modeDshPlanDescription"),
+        bypassPermissions: t("modeDshFullAccessDescription"),
+      },
+      title: t("newSessionDshPermissionTitle"),
+      description: t("newSessionDshPermissionDescription"),
+    };
+  }
+
   if (provider === "cursor") {
     return {
       labels: {

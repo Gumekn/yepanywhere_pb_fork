@@ -1,8 +1,10 @@
 import { fromUrlProjectId, isUrlProjectId } from "@yep-anywhere/shared";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useNavigate } from "react-router-dom";
 import { api } from "../api/client";
-import { useToastContext } from "../contexts/ToastContext";
+import { useOptionalToastContext } from "../contexts/ToastContext";
+import { useRemoteBasePath } from "../hooks/useRemoteBasePath";
 import { useI18n } from "../i18n";
 import { appPath } from "../lib/apiPath";
 import { writeClipboardText } from "../lib/clipboard";
@@ -60,6 +62,18 @@ export function buildSessionInfoText(input: {
   projectId: string;
   title?: string | null;
   provider?: string;
+  /**
+   * Absolute provider file for this session, as resolved by the server. Omitted
+   * for sessions the provider cannot name (in-flight turns, bridge-only
+   * sessions), and the row disappears with it rather than printing a guess.
+   */
+  sourceFile?: string | null;
+  /**
+   * Set when the file lives on a remote executor's machine. `sourceFile` is
+   * then that machine's path, which this host may not be able to open, so the
+   * row says so instead of silently implying a local file.
+   */
+  sourceFileHost?: string | null;
 }): string {
   const { sessionId, projectId, title, provider } = input;
   const rows: Array<[string, string | undefined]> = [
@@ -68,6 +82,14 @@ export function buildSessionInfoText(input: {
     ["Provider", provider],
     ["Project", decodeProjectPath(projectId)],
     [
+      "File",
+      input.sourceFile
+        ? input.sourceFileHost
+          ? `${input.sourceFile} (on ${input.sourceFileHost}, not this machine)`
+          : input.sourceFile
+        : undefined,
+    ],
+    [
       "Link",
       `${window.location.origin}${appPath(
         `/projects/${projectId}/sessions/${sessionId}`,
@@ -75,13 +97,37 @@ export function buildSessionInfoText(input: {
     ],
     // The link above is a UI page. An agent on another machine cannot read the
     // provider's files there, but it can fetch this plain-text export.
-    ["Transcript", buildSessionTranscriptUrl(projectId, sessionId)],
+    ["Live transcript", buildSessionTranscriptUrl(projectId, sessionId)],
   ];
 
   return rows
     .filter(([, value]) => value && value.trim().length > 0)
     .map(([label, value]) => `${label}: ${value}`)
     .join("\n");
+}
+
+export async function copySessionInfo(input: {
+  sessionId: string;
+  projectId: string;
+  title?: string | null;
+  provider?: string;
+}): Promise<void> {
+  // Best-effort: a provider that cannot name its file yet (in-flight turn,
+  // bridge-only session) must not take the whole copy down with it, so the
+  // File row simply drops out.
+  const sourceFile = await api
+    .getSessionSourceFile(input.projectId, input.sessionId)
+    .catch(() => null);
+  await writeClipboardText(
+    buildSessionInfoText({
+      sessionId: input.sessionId,
+      projectId: input.projectId,
+      title: input.title,
+      provider: input.provider,
+      sourceFile: sourceFile?.path ?? null,
+      sourceFileHost: sourceFile?.remoteHost ?? null,
+    }),
+  );
 }
 
 export interface SessionMenuProps {
@@ -117,6 +163,8 @@ export interface SessionMenuProps {
   onGoal?: () => void;
   /** Use "..." icon instead of chevron */
   useEllipsisIcon?: boolean;
+  /** Optional visible label rendered beside the trigger icon */
+  triggerLabel?: string;
   /** Whether session sharing is configured */
   sharingConfigured?: boolean;
   /** Called to share the session as a snapshot */
@@ -152,11 +200,15 @@ export function SessionMenu({
   sharingConfigured,
   onShare,
   useEllipsisIcon = false,
+  triggerLabel,
   className = "",
   useFixedPositioning = false,
 }: SessionMenuProps) {
   const { t } = useI18n();
-  const { showToast } = useToastContext();
+  const toast = useOptionalToastContext();
+  const showToast = toast?.showToast;
+  const navigate = useNavigate();
+  const basePath = useRemoteBasePath();
   const projectPath = decodeProjectPath(projectId);
   const [isOpen, setIsOpen] = useState(false);
   const [isCloning, setIsCloning] = useState(false);
@@ -166,9 +218,11 @@ export function SessionMenu({
   const [isGeneratingTitle, setIsGeneratingTitle] = useState(false);
   const [isShareDialogOpen, setIsShareDialogOpen] = useState(false);
   const [dropdownPosition, setDropdownPosition] = useState<{
-    top: number;
+    top?: number;
+    bottom?: number;
     left?: number;
     right?: number;
+    maxHeight?: number;
   } | null>(null);
   const wrapperRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -224,24 +278,29 @@ export function SessionMenu({
         const rightPosition = window.innerWidth - rect.right;
         const margin = 8;
 
-        // Check if dropdown would overflow bottom of viewport
-        const wouldOverflowBottom =
-          rect.bottom + margin + dropdownHeight > window.innerHeight;
-
-        // Calculate vertical position - show above trigger if it would overflow bottom
-        const top = wouldOverflowBottom
-          ? rect.top - dropdownHeight - margin
-          : rect.bottom + margin;
+        const spaceBelow = window.innerHeight - rect.bottom - margin * 2;
+        const spaceAbove = rect.top - margin * 2;
+        const openAbove =
+          spaceBelow < dropdownHeight && spaceAbove > spaceBelow;
+        const verticalPosition = openAbove
+          ? {
+              bottom: window.innerHeight - rect.top + margin,
+              maxHeight: Math.max(120, spaceAbove),
+            }
+          : {
+              top: rect.bottom + margin,
+              maxHeight: Math.max(120, spaceBelow),
+            };
 
         // If right-aligned would overflow left edge, use left-aligned instead
         if (rect.right - dropdownWidth < margin) {
           setDropdownPosition({
-            top,
+            ...verticalPosition,
             left: rect.left,
           });
         } else {
           setDropdownPosition({
-            top,
+            ...verticalPosition,
             right: rightPosition,
           });
         }
@@ -313,13 +372,16 @@ export function SessionMenu({
     setDropdownPosition(null);
     triggerRef.current?.blur();
     try {
-      await writeClipboardText(
-        buildSessionInfoText({ sessionId, projectId, title, provider }),
-      );
-      showToast(t("sessionMenuInfoCopied"), "success");
+      await copySessionInfo({
+        sessionId,
+        projectId,
+        title,
+        provider,
+      });
+      showToast?.(t("sessionMenuInfoCopied"), "success");
     } catch (error) {
       console.error("Failed to copy session info:", error);
-      showToast(t("sessionMenuInfoCopyFailed"), "error");
+      showToast?.(t("sessionMenuInfoCopyFailed"), "error");
     }
   };
 
@@ -330,10 +392,10 @@ export function SessionMenu({
     triggerRef.current?.blur();
     try {
       await writeClipboardText(projectPath);
-      showToast(t("sessionMenuProjectPathCopied"), "success");
+      showToast?.(t("sessionMenuProjectPathCopied"), "success");
     } catch (error) {
       console.error("Failed to copy project directory:", error);
-      showToast(t("sessionMenuProjectPathCopyFailed"), "error");
+      showToast?.(t("sessionMenuProjectPathCopyFailed"), "error");
     }
   };
 
@@ -343,10 +405,10 @@ export function SessionMenu({
     triggerRef.current?.blur();
     try {
       await writeClipboardText(title?.trim() || t("sessionUntitled"));
-      showToast(t("sessionMenuTitleCopied"), "success");
+      showToast?.(t("sessionMenuTitleCopied"), "success");
     } catch (error) {
       console.error("Failed to copy session title:", error);
-      showToast(t("sessionMenuTitleCopyFailed"), "error");
+      showToast?.(t("sessionMenuTitleCopyFailed"), "error");
     }
   };
 
@@ -360,10 +422,10 @@ export function SessionMenu({
     try {
       const result = await api.generateSessionTitle(projectId, sessionId);
       await onTitleGenerated?.(result.title);
-      showToast(t("sessionTitleGenerated"), "success");
+      showToast?.(t("sessionTitleGenerated"), "success");
     } catch (error) {
       console.error("Failed to generate session title:", error);
-      showToast(
+      showToast?.(
         error instanceof Error
           ? error.message
           : t("sessionTitleGenerationFailed"),
@@ -403,10 +465,15 @@ export function SessionMenu({
   const dropdownStyle = useFixedPositioning
     ? {
         position: "fixed" as const,
-        top: dropdownPosition?.top ?? 100,
+        ...(dropdownPosition?.bottom !== undefined
+          ? { top: "auto" as const, bottom: dropdownPosition.bottom }
+          : { top: dropdownPosition?.top ?? 100 }),
         ...(dropdownPosition?.left !== undefined
           ? { left: dropdownPosition.left }
           : { right: dropdownPosition?.right ?? 20 }),
+        ...(dropdownPosition?.maxHeight !== undefined
+          ? { maxHeight: dropdownPosition.maxHeight }
+          : {}),
       }
     : undefined;
 
@@ -538,6 +605,29 @@ export function SessionMenu({
           <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
         </svg>
         {t("sessionMenuShareLink")}
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          handleAction(() =>
+            navigate(
+              `${basePath}/uploads?${new URLSearchParams({ projectId, sessionId })}`,
+            ),
+          )
+        }
+      >
+        <svg
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          aria-hidden="true"
+        >
+          <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+        </svg>
+        {t("sessionMenuUploads")}
       </button>
       {sharingConfigured && onShare && (
         <button type="button" onClick={handleShare} disabled={isSharing}>
@@ -726,6 +816,9 @@ export function SessionMenu({
           >
             <polyline points="6 9 12 15 18 9" />
           </svg>
+        )}
+        {triggerLabel && (
+          <span className="session-menu-trigger-label">{triggerLabel}</span>
         )}
       </button>
       {isOpen && renderDropdown()}

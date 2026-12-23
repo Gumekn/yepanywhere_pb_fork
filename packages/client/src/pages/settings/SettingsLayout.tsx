@@ -1,5 +1,6 @@
 import { Navigate, useNavigate, useParams } from "react-router-dom";
 import { PageHeader } from "../../components/PageHeader";
+import { useHideSplashOnReady } from "../../hooks/useHideSplashOnReady";
 import { useRemoteBasePath } from "../../hooks/useRemoteBasePath";
 import { useI18n } from "../../i18n";
 import {
@@ -74,7 +75,10 @@ export function SettingsLayout() {
     ...getSettingsCategories((key) => t(key as never)),
     getDevelopmentCategory((key) => t(key as never)),
   ];
-  if (category && !categories.some((item) => item.id === category)) {
+  const isValidCategory =
+    !category || categories.some((item) => item.id === category);
+  useHideSplashOnReady(isValidCategory);
+  if (!isValidCategory) {
     return <Navigate to={`${basePath}/settings`} replace />;
   }
 

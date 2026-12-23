@@ -12,8 +12,16 @@ import {
 import { getCodexSubagentMetadata } from "../codex/subagent.js";
 import { decodeProjectId, encodeProjectId } from "../projects/paths.js";
 import type { ProjectScanner } from "../projects/scanner.js";
+import {
+  agySessionIdFromWatchPath,
+  findAgySessionRecord,
+} from "../sessions/agy-store.js";
+import { readCursorHostHiddenSessionIds } from "../sessions/cursor-host-store.js";
 import { cursorSessionIdFromWatchPath } from "../sessions/cursor-reader.js";
-import { parseCursorMetaJson } from "../sessions/cursor-store.js";
+import {
+  readCursorSessionMeta,
+  resolveCursorSessionDbPath,
+} from "../sessions/cursor-store.js";
 import {
   readDshLogActivity,
   readDshSessionRecord,
@@ -22,10 +30,7 @@ import {
   findMcodeSessionRecord,
   mcodeSessionIdFromWatchPath,
 } from "../sessions/mcode-store.js";
-import {
-  type PiSessionTailActivity,
-  readPiSessionTailActivity,
-} from "../sessions/pi-files.js";
+import { presentLastTurnStatus } from "../sessions/session-runtime.js";
 import { readFirstLine } from "../utils/jsonl.js";
 import { BatchProcessor } from "../watcher/BatchProcessor.js";
 import type {
@@ -42,8 +47,13 @@ import {
   type ExternalProcessProbe,
   hasActiveExternalProviderProcess,
 } from "./externalProcessProbe.js";
+import {
+  type SessionTailActivity,
+  probeSessionTailActivity,
+} from "./session-tail-probe.js";
 import type {
   ContextUsage,
+  ProcessTurnOutcome,
   Project,
   SessionOwnership,
   SessionSummary,
@@ -63,7 +73,7 @@ interface ExternalSessionInfo {
   /**
    * Session log path, kept for providers whose liveness can be read back out
    * of the log when the process table has nothing to show (see
-   * {@link ExternalSessionTracker.getPiTailActivity}).
+   * {@link ExternalSessionTracker.getTailActivity}).
    */
   sessionFilePath?: string;
   timeoutId: ReturnType<typeof setTimeout>;
@@ -116,9 +126,15 @@ export interface ExternalSessionTrackerOptions {
     projectId: UrlProjectId,
   ) => Promise<SessionSummary | null>;
   /** Resolve ownership held by a standalone agent runtime. */
-  getRuntimeProcess?: (
-    sessionId: string,
-  ) => Promise<{ projectId: UrlProjectId } | null>;
+  getRuntimeProcess?: (sessionId: string) => Promise<{
+    projectId: UrlProjectId;
+    state?: AgentActivity;
+    hasPendingBackgroundWork?: boolean;
+    lastTurnOutcome?: ProcessTurnOutcome;
+    pid?: number;
+  } | null>;
+  /** List active standalone runtime processes so their PIDs are excluded from external probing. */
+  listRuntimeProcesses?: () => Promise<Array<{ pid?: number }>>;
 }
 
 /**
@@ -148,7 +164,16 @@ export class ExternalSessionTracker {
     projectId: UrlProjectId,
   ) => Promise<SessionSummary | null>;
   private getRuntimeProcess?: ExternalSessionTrackerOptions["getRuntimeProcess"];
+  private listRuntimeProcesses?: ExternalSessionTrackerOptions["listRuntimeProcesses"];
   private runtimeOwnedSessions = new Set<string>();
+  private runtimeOwnedDetails = new Map<
+    string,
+    {
+      state?: AgentActivity;
+      hasPendingBackgroundWork?: boolean;
+      lastTurnOutcome?: ProcessTurnOutcome;
+    }
+  >();
   /** Batches session parsing to prevent OOM from concurrent file reads */
   private sessionParser: BatchProcessor<SessionSummary | null>;
   /** Tracks sessions that have already emitted session-created */
@@ -186,6 +211,7 @@ export class ExternalSessionTracker {
       options.externalProcessProbe ?? hasActiveExternalProviderProcess;
     this.getSessionSummary = options.getSessionSummary;
     this.getRuntimeProcess = options.getRuntimeProcess;
+    this.listRuntimeProcesses = options.listRuntimeProcesses;
 
     // Initialize batch processor for session parsing
     // Limits concurrent JSONL parsing to prevent OOM during bulk file operations
@@ -199,15 +225,36 @@ export class ExternalSessionTracker {
         const now = new Date().toISOString();
 
         // Check if supervisor owns this session
+        const ownedProcess = this.supervisor.getProcessForSession(sessionId);
         const isOwned =
-          !!this.supervisor.getProcessForSession(sessionId) ||
-          this.runtimeOwnedSessions.has(sessionId);
+          !!ownedProcess || this.runtimeOwnedSessions.has(sessionId);
         const isExternal = this.externalSessions.has(sessionId);
 
         // Clean up external tracking if owned
         if (isOwned) {
           this.removeExternal(sessionId);
         }
+        // A transcript read while its owner is still writing it stops
+        // mid-turn; that is not an outcome to publish. An owned process
+        // that is idle has finished, so its history speaks for itself.
+        const runtimeDetail = this.runtimeOwnedDetails.get(sessionId);
+        summary.lastTurnStatus = presentLastTurnStatus(summary.lastTurnStatus, {
+          owner: isOwned ? "self" : isExternal ? "external" : "none",
+          ...(ownedProcess && typeof ownedProcess.getInfo === "function"
+            ? {
+                activity: ownedProcess.getInfo().state,
+                hasPendingBackgroundWork: ownedProcess.hasPendingBackgroundWork,
+                lastTurnOutcome: ownedProcess.lastTurnOutcome,
+              }
+            : runtimeDetail?.state
+              ? {
+                  activity: runtimeDetail.state,
+                  hasPendingBackgroundWork:
+                    runtimeDetail.hasPendingBackgroundWork,
+                  lastTurnOutcome: runtimeDetail.lastTurnOutcome,
+                }
+              : {}),
+        });
 
         // For owned sessions, we only emit session-updated (supervisor handles session-created).
         // For unowned sessions discovered from files, emit session-created the first time,
@@ -513,6 +560,7 @@ export class ExternalSessionTracker {
     this.externalSessions.clear();
     this.recentlyAborted.clear();
     this.runtimeOwnedSessions.clear();
+    this.runtimeOwnedDetails.clear();
     this.missingProjectWarningTimestamps.clear();
   }
 
@@ -542,6 +590,11 @@ export class ExternalSessionTracker {
       return;
     }
 
+    if (event.provider === "agy") {
+      await this.handleAgyFileChange(event);
+      return;
+    }
+
     if (event.provider === "dsh") {
       await this.handleDshFileChange(event);
       return;
@@ -559,8 +612,7 @@ export class ExternalSessionTracker {
     const runtimeProcess = process
       ? null
       : await this.getRuntimeProcess?.(sessionId);
-    if (runtimeProcess) this.runtimeOwnedSessions.add(sessionId);
-    else this.runtimeOwnedSessions.delete(sessionId);
+    this.recordRuntimeOwnership(sessionId, runtimeProcess);
     if (process || runtimeProcess) {
       // We own it - remove from external tracking if present
       this.removeExternal(sessionId);
@@ -654,8 +706,7 @@ export class ExternalSessionTracker {
     const runtimeProcess = process
       ? null
       : await this.getRuntimeProcess?.(sessionId);
-    if (runtimeProcess) this.runtimeOwnedSessions.add(sessionId);
-    else this.runtimeOwnedSessions.delete(sessionId);
+    this.recordRuntimeOwnership(sessionId, runtimeProcess);
 
     if (process || runtimeProcess) {
       this.removeExternal(sessionId);
@@ -683,10 +734,48 @@ export class ExternalSessionTracker {
   }
 
   /**
-   * DeepSeek Harness logs change when dsh Web or a dsh CLI runs a turn. Yep
-   * never owns these sessions; the log tail (open turn, pending approval or
-   * question) is the activity evidence, since dsh Web hosts every agent
-   * in-process and the process probe cannot attribute them to a project.
+   * Antigravity transcripts change when a terminal `agy` (or another ACP
+   * client) runs a turn. The catalog row supplies the cwd (project).
+   */
+  private async handleAgyFileChange(event: FileChangeEvent): Promise<void> {
+    const sessionId = agySessionIdFromWatchPath(event.path);
+    if (!sessionId) return;
+
+    const process = this.supervisor.getProcessForSession(sessionId);
+    const runtimeProcess = process
+      ? null
+      : await this.getRuntimeProcess?.(sessionId);
+    this.recordRuntimeOwnership(sessionId, runtimeProcess);
+
+    if (process || runtimeProcess) {
+      this.removeExternal(sessionId);
+      if (this.getSessionSummary) {
+        const getSessionSummary = this.getSessionSummary;
+        const projectId = process?.projectId ?? runtimeProcess?.projectId;
+        if (!projectId) return;
+        this.sessionParser.enqueue(sessionId, () =>
+          getSessionSummary(sessionId, projectId),
+        );
+      }
+      return;
+    }
+
+    if (this.isInAbortGracePeriod(sessionId)) return;
+
+    const record = await findAgySessionRecord(sessionId);
+    if (!record) return;
+
+    await this.handleUnownedSessionActivity(sessionId, {
+      provider: "agy",
+      projectId: encodeProjectId(record.cwd),
+      sessionFilePath: record.transcriptPath,
+    });
+  }
+
+  /**
+   * DeepSeek Harness logs change when either a Yep-managed dsh process or an
+   * external dsh CLI/Web instance runs a turn. Owned sessions refresh summary
+   * cache; unowned sessions fall back to log tail activity detection.
    */
   private async handleDshFileChange(event: FileChangeEvent): Promise<void> {
     // relativePath: <encoded-cwd>/<session-id>/<log file>
@@ -697,6 +786,26 @@ export class ExternalSessionTracker {
     const record = await readDshSessionRecord(sessionDir);
     if (!record) return;
     const sessionId = record.sessionId;
+
+    const process = this.supervisor.getProcessForSession(sessionId);
+    const runtimeProcess = process
+      ? null
+      : await this.getRuntimeProcess?.(sessionId);
+    this.recordRuntimeOwnership(sessionId, runtimeProcess);
+
+    if (process || runtimeProcess) {
+      this.removeExternal(sessionId);
+      if (this.getSessionSummary) {
+        const getSessionSummary = this.getSessionSummary;
+        const projectId = process?.projectId ?? runtimeProcess?.projectId;
+        if (!projectId) return;
+        this.sessionParser.enqueue(sessionId, () =>
+          getSessionSummary(sessionId, projectId),
+        );
+      }
+      return;
+    }
+
     if (this.isInAbortGracePeriod(sessionId)) return;
 
     const activity = await readDshLogActivity(record.logPath);
@@ -716,8 +825,7 @@ export class ExternalSessionTracker {
     const runtimeProcess = process
       ? null
       : await this.getRuntimeProcess?.(sessionId);
-    if (runtimeProcess) this.runtimeOwnedSessions.add(sessionId);
-    else this.runtimeOwnedSessions.delete(sessionId);
+    this.recordRuntimeOwnership(sessionId, runtimeProcess);
 
     if (process || runtimeProcess) {
       this.removeExternal(sessionId);
@@ -735,20 +843,22 @@ export class ExternalSessionTracker {
     if (this.isInAbortGracePeriod(sessionId)) return;
 
     const dir = path.dirname(event.path);
-    let cwd: string | null = null;
-    try {
-      cwd =
-        parseCursorMetaJson(await readFile(path.join(dir, "meta.json"), "utf8"))
-          ?.cwd ?? null;
-    } catch {
-      return;
+    const resolvedDb = await resolveCursorSessionDbPath(dir);
+    if (!resolvedDb) return;
+
+    if (resolvedDb.kind === "session.sqlite") {
+      const daemonDir = path.dirname(path.dirname(dir));
+      const hiddenIds = await readCursorHostHiddenSessionIds(daemonDir);
+      if (hiddenIds.has(sessionId)) return;
     }
-    if (!cwd) return;
+
+    const meta = await readCursorSessionMeta(dir);
+    if (!meta || meta.isArchived || !meta.cwd) return;
 
     await this.handleUnownedSessionActivity(sessionId, {
       provider: "cursor",
-      projectId: encodeProjectId(cwd),
-      sessionFilePath: path.join(dir, "store.db"),
+      projectId: encodeProjectId(meta.cwd),
+      sessionFilePath: resolvedDb.dbPath,
     });
   }
 
@@ -770,8 +880,7 @@ export class ExternalSessionTracker {
     const runtimeProcess = process
       ? null
       : await this.getRuntimeProcess?.(sessionId);
-    if (runtimeProcess) this.runtimeOwnedSessions.add(sessionId);
-    else this.runtimeOwnedSessions.delete(sessionId);
+    this.recordRuntimeOwnership(sessionId, runtimeProcess);
 
     if (process || runtimeProcess) {
       this.removeExternal(sessionId);
@@ -807,6 +916,7 @@ export class ExternalSessionTracker {
     if (meta.isSubagent) {
       this.removeExternal(sessionId);
       this.runtimeOwnedSessions.delete(sessionId);
+      this.runtimeOwnedDetails.delete(sessionId);
       this.createdSessions.delete(sessionId);
       this.sessionStateCache.delete(sessionId);
       return;
@@ -816,8 +926,7 @@ export class ExternalSessionTracker {
     const runtimeProcess = process
       ? null
       : await this.getRuntimeProcess?.(sessionId);
-    if (runtimeProcess) this.runtimeOwnedSessions.add(sessionId);
-    else this.runtimeOwnedSessions.delete(sessionId);
+    this.recordRuntimeOwnership(sessionId, runtimeProcess);
     if (process || runtimeProcess) {
       this.removeExternal(sessionId);
       // Still parse to detect title/messageCount changes for owned sessions
@@ -841,6 +950,7 @@ export class ExternalSessionTracker {
     await this.handleUnownedSessionActivity(sessionId, {
       provider: event.provider,
       projectId,
+      sessionFilePath: event.path,
     });
     await this.ensureCodexSessionCreated(
       sessionId,
@@ -931,21 +1041,21 @@ export class ExternalSessionTracker {
     sessionId: string,
     info: ExternalSessionCandidate,
   ): Promise<void> {
-    const [activeExternalProcess, piTailActivity] = await Promise.all([
+    const [activeExternalProcess, tailActivity] = await Promise.all([
       this.checkExternalProcessForInfo(info),
-      this.getPiTailActivity(info),
+      this.getTailActivity(info),
     ]);
 
     // A Pi process can sit idle in the same cwd indefinitely, and the process
     // probe cannot identify which native session it has open. A terminal Pi
     // log tail is therefore the authoritative turn verdict for this session.
-    if (piTailActivity === "settled") {
+    if (tailActivity === "settled") {
       this.removeExternal(sessionId);
       this.enqueueSessionParse(sessionId, info);
       return;
     }
 
-    if (activeExternalProcess === false && piTailActivity !== "in-flight") {
+    if (activeExternalProcess === false && tailActivity !== "in-flight") {
       this.removeExternal(sessionId);
       this.enqueueSessionParse(sessionId, info);
       return;
@@ -955,7 +1065,7 @@ export class ExternalSessionTracker {
     // recent external file activity as active until the decay timeout expires.
     this.markExternal(
       sessionId,
-      piTailActivity === "in-flight"
+      tailActivity === "in-flight"
         ? { ...info, activity: info.activity ?? "in-turn" }
         : info,
     );
@@ -978,17 +1088,14 @@ export class ExternalSessionTracker {
    * Periodic validation bounds how long that evidence remains authoritative
    * without another file change, so a host that dies mid-turn is retired.
    */
-  private async getPiTailActivity(
+  private async getTailActivity(
     info: ExternalSessionCandidate,
-  ): Promise<PiSessionTailActivity> {
-    if (!info.sessionFilePath) return "unknown";
-    if (info.provider === "dsh") {
-      // Same contract as Pi: dsh Web runs agents in-process, so the log's
-      // open `turn/start` is the authoritative liveness evidence.
-      return (await readDshLogActivity(info.sessionFilePath)).turn;
-    }
-    if (info.provider !== "pi") return "unknown";
-    return readPiSessionTailActivity(info.sessionFilePath);
+  ): Promise<SessionTailActivity> {
+    // Each harness reads its own log (see session-tail-probe). Pi and dsh
+    // host agents in-process, so their open turn is the liveness evidence;
+    // agy, Codex and MiniMax Code settle a session whose CLI idles nearby.
+    return (await probeSessionTailActivity(info.provider, info.sessionFilePath))
+      .turn;
   }
 
   /**
@@ -996,14 +1103,58 @@ export class ExternalSessionTracker {
    * tail behind forever. File changes refresh `lastActivity`; once they stop for
    * the stale window, the tail can no longer keep ownership alive by itself.
    */
+  private recordRuntimeOwnership(
+    sessionId: string,
+    runtimeProcess:
+      | {
+          projectId: UrlProjectId;
+          state?: AgentActivity;
+          hasPendingBackgroundWork?: boolean;
+          lastTurnOutcome?: ProcessTurnOutcome;
+        }
+      | null
+      | undefined,
+  ): void {
+    if (runtimeProcess) {
+      this.runtimeOwnedSessions.add(sessionId);
+      this.runtimeOwnedDetails.set(sessionId, {
+        state: runtimeProcess.state,
+        hasPendingBackgroundWork: runtimeProcess.hasPendingBackgroundWork,
+        lastTurnOutcome: runtimeProcess.lastTurnOutcome,
+      });
+    } else {
+      this.runtimeOwnedSessions.delete(sessionId);
+      this.runtimeOwnedDetails.delete(sessionId);
+    }
+  }
+
   private async hasRecentLiveTurnEvidence(
     info: ExternalSessionInfo,
-    activity?: PiSessionTailActivity,
+    activity?: SessionTailActivity,
   ): Promise<boolean> {
     if (Date.now() - info.lastActivity.getTime() >= this.piInFlightStaleMs) {
+      if (info.provider === "agy" && info.sessionFilePath) {
+        const brainMatch =
+          /^(.*)[\\/]brain[\\/]([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[\\/]|$)/iu.exec(
+            info.sessionFilePath,
+          );
+        if (brainMatch?.[1] && brainMatch[2]) {
+          const record = await findAgySessionRecord(brainMatch[2], {
+            dataDir: brainMatch[1],
+          });
+          if (
+            record?.status === "CASCADE_RUN_STATUS_RUNNING" &&
+            Date.now() - record.updatedAtMs < 30 * 60_000
+          ) {
+            return (
+              (activity ?? (await this.getTailActivity(info))) === "in-flight"
+            );
+          }
+        }
+      }
       return false;
     }
-    return (activity ?? (await this.getPiTailActivity(info))) === "in-flight";
+    return (activity ?? (await this.getTailActivity(info))) === "in-flight";
   }
 
   private enqueueSessionParse(
@@ -1106,11 +1257,11 @@ export class ExternalSessionTracker {
     const info = this.externalSessions.get(sessionId);
     if (!info) return;
 
-    const [activeExternalProcess, piTailActivity] = await Promise.all([
+    const [activeExternalProcess, tailActivity] = await Promise.all([
       this.checkExternalProcessForInfo(info),
-      this.getPiTailActivity(info),
+      this.getTailActivity(info),
     ]);
-    if (piTailActivity === "settled") {
+    if (tailActivity === "settled") {
       this.removeExternal(sessionId);
       return;
     }
@@ -1118,7 +1269,7 @@ export class ExternalSessionTracker {
     // whether the last recorded turn ever finished before retiring a session.
     if (
       activeExternalProcess === true ||
-      (await this.hasRecentLiveTurnEvidence(info, piTailActivity))
+      (await this.hasRecentLiveTurnEvidence(info, tailActivity))
     ) {
       info.timeoutId = this.createDecayTimeout(sessionId);
       return;
@@ -1141,17 +1292,17 @@ export class ExternalSessionTracker {
     const info = this.externalSessions.get(sessionId);
     if (!info) return;
 
-    const [activeExternalProcess, piTailActivity] = await Promise.all([
+    const [activeExternalProcess, tailActivity] = await Promise.all([
       this.checkExternalProcessForInfo(info),
-      this.getPiTailActivity(info),
+      this.getTailActivity(info),
     ]);
-    if (piTailActivity === "settled") {
+    if (tailActivity === "settled") {
       this.removeExternal(sessionId);
       return;
     }
     if (
       activeExternalProcess === false &&
-      !(await this.hasRecentLiveTurnEvidence(info, piTailActivity))
+      !(await this.hasRecentLiveTurnEvidence(info, tailActivity))
     ) {
       this.removeExternal(sessionId);
       return;
@@ -1170,10 +1321,17 @@ export class ExternalSessionTracker {
     const project = await this.resolveProjectForSession(info);
     if (!project?.path) return null;
 
-    const excludePids = this.supervisor
+    const localPids = this.supervisor
       .getAllProcesses()
       .map((process) => process.pid)
       .filter((pid): pid is number => typeof pid === "number");
+    const runtimeProcesses = await this.listRuntimeProcesses?.().catch(
+      () => undefined,
+    );
+    const runtimePids = (runtimeProcesses ?? [])
+      .map((process) => process.pid)
+      .filter((pid): pid is number => typeof pid === "number");
+    const excludePids = [...new Set([...localPids, ...runtimePids])];
 
     return this.externalProcessProbe({
       provider: info.provider,

@@ -5,7 +5,10 @@ import type {
   GeneratedArtifactManifest,
   GeneratedArtifactWarning,
 } from "@yep-anywhere/shared";
-import { isGeneratedArtifactDownloadUrl } from "@yep-anywhere/shared";
+import {
+  isGeneratedArtifactDownloadUrl,
+  isGeneratedArtifactRetention,
+} from "@yep-anywhere/shared";
 import {
   extractTextDelta,
   extractTextForFinalRender,
@@ -111,6 +114,14 @@ const FEISHU_CODEX_ERROR_COPY = {
     retryable: true,
     publicMessage: "Codex 当前繁忙，暂时无法处理请求。",
     nextAction: "请稍后重试。",
+  },
+  CODEX_NETWORK_ERROR: {
+    category: "network",
+    retryable: true,
+    publicMessage:
+      "Codex 无法连接 OpenAI/ChatGPT 后端，可能是网络或代理配置异常。",
+    nextAction:
+      "请检查网络与代理设置（如 macOS 系统代理或 Codex 代理配置）后重试。",
   },
   CODEX_AUTH_REQUIRED: {
     category: "auth",
@@ -1449,7 +1460,9 @@ function extractSafeToolName(message: Record<string, unknown>): string | null {
   return name || null;
 }
 
-function findSafeSplitIndex(text: string, limit: number): number {
+/** Always at least 1, so every split loop consumes text. */
+function findSafeSplitIndex(text: string, rawLimit: number): number {
+  const limit = Math.max(1, Math.floor(rawLimit));
   if (text.length <= limit) return text.length;
   const paragraph = text.lastIndexOf("\n\n", limit);
   if (paragraph >= Math.floor(limit * 0.5)) return paragraph + 2;
@@ -1458,7 +1471,8 @@ function findSafeSplitIndex(text: string, limit: number): number {
   return limit;
 }
 
-function splitText(text: string, limit: number): string[] {
+function splitText(text: string, rawLimit: number): string[] {
+  const limit = Math.max(1, Math.floor(rawLimit));
   const chunks: string[] = [];
   let remaining = text;
   while (remaining.length > limit) {
@@ -1506,10 +1520,6 @@ function managedArtifacts(value: unknown): GeneratedArtifactManifest[] {
     const kind = artifact?.kind;
     const sizeBytes = artifact?.sizeBytes;
     const sha256 = artifact?.sha256;
-    const expiresAtMs =
-      typeof retention?.expiresAt === "string"
-        ? Date.parse(retention.expiresAt)
-        : Number.NaN;
     if (
       artifact?.schemaVersion !== 1 ||
       typeof artifact.id !== "string" ||
@@ -1542,10 +1552,7 @@ function managedArtifacts(value: unknown): GeneratedArtifactManifest[] {
       typeof source.threadId !== "string" ||
       typeof source.turnId !== "string" ||
       typeof source.itemId !== "string" ||
-      retention?.policy !== "temporary" ||
-      typeof retention.expiresAt !== "string" ||
-      !Number.isFinite(expiresAtMs) ||
-      expiresAtMs <= Date.now() ||
+      !isGeneratedArtifactRetention(retention) ||
       typeof artifact.downloadUrl !== "string" ||
       !isGeneratedArtifactDownloadUrl(artifact.downloadUrl) ||
       !artifact.downloadUrl.endsWith(
@@ -1577,10 +1584,7 @@ function managedArtifacts(value: unknown): GeneratedArtifactManifest[] {
           turnId: source.turnId,
           itemId: source.itemId,
         },
-        retention: {
-          policy: "temporary",
-          expiresAt: retention.expiresAt,
-        },
+        retention: structuredClone(retention),
         downloadUrl: artifact.downloadUrl,
         ...(typeof artifact.previewUrl === "string"
           ? { previewUrl: artifact.previewUrl }

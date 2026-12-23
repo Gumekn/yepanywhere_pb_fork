@@ -5,6 +5,7 @@ import {
   useSearchParams,
 } from "react-router-dom";
 import { FileViewer } from "../components/FileViewer";
+import { useHideSplashOnReady } from "../hooks/useHideSplashOnReady";
 import { useI18n } from "../i18n";
 import { type FileRef, filePageRoute } from "../lib/fileRef";
 
@@ -16,6 +17,7 @@ import { type FileRef, filePageRoute } from "../lib/fileRef";
  */
 export function FilePage() {
   const { t } = useI18n();
+  useHideSplashOnReady(true);
   const navigate = useNavigate();
   const params = useParams<{ projectId: string }>();
   const [searchParams] = useSearchParams();
@@ -23,6 +25,7 @@ export function FilePage() {
   const projectId =
     params.projectId ?? searchParams.get("projectId") ?? undefined;
   const line = Number.parseInt(searchParams.get("line") ?? "", 10);
+  const lineEnd = Number.parseInt(searchParams.get("lineEnd") ?? "", 10);
   const backTo = projectId ? `/projects/${projectId}` : "/projects";
   const backLabel = projectId
     ? t("fileBackToProject" as never)
@@ -46,6 +49,7 @@ export function FilePage() {
     path: filePath,
     ...(projectId && { projectId }),
     ...(Number.isFinite(line) && { lineNumber: line }),
+    ...(Number.isFinite(lineEnd) && { lineEnd }),
   };
 
   return (

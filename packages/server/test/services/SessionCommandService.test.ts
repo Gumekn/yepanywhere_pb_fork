@@ -804,7 +804,7 @@ describe("SessionCommandService runtime boundary", () => {
     }
   });
 
-  it("refuses to resume read-only dsh sessions", async () => {
+  it("resumes native dsh sessions through the runtime controller", async () => {
     const projectPath = mkdtempSync(join(tmpdir(), "session-command-dsh-"));
     try {
       const projectId = encodeProjectId(projectPath);
@@ -819,7 +819,13 @@ describe("SessionCommandService runtime boundary", () => {
         lastActivity: null,
         provider: "dsh" as const,
       } satisfies Project;
-      const resumeSession = vi.fn(async () => processSnapshot());
+      const resumeSession = vi.fn(async () =>
+        processSnapshot({
+          sessionId: "session-dsh",
+          projectPath,
+          provider: "dsh",
+        }),
+      );
       const dshReader = {
         getSessionSummary: vi.fn(async (sessionId: string) => ({
           id: sessionId,
@@ -844,25 +850,13 @@ describe("SessionCommandService runtime boundary", () => {
         sessionInteractionService: interactionService(),
       });
 
-      await expect(
-        service.resume({
-          projectId,
-          sessionId: "session-dsh",
-          body: { message: "continue" },
-        }),
-      ).resolves.toMatchObject({
-        ok: false,
-        status: 409,
-        body: { code: "read_only_provider" },
+      const res = await service.resume({
+        projectId,
+        sessionId: "session-dsh",
+        body: { message: "continue" },
       });
-      await expect(
-        service.create({ projectId, body: { provider: "dsh" } }),
-      ).resolves.toMatchObject({
-        ok: false,
-        status: 409,
-        body: { code: "read_only_provider" },
-      });
-      expect(resumeSession).not.toHaveBeenCalled();
+      expect(res.ok).toBe(true);
+      expect(resumeSession).toHaveBeenCalledOnce();
     } finally {
       rmSync(projectPath, { recursive: true, force: true });
     }
@@ -1058,6 +1052,35 @@ describe("SessionCommandService runtime boundary", () => {
         duplicate: true,
         processId: snapshot.id,
       },
+    });
+    expect(queueMessage).not.toHaveBeenCalled();
+  });
+
+  it("rejects attachments that do not name a managed upload", async () => {
+    const queueMessage = vi.fn();
+    const service = createService({
+      getProcessSnapshotForSession: vi.fn(async () => processSnapshot()),
+      queueMessage,
+    });
+
+    await expect(
+      service.queue({
+        sessionId: "session-1",
+        body: {
+          message: "read this",
+          attachments: [
+            {
+              path: "/etc/passwd",
+              originalName: "passwd",
+              mimeType: "text/plain",
+            },
+          ],
+        },
+      }),
+    ).resolves.toMatchObject({
+      ok: false,
+      status: 400,
+      body: { error: "Attachment is not a managed upload" },
     });
     expect(queueMessage).not.toHaveBeenCalled();
   });
@@ -1387,6 +1410,7 @@ describe("SessionCommandService runtime boundary", () => {
       });
       const attachment = {
         id: "123e4567-e89b-12d3-a456-426614174000",
+        ref: "/api/projects/p/sessions/s/upload/123e4567-e89b-12d3-a456-426614174000_screen.png",
         originalName: "screen.png",
         name: "screen.png",
         path: join(projectPath, "screen.png"),
@@ -1399,10 +1423,13 @@ describe("SessionCommandService runtime boundary", () => {
           projectId,
           sessionId: "thread-openai",
           excludeFailedTurn: true,
-          origin: { createdBy: "channel", originChannel: "feishu" },
+          origin: {
+            createdBy: "channel",
+            originChannel: "feishu",
+            serverAttachments: [attachment],
+          },
           body: {
             message: "Inspect this screenshot",
-            attachments: [attachment],
             provider: "codex",
             model: "deepseek-v4-flash-vision-exp",
             tempId: "feishu-source-failover",
@@ -1764,5 +1791,134 @@ describe("SessionCommandService runtime boundary", () => {
       undefined,
     );
     expect(subscribeSession).toHaveBeenCalledWith("session-1", emit, undefined);
+  });
+
+  it("carries composer model settings on deferred queue and clears stale Pi gateway config", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "session-command-model-"));
+    try {
+      const metadata = new SessionMetadataService({ dataDir });
+      await metadata.initialize();
+      await metadata.setProvider("pi-session-1", "pi");
+      await metadata.setLlmGatewayConfig("pi-session-1", {
+        model: "gateway/old-model",
+        requestProtocol: "anthropic",
+        limits: { context: 64_000, output: 8_000 },
+      });
+
+      const deferMessage = vi.fn(async () => ({ queued: true }));
+      const service = createService(
+        {
+          getProcessSnapshotForSession: vi.fn(async () =>
+            processSnapshot({
+              sessionId: "pi-session-1",
+              provider: "pi",
+              model: "gateway/old-model",
+            }),
+          ),
+          deferMessage,
+        },
+        { metadata },
+      );
+
+      const res = await service.queue({
+        sessionId: "pi-session-1",
+        body: {
+          message: "next turn",
+          deferred: true,
+          model: "gateway/new-model",
+          modelSwitch: true,
+          reasoningEffort: "high",
+          effortSwitch: true,
+        },
+      });
+      expect(res).toMatchObject({
+        ok: true,
+        body: { queued: true, deferred: true },
+      });
+      expect(deferMessage).toHaveBeenCalledWith(
+        "pi-session-1",
+        expect.objectContaining({ text: "next turn" }),
+        expect.objectContaining({
+          model: "gateway/new-model",
+          applyModelChange: true,
+          applyReasoningEffortChange: true,
+          reasoningEffort: "high",
+          llmGatewayConfig: undefined,
+        }),
+      );
+      expect(metadata.getLlmGatewayConfig("pi-session-1")).toBeUndefined();
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps applyModelChange false for effort-only switches", async () => {
+    const queueMessage = vi.fn(async () => ({
+      success: true as const,
+      process: { id: "process-1" },
+      restarted: false,
+    }));
+    const service = createService({
+      getProcessSnapshotForSession: vi.fn(async () =>
+        processSnapshot({
+          sessionId: "agy-1",
+          provider: "agy",
+          model: "gemini-4-neon-high",
+        }),
+      ),
+      queueMessage,
+    });
+
+    const res = await service.queue({
+      sessionId: "agy-1",
+      body: {
+        message: "adjust effort",
+        reasoningEffort: "medium",
+        effortSwitch: true,
+      },
+    });
+    expect(res).toMatchObject({ ok: true });
+    const call = queueMessage.mock.calls[0]?.[0] as {
+      modelSettings?: {
+        model?: string;
+        applyModelChange?: boolean;
+        applyReasoningEffortChange?: boolean;
+        reasoningEffort?: string;
+      };
+    };
+    expect(call.modelSettings?.applyModelChange).toBeUndefined();
+    expect(call.modelSettings?.applyReasoningEffortChange).toBe(true);
+    expect(call.modelSettings?.reasoningEffort).toBe("medium");
+  });
+
+  it("maps session_busy queue errors to HTTP 409", async () => {
+    const service = createService({
+      getProcessSnapshotForSession: vi.fn(async () =>
+        processSnapshot({
+          sessionId: "gemini-1",
+          provider: "gemini-acp",
+          model: "gemini-2.5-pro",
+          state: "in-turn",
+        }),
+      ),
+      queueMessage: vi.fn(async () => ({
+        success: false as const,
+        error: "session_busy",
+      })),
+    });
+
+    const res = await service.queue({
+      sessionId: "gemini-1",
+      body: {
+        message: "switch now",
+        model: "gemini-2.5-flash",
+        modelSwitch: true,
+      },
+    });
+    expect(res).toMatchObject({
+      ok: false,
+      status: 409,
+      body: { code: "session_busy" },
+    });
   });
 });

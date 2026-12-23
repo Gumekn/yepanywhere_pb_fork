@@ -50,7 +50,7 @@ Codex 的 `/` 命令全部由 TUI 在本地解析（`references/codex/codex-rs/t
 | 命令 | 实际路径 | 处理 |
 | --- | --- | --- |
 | `compact` | `thread/compact/start`（空闲时 resume 后执行） | 保留 |
-| `model` | Yep `ModelSwitchModal`，下一 turn 覆盖 | 保留 |
+| `model` | Yep `SessionModelPicker`（输入框工具栏的「下一条消息的模型」），下次发送时生效 | 保留 |
 | `side`、`btw` | Yep 旁路 → `thread/fork(ephemeral)` | 保留（仅 capability 可用时） |
 | `review` | `review/start` 控制已存在，未接到命令 | 接线后保留 |
 | `goal` | `thread/goal/*` 与 `GoalModal` 已存在，未接到命令 | 接线后保留 |

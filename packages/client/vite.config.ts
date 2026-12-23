@@ -63,6 +63,12 @@ export default defineConfig({
     // Mermaid and document previews are lazy-loaded, but a few of their
     // minified chunks legitimately exceed Vite's generic 500 kB default.
     chunkSizeWarningLimit: 750,
+    // Keep font files (including small KaTeX .woff2 fonts like Size3) emitted
+    // as separate assets instead of data: URIs so CSP `font-src 'self'` allows them.
+    assetsInlineLimit(filePath) {
+      if (/\.(?:woff2?|ttf|otf|eot)$/i.test(filePath)) return false;
+      return undefined;
+    },
     rollupOptions: {
       output: {
         manualChunks(id) {

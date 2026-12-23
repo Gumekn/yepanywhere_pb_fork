@@ -365,6 +365,52 @@ describe("Sidebar recent session browsing", () => {
     ]);
   });
 
+  it("keeps old Cursor App pins in the recent card, below Yep pins, with a distinct badge", () => {
+    const cursorPinned = createSession({
+      id: "cursor-pinned",
+      title: "Cursor Pinned",
+      provider: "cursor",
+      updatedAt: "2025-02-01T00:00:00.000Z",
+      isProviderPinned: true,
+    });
+    const yepPinned = createSession({
+      id: "yep-pinned",
+      title: "Yep Pinned",
+      updatedAt: "2025-01-01T00:00:00.000Z",
+      isStarred: true,
+    });
+    const newerSession = createSession({
+      id: "newer-session",
+      title: "Newer Session",
+      updatedAt: new Date().toISOString(),
+    });
+
+    const { container } = renderSidebar([
+      newerSession,
+      cursorPinned,
+      yepPinned,
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: /Project 1/i }));
+
+    expect(sessionTitleOrder(container)).toEqual([
+      "Yep Pinned",
+      "Cursor Pinned",
+      "Newer Session",
+    ]);
+    const cursorRow = screen.getByText("Cursor Pinned").closest("li");
+    expect(cursorRow?.classList.contains("provider-pinned")).toBe(true);
+    // A Cursor App pin is not Yep's pin.
+    expect(cursorRow?.classList.contains("pinned")).toBe(false);
+    expect(
+      cursorRow?.querySelector(".session-provider-pin-badge")?.textContent,
+    ).toBe("Cursor");
+    expect(
+      screen.getByRole("img", {
+        name: "Pinned in the Cursor app (read-only in Yep)",
+      }),
+    ).toBeTruthy();
+  });
+
   it("moves the project Git summary out of the crowded project title", () => {
     const project: Project = {
       id: "project-1",
@@ -406,6 +452,58 @@ describe("Sidebar recent session browsing", () => {
     expect(screen.getByRole("dialog").textContent).toContain(
       "feature/sidebar-details",
     );
+  });
+
+  it("rolls waiting approvals and questions up to the collapsed project row", () => {
+    const { container, unmount } = renderSidebar([
+      createSession({
+        id: "approval",
+        title: "Approval Session",
+        activity: "waiting-input",
+        pendingInputType: "tool-approval",
+      }),
+      createSession({
+        id: "running",
+        title: "Running Session",
+        activity: "in-turn",
+      }),
+      createSession({ id: "idle", title: "Idle Session" }),
+    ]);
+
+    const needsInput = container.querySelector(
+      ".sidebar-project-status--needs-input",
+    );
+    expect(needsInput?.textContent).toBe("Approval");
+    expect(needsInput?.getAttribute("title")).toBe(
+      "Waiting for you (1): Approval Session",
+    );
+    // A waiting session is not double-counted as running.
+    expect(
+      container.querySelector(".sidebar-project-status--running")?.textContent,
+    ).toBe("1");
+    unmount();
+
+    const mixed = renderSidebar([
+      createSession({
+        id: "approval",
+        title: "Approval Session",
+        activity: "waiting-input",
+        pendingInputType: "tool-approval",
+      }),
+      createSession({
+        id: "question",
+        title: null,
+        activity: "waiting-input",
+        pendingInputType: "user-question",
+      }),
+    ]);
+    const mixedBadge = mixed.container.querySelector(
+      ".sidebar-project-status--needs-input",
+    );
+    expect(mixedBadge?.textContent).toBe("Needs you2");
+    expect(
+      mixed.container.querySelector(".sidebar-project-status--running"),
+    ).toBeNull();
   });
 
   it("fetches remotes for visible git projects when refreshing recent sessions", async () => {

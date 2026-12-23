@@ -73,3 +73,64 @@ describe("Codex service tier badge", () => {
     expect(container.textContent).not.toContain("Fast");
   });
 });
+
+describe("Cursor model parameter badge", () => {
+  it.each([
+    ["en", "Fast off", "High"],
+    ["zh-CN", "Fast 关", "高"],
+  ])("shows Fast off for %s", async (locale, fastLabel, effortLabel) => {
+    localStorage.setItem(UI_KEYS.locale, locale);
+    render(
+      <I18nProvider>
+        <ProviderBadge
+          provider="cursor"
+          model="grok-4.7[context=500k,reasoning_effort=high,fast=false]"
+        />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByText(`Grok-4.7 · 500K · ${effortLabel} · ${fastLabel}`),
+      ).toBeTruthy();
+    });
+  });
+
+  it("shows Fast when the expression turns it on", async () => {
+    localStorage.setItem(UI_KEYS.locale, "en");
+    render(
+      <I18nProvider>
+        <ProviderBadge
+          provider="cursor"
+          model="grok-4.7[context=500k,reasoning_effort=high,fast=true]"
+        />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByText("Grok-4.7 · 500K · High · Fast")).toBeTruthy();
+    });
+  });
+
+  it("splits a legacy variant into effort and Fast", () => {
+    const { container } = render(
+      <ProviderBadge provider="cursor" model="gpt-5.6-sol-high-fast" />,
+    );
+    expect(container.textContent).toContain("Gpt-5.6-sol");
+    expect(container.textContent).toContain("High");
+    expect(container.textContent).toContain("Fast");
+    expect(container.textContent).not.toContain("Gpt-5.6-sol-high-fast");
+  });
+
+  it("shows only the effort encoded in a legacy variant", async () => {
+    localStorage.setItem(UI_KEYS.locale, "zh-CN");
+    render(
+      <I18nProvider>
+        <ProviderBadge provider="cursor" model="claude-opus-5-5-high" />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByText("Opus 5.5 · 高")).toBeTruthy();
+    });
+    expect(screen.queryByText(/Fast/)).toBeNull();
+    expect(screen.queryByText(/300K/)).toBeNull();
+  });
+});

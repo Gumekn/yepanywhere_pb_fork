@@ -8,10 +8,12 @@ import type {
 } from "@yep-anywhere/shared";
 import { type ComponentProps, memo } from "react";
 import { api } from "../api/client";
+import { BackgroundWorkBanner } from "../components/BackgroundWorkBanner";
 import { MessageInput, type UploadProgress } from "../components/MessageInput";
 import { MessageInputToolbar } from "../components/MessageInputToolbar";
 import { MessageList } from "../components/MessageList";
 import { QuestionAnswerPanel } from "../components/QuestionAnswerPanel";
+import type { SessionModelPickerProps } from "../components/SessionModelPicker";
 import { SideConversationButton } from "../components/SideConversationButton";
 import { SessionMessagesSkeleton } from "../components/Skeleton";
 import { ToolApprovalPanel } from "../components/ToolApprovalPanel";
@@ -46,6 +48,7 @@ export const SessionTranscript = memo(function SessionTranscript({
   messages,
   renderItems,
   isProcessing,
+  latestTurnUsesUpdateTime,
   lastActivityAt,
   isCompacting,
   scrollTrigger,
@@ -79,6 +82,10 @@ export const SessionTranscript = memo(function SessionTranscript({
   displayRevision,
   sessionUpdatesConnected,
   selectedBranchId,
+  hasSideConversation,
+  openSideConversation,
+  onCloseSideConversation,
+  sideConversationBusy,
 }: {
   loading: boolean;
   projectId: string;
@@ -89,6 +96,7 @@ export const SessionTranscript = memo(function SessionTranscript({
   messages: TranscriptListProps["messages"];
   renderItems: TranscriptListProps["preprocessedItems"];
   isProcessing: boolean;
+  latestTurnUsesUpdateTime?: boolean;
   lastActivityAt: string | null;
   isCompacting: boolean;
   scrollTrigger: number;
@@ -122,6 +130,10 @@ export const SessionTranscript = memo(function SessionTranscript({
   displayRevision?: string;
   sessionUpdatesConnected: boolean;
   selectedBranchId?: string | null;
+  hasSideConversation?: boolean;
+  openSideConversation?: () => void;
+  onCloseSideConversation?: () => void | Promise<void>;
+  sideConversationBusy?: boolean;
 }) {
   const { t } = useI18n();
   return (
@@ -148,6 +160,7 @@ export const SessionTranscript = memo(function SessionTranscript({
                 preprocessedItems={renderItems}
                 provider={provider}
                 isProcessing={isProcessing}
+                latestTurnUsesUpdateTime={latestTurnUsesUpdateTime}
                 lastActivityAt={lastActivityAt}
                 isCompacting={isCompacting}
                 scrollTrigger={scrollTrigger}
@@ -177,22 +190,37 @@ export const SessionTranscript = memo(function SessionTranscript({
                 onTargetFocused={onTargetFocused}
                 transcriptKey={transcriptKey}
               />
-              {displayActivity && (
-                <div className="display-tool-group-state" role="status">
-                  {!sessionUpdatesConnected
-                    ? t("sessionDisplaySyncing")
-                    : displayActivity.state === "finishing"
-                      ? t("sessionDisplayFinishing")
-                      : displayActivity.state === "interrupted"
-                        ? t("sessionDisplayInterrupted")
-                        : displayActivity.state === "failed"
-                          ? t("sessionDisplayFailed")
-                          : displayActivity.state === "unknown" &&
-                              displayActivity.runningCount > 0
-                            ? t("sessionDisplayUnknown")
-                            : null}
-                </div>
-              )}
+              {displayActivity &&
+                (sessionUpdatesConnected &&
+                displayActivity.state === "background" ? (
+                  <BackgroundWorkBanner
+                    items={displayActivity.backgroundWork}
+                    onOpenSideConversation={
+                      hasSideConversation ? openSideConversation : undefined
+                    }
+                    onCloseSideConversation={
+                      hasSideConversation ? onCloseSideConversation : undefined
+                    }
+                    sideConversationBusy={sideConversationBusy}
+                  />
+                ) : (
+                  <div className="display-tool-group-state" role="status">
+                    {!sessionUpdatesConnected
+                      ? t("sessionDisplaySyncing")
+                      : displayActivity.state === "finishing"
+                        ? t("sessionDisplayFinishing")
+                        : displayActivity.state === "interrupted"
+                          ? t("sessionDisplayInterrupted")
+                          : displayActivity.state === "incomplete"
+                            ? t("sessionDisplayIncomplete")
+                            : displayActivity.state === "failed"
+                              ? t("sessionDisplayFailed")
+                              : displayActivity.state === "unknown" &&
+                                  displayActivity.runningCount > 0
+                                ? t("sessionDisplayUnknown")
+                                : null}
+                  </div>
+                ))}
               {displayActivity && displayActivity.tools.length > 0 && (
                 <div className="display-current-activity">
                   <div className="display-tool-group-state">
@@ -259,6 +287,7 @@ export const SessionComposer = memo(function SessionComposer({
   editRewindActive,
   attachments,
   onAttach,
+  onAttachExisting,
   onRemoveAttachment,
   onRestoreAttachment,
   attachmentOrder,
@@ -266,6 +295,7 @@ export const SessionComposer = memo(function SessionComposer({
   commandButtons,
   onCommandMenuOpen,
   onCustomCommand,
+  modelPicker,
   onDraftControlsReady,
   onQuestionSubmit,
   onDeny,
@@ -312,6 +342,10 @@ export const SessionComposer = memo(function SessionComposer({
   editRewindActive: boolean;
   attachments: UploadedFile[];
   onAttach?: (files: File[], beforeAttachmentId?: string) => void;
+  onAttachExisting?: (
+    files: UploadedFile[],
+    beforeAttachmentId?: string,
+  ) => void;
   onRemoveAttachment: (id: string) => void;
   onRestoreAttachment: (file: UploadedFile) => void;
   attachmentOrder: string[];
@@ -319,6 +353,8 @@ export const SessionComposer = memo(function SessionComposer({
   commandButtons: AgentCommandConfig[];
   onCommandMenuOpen?: () => void;
   onCustomCommand?: (command: string) => boolean;
+  /** Composer model/effort picker; memoize it to keep the composer memo. */
+  modelPicker?: SessionModelPickerProps;
   onDraftControlsReady?: (controls: DraftControls) => void;
   onQuestionSubmit: (answers: UserQuestionAnswers) => Promise<void>;
   onDeny: () => Promise<void>;
@@ -341,12 +377,16 @@ export const SessionComposer = memo(function SessionComposer({
     !editRewindActive;
   const canQueue =
     !editRewindActive && status.owner !== "none" && processState !== "idle";
+  // Resume only when no process holds the session; an idle owned process
+  // simply takes the next message.
   const placeholder =
     status.owner === "external"
       ? t("sessionPlaceholderExternal")
-      : processState === "idle"
+      : status.owner === "none"
         ? t("sessionPlaceholderResume")
-        : t("sessionPlaceholderQueue");
+        : processState === "idle"
+          ? t("sessionPlaceholderContinue")
+          : t("sessionPlaceholderQueue");
 
   return (
     <footer className="session-input">
@@ -533,6 +573,7 @@ export const SessionComposer = memo(function SessionComposer({
             sessionId={sessionId}
             attachments={attachments}
             onAttach={onAttach}
+            onAttachExisting={onAttachExisting}
             onRemoveAttachment={onRemoveAttachment}
             onRestoreAttachment={onRestoreAttachment}
             attachmentOrder={attachmentOrder}
@@ -540,6 +581,7 @@ export const SessionComposer = memo(function SessionComposer({
             commandButtons={commandButtons}
             onCommandMenuOpen={onCommandMenuOpen}
             onCustomCommand={onCustomCommand}
+            modelPicker={modelPicker}
           />
         </div>
       </div>

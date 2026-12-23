@@ -2,7 +2,9 @@ import * as fs from "node:fs";
 import { stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import type { UrlProjectId } from "@yep-anywhere/shared";
-import { CURSOR_ACP_SESSIONS_DIR } from "../sessions/cursor-reader.js";
+import { findAgySessionRecord } from "../sessions/agy-store.js";
+import { findCursorSessionLocation } from "../sessions/cursor-host-store.js";
+import { getCursorSessionFileStats } from "../sessions/cursor-store.js";
 import { findDshSessionRecord } from "../sessions/dsh-store.js";
 import { findMcodeSessionRecord } from "../sessions/mcode-store.js";
 import { normalizeProviderGroup } from "../sessions/provider-groups.js";
@@ -15,6 +17,7 @@ type WatchProvider =
   | "pi"
   | "cursor"
   | "mcode"
+  | "agy"
   | "dsh";
 type ChangeSource = "fs-watch" | "poll";
 
@@ -233,9 +236,15 @@ export class FocusedSessionWatchManager {
     target.provider = resolved.provider;
 
     try {
-      const stats = await stat(resolved.filePath);
-      target.knownMtimeMs = stats.mtimeMs;
-      target.knownSize = stats.size;
+      const stats =
+        resolved.provider === "cursor"
+          ? await getCursorSessionFileStats(dirname(resolved.filePath))
+          : await stat(resolved.filePath).then((s) => ({
+              mtime: s.mtimeMs,
+              size: s.size,
+            }));
+      target.knownMtimeMs = stats?.mtime ?? null;
+      target.knownSize = stats?.size ?? null;
     } catch {
       target.knownMtimeMs = null;
       target.knownSize = null;
@@ -246,7 +255,11 @@ export class FocusedSessionWatchManager {
       target.watcher = fs.watch(watchDir, (_eventType, filename) => {
         if (filename) {
           const changedName = filename.toString();
-          if (changedName !== target.fileName) return;
+          const matchesCursorSidecar =
+            target.provider === "cursor" &&
+            (changedName === `${target.fileName}-wal` ||
+              changedName === "meta.json");
+          if (changedName !== target.fileName && !matchesCursorSidecar) return;
         }
         this.scheduleDebouncedCheck(target, "fs-watch");
       });
@@ -303,9 +316,18 @@ export class FocusedSessionWatchManager {
       let nextMtimeMs: number;
       let nextSize: number;
       try {
-        const stats = await stat(filePath);
-        nextMtimeMs = stats.mtimeMs;
-        nextSize = stats.size;
+        if (target.provider === "cursor") {
+          const cursorStats = await getCursorSessionFileStats(
+            dirname(filePath),
+          );
+          if (!cursorStats) throw new Error("Cursor session disappeared");
+          nextMtimeMs = cursorStats.mtime;
+          nextSize = cursorStats.size;
+        } else {
+          const stats = await stat(filePath);
+          nextMtimeMs = stats.mtimeMs;
+          nextSize = stats.size;
+        }
       } catch {
         target.knownMtimeMs = null;
         target.knownSize = null;
@@ -426,13 +448,12 @@ export class FocusedSessionWatchManager {
       }
 
       if (provider === "cursor") {
-        const candidate = join(
-          CURSOR_ACP_SESSIONS_DIR,
-          target.sessionId,
-          "store.db",
-        );
-        if (await this.fileExists(candidate)) {
-          return { filePath: candidate, provider };
+        const location =
+          (await findCursorSessionLocation(target.sessionId, {
+            projectPath: project.path,
+          })) ?? (await findCursorSessionLocation(target.sessionId));
+        if (location && (await this.fileExists(location.dbPath))) {
+          return { filePath: location.dbPath, provider };
         }
         continue;
       }
@@ -441,6 +462,14 @@ export class FocusedSessionWatchManager {
         const record = await findMcodeSessionRecord(target.sessionId);
         if (record && (await this.fileExists(record.messagesPath))) {
           return { filePath: record.messagesPath, provider };
+        }
+        continue;
+      }
+
+      if (provider === "agy") {
+        const record = await findAgySessionRecord(target.sessionId);
+        if (record && (await this.fileExists(record.transcriptPath))) {
+          return { filePath: record.transcriptPath, provider };
         }
         continue;
       }
@@ -474,6 +503,7 @@ export class FocusedSessionWatchManager {
     pushCandidate("pi");
     pushCandidate("cursor");
     pushCandidate("mcode");
+    pushCandidate("agy");
     pushCandidate("dsh");
     return candidates;
   }

@@ -1,4 +1,5 @@
 import type {
+  AgySwarmSnapshotResponse,
   EffortLevel,
   MarkdownAugment,
   ProviderInfo,
@@ -12,11 +13,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api/client";
 import { useSubagentDetail } from "../contexts/SubagentDetailContext";
+import { useOptionalSwarmBoard } from "../contexts/SwarmBoardContext";
+import { useOptionalToastContext } from "../contexts/ToastContext";
 import { useDocumentVisibility } from "../hooks/useDocumentVisibility";
 import { useGitStatus } from "../hooks/useGitStatus";
 import { useModelSettings } from "../hooks/useModelSettings";
 import { useSessionFileIndex } from "../hooks/useSessionFileIndex";
 import { useI18n } from "../i18n";
+import { writeClipboardText } from "../lib/clipboard";
 import {
   type CodexAgentStatus,
   codexAgentStatusLabel,
@@ -46,6 +50,11 @@ import { FilePreviewPanel } from "./FilePreviewPanel";
 import { ProviderBadge } from "./ProviderBadge";
 import { RepoTree } from "./RepoTree";
 import { SessionFileDiffPanel } from "./SessionFileDiffPanel";
+import {
+  SessionMenu,
+  type SessionMenuProps,
+  copySessionInfo,
+} from "./SessionMenu";
 import { SessionSavedFilePanel } from "./SessionSavedFilePanel";
 import { CodexNativeGoalBlock } from "./blocks/codex/CodexNativeGoalBlock";
 import {
@@ -72,6 +81,11 @@ const COVERAGE_REASON_KEYS: Record<
   "workspace-mismatch": "sessionSavedCoverageWorkspace",
 };
 
+type InspectorSessionMenuProps = Omit<
+  SessionMenuProps,
+  "useFixedPositioning" | "useEllipsisIcon" | "className" | "triggerLabel"
+>;
+
 interface SessionInspectorProps {
   presentation: InspectorPresentation;
   isOpen?: boolean;
@@ -88,6 +102,7 @@ interface SessionInspectorProps {
   activeToolApproval?: ActiveToolApproval;
   projectId: string;
   sessionId: string;
+  sessionTitle?: string | null;
   branchId?: string;
   provider?: ProviderName;
   model?: string;
@@ -96,6 +111,7 @@ interface SessionInspectorProps {
   basePath?: string;
   status: SessionStatus;
   processState?: string;
+  sessionMenuProps?: InspectorSessionMenuProps;
   onSelectMessage: (messageId: string) => void;
   processId?: string;
   providers?: ProviderInfo[];
@@ -189,6 +205,7 @@ export function SessionInspector({
   activeToolApproval,
   projectId,
   sessionId,
+  sessionTitle,
   branchId,
   provider,
   model,
@@ -196,6 +213,7 @@ export function SessionInspector({
   basePath = "",
   status,
   processState,
+  sessionMenuProps,
   onSelectMessage,
   processId,
   providers,
@@ -203,9 +221,11 @@ export function SessionInspector({
   onReasoningEffortChanged,
 }: SessionInspectorProps) {
   const { t, locale } = useI18n();
+  const toast = useOptionalToastContext();
   const subagentDetail = useSubagentDetail();
   const [activeTab, setActiveTab] = useState<InspectorTab>("questions");
   const [copiedSessionId, setCopiedSessionId] = useState(false);
+  const [copiedSessionInfo, setCopiedSessionInfo] = useState(false);
   const pageVisible = useDocumentVisibility();
   const isVisible = isOpen && pageVisible;
   const [selectedModel, setSelectedModel] = useState(model ?? "default");
@@ -334,14 +354,15 @@ export function SessionInspector({
       isVisible && activeTab === "checks" ? buildCheckItems(renderItems) : [],
     [isVisible, activeTab, renderItems],
   );
+  const swarmSnapshot = useOptionalSwarmBoard()?.snapshot;
   const subagents = useMemo(
     () =>
       isVisible
-        ? buildSubagentItems(renderItems).filter(
+        ? buildSubagentItems(renderItems, swarmSnapshot).filter(
             (agent) => agent.sessionId !== sessionId,
           )
         : [],
-    [isVisible, renderItems, sessionId],
+    [isVisible, renderItems, sessionId, swarmSnapshot],
   );
   const planProgress = useMemo(
     () => (isVisible ? buildPlanProgress(renderItems, t) : null),
@@ -416,6 +437,12 @@ export function SessionInspector({
     return () => window.clearTimeout(timeout);
   }, [copiedSessionId]);
 
+  useEffect(() => {
+    if (!copiedSessionInfo) return;
+    const timeout = window.setTimeout(() => setCopiedSessionInfo(false), 1500);
+    return () => window.clearTimeout(timeout);
+  }, [copiedSessionInfo]);
+
   const handleCopySessionId = async () => {
     try {
       await writeClipboardText(sessionId);
@@ -424,6 +451,43 @@ export function SessionInspector({
       console.error("Failed to copy session ID:", error);
     }
   };
+
+  const handleCopySessionInfo = async () => {
+    try {
+      await copySessionInfo({
+        sessionId,
+        projectId,
+        title: sessionTitle ?? sessionMenuProps?.title,
+        provider: provider ?? sessionMenuProps?.provider,
+      });
+      setCopiedSessionInfo(true);
+      toast?.showToast(t("sessionMenuInfoCopied"), "success");
+    } catch (error) {
+      console.error("Failed to copy session info:", error);
+      toast?.showToast(t("sessionMenuInfoCopyFailed"), "error");
+    }
+  };
+
+  const inspectorMenuProps: InspectorSessionMenuProps | undefined =
+    sessionMenuProps
+      ? {
+          ...sessionMenuProps,
+          onRename: () => {
+            if (presentation === "drawer") {
+              onClose?.();
+            }
+            sessionMenuProps.onRename();
+          },
+          onGoal: sessionMenuProps.onGoal
+            ? () => {
+                if (presentation === "drawer") {
+                  onClose?.();
+                }
+                sessionMenuProps.onGoal?.();
+              }
+            : undefined,
+        }
+      : undefined;
 
   if (presentation === "drawer" && !isOpen) return null;
 
@@ -573,6 +637,34 @@ export function SessionInspector({
           >
             {copiedSessionId ? <CopiedIcon /> : <CopyIcon />}
           </button>
+        </div>
+        <div
+          className="session-inspector-actions"
+          role="group"
+          aria-label={t("sessionInspectorActions")}
+        >
+          <button
+            type="button"
+            className={`session-inspector-action-btn${copiedSessionInfo ? " is-copied" : ""}`}
+            onClick={handleCopySessionInfo}
+            title={t("sessionMenuCopyInfo")}
+          >
+            {copiedSessionInfo ? <CopiedIcon /> : <CopyIcon />}
+            <span>
+              {copiedSessionInfo
+                ? t("sessionInspectorSessionIdCopied")
+                : t("sessionMenuCopyInfo")}
+            </span>
+          </button>
+          {inspectorMenuProps && (
+            <SessionMenu
+              {...inspectorMenuProps}
+              useFixedPositioning
+              useEllipsisIcon
+              triggerLabel={t("sessionInspectorMoreActions")}
+              className="session-inspector-menu"
+            />
+          )}
         </div>
         {!hasLegacyDetails &&
           !legacyDetailsDeferred &&
@@ -1625,11 +1717,139 @@ function getInspectorNavigationMessageId(message: Message): string {
  *   (agentThreadId / receiverThreadIds), projected as `codex_native_item`
  *   render items by the canonical overlay.
  */
-function buildSubagentItems(items: RenderItem[]): SubagentItem[] {
+const AGY_INSPECTOR_AUX_ROLE_RE = /^(?:narrator|monitor)(?:-\d+)?$/i;
+const AGY_INSPECTOR_CONV_ID_RE =
+  /(?:conversationId|conversation_id)["']?\s*[:=]\s*["']?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/iu;
+
+function extractAgyTaskConversationId(
+  resultContent: string,
+): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(resultContent);
+    if (isRecord(parsed)) {
+      const id = parsed.conversationId ?? parsed.conversation_id;
+      if (typeof id === "string" && id.trim()) return id.trim();
+    }
+  } catch {
+    // Fallback to explicit key match in plain text output
+  }
+  return AGY_INSPECTOR_CONV_ID_RE.exec(resultContent)?.[1];
+}
+
+function buildSubagentItems(
+  items: RenderItem[],
+  swarmSnapshot?: AgySwarmSnapshotResponse | null,
+): SubagentItem[] {
   const result: SubagentItem[] = [];
   const resultIndexBySessionId = new Map<string, number>();
+  const agySessionIdByMemberName = new Map<string, string>();
 
   for (const item of items) {
+    // Antigravity Swarm (`swarm add` / `swarm kill`) and async `Task` (`invoke_subagent`).
+    if (item.type === "tool_call") {
+      const inputRec = isRecord(item.toolInput) ? item.toolInput : null;
+      const resultContent =
+        typeof item.toolResult?.content === "string"
+          ? item.toolResult.content
+          : "";
+
+      if (item.toolName === "swarm" && inputRec) {
+        const action =
+          typeof inputRec.action === "string" ? inputRec.action : "";
+        if (action === "add" && resultContent) {
+          try {
+            const parsed: unknown = JSON.parse(resultContent);
+            if (!isRecord(parsed)) continue;
+            const entries = [parsed];
+            for (const field of ["members", "added", "workers"]) {
+              const batch = parsed[field];
+              if (Array.isArray(batch)) entries.push(...batch.filter(isRecord));
+            }
+            for (const member of entries) {
+              const convId =
+                typeof member.conversation_id === "string"
+                  ? member.conversation_id
+                  : typeof member.conversationId === "string"
+                    ? member.conversationId
+                    : undefined;
+              const memberName =
+                typeof member.name === "string"
+                  ? member.name
+                  : entries.length === 1 && typeof inputRec.name === "string"
+                    ? inputRec.name
+                    : undefined;
+              if (
+                convId &&
+                (!memberName || !AGY_INSPECTOR_AUX_ROLE_RE.test(memberName))
+              ) {
+                const modelLabel =
+                  typeof member.model_display_name === "string"
+                    ? member.model_display_name
+                    : typeof member.model === "string"
+                      ? member.model
+                      : undefined;
+                if (memberName)
+                  agySessionIdByMemberName.set(memberName, convId);
+                const next: SubagentItem = {
+                  sessionId: convId,
+                  description: memberName ? `@${memberName}` : convId,
+                  ...(modelLabel ? { agent: modelLabel } : {}),
+                  status: item.status === "error" ? "errored" : "started",
+                };
+                const existingIdx = resultIndexBySessionId.get(convId);
+                if (existingIdx === undefined) {
+                  resultIndexBySessionId.set(convId, result.length);
+                  result.push(next);
+                } else {
+                  result[existingIdx] = next;
+                }
+              }
+            }
+          } catch {
+            // ignore non-JSON tool output
+          }
+        } else if (action === "kill" && item.status === "complete") {
+          const killedName =
+            typeof inputRec.name === "string" ? inputRec.name : undefined;
+          const convId = killedName
+            ? agySessionIdByMemberName.get(killedName)
+            : undefined;
+          const existingIdx = convId
+            ? resultIndexBySessionId.get(convId)
+            : undefined;
+          if (existingIdx !== undefined && result[existingIdx]) {
+            result[existingIdx] = {
+              ...result[existingIdx],
+              status: "completed",
+            };
+          }
+        }
+        continue;
+      }
+
+      if (item.toolName === "Task" && resultContent) {
+        const convId = extractAgyTaskConversationId(resultContent);
+        if (convId && !resultIndexBySessionId.has(convId)) {
+          const desc =
+            inputRec && typeof inputRec.description === "string"
+              ? inputRec.description
+              : convId;
+          const subType =
+            inputRec && typeof inputRec.subagent_type === "string"
+              ? inputRec.subagent_type
+              : undefined;
+          resultIndexBySessionId.set(convId, result.length);
+          result.push({
+            sessionId: convId,
+            description: desc,
+            ...(subType ? { agent: subType } : {}),
+            status: item.status === "error" ? "errored" : "started",
+          });
+        }
+      }
+      continue;
+    }
+
     // Codex native sub-agent ThreadItems.
     if (item.type !== "codex_native_item") continue;
     const threadItem = item.threadItem;
@@ -1714,6 +1934,26 @@ function buildSubagentItems(items: RenderItem[]): SubagentItem[] {
     }
   }
 
+  for (const member of swarmSnapshot?.workers ?? []) {
+    const index = resultIndexBySessionId.get(member.conversationId);
+    const existing = index === undefined ? undefined : result[index];
+    const status =
+      member.state === "killed"
+        ? "completed"
+        : member.errorMessage
+          ? "errored"
+          : member.state === "working"
+            ? "running"
+            : "started";
+    const next: SubagentItem = {
+      sessionId: member.conversationId,
+      description: `@${member.name}`,
+      agent: member.modelDisplayName ?? member.model ?? existing?.agent,
+      status,
+    };
+    if (index === undefined) result.push(next);
+    else result[index] = next;
+  }
   return result;
 }
 
@@ -1963,28 +2203,6 @@ function getStatusLabel(
       : t("sessionInspectorSelf");
   }
   return t("sessionInspectorIdle");
-}
-
-async function writeClipboardText(text: string): Promise<void> {
-  if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(text);
-    return;
-  }
-
-  const textarea = document.createElement("textarea");
-  textarea.value = text;
-  textarea.setAttribute("readonly", "");
-  textarea.style.position = "fixed";
-  textarea.style.left = "-9999px";
-  textarea.style.top = "0";
-  document.body.appendChild(textarea);
-  textarea.select();
-
-  try {
-    document.execCommand("copy");
-  } finally {
-    document.body.removeChild(textarea);
-  }
 }
 
 function CloseIcon() {

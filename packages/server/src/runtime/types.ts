@@ -33,7 +33,12 @@ import type { BusEvent } from "../watcher/index.js";
 
 export type { CompactOptions };
 
-export const RUNTIME_CONTROLLER_PROTOCOL_VERSION = 6;
+export const RUNTIME_CONTROLLER_PROTOCOL_VERSION = 7;
+
+/** Both runtime event streams send a comment frame at least this often. */
+export const RUNTIME_STREAM_HEARTBEAT_MS = 15_000;
+/** A runtime stream silent this long is treated as lost and reopened. */
+export const RUNTIME_STREAM_IDLE_TIMEOUT_MS = 60_000;
 
 export type RuntimeMode = "embedded" | "external";
 
@@ -58,7 +63,7 @@ export type RuntimeSessionStartResponse =
 export type RuntimeQueueMessageResponse =
   | {
       success: true;
-      process: Pick<RuntimeStartedProcess, "id">;
+      process: Pick<RuntimeStartedProcess, "id" | "permissionMode">;
       restarted: boolean;
     }
   | { success: false; error: string };
@@ -138,6 +143,11 @@ export interface RuntimeReplayOptions {
   afterSeq?: number;
   /** History recovery across generations; requires sessionId and no sequence cursor. */
   allProcesses?: boolean;
+  /**
+   * Only records of these types. A replay without sessionId or processId must
+   * name its types: an unscoped replay would materialize the whole journal.
+   */
+  types?: readonly string[];
 }
 
 export interface RuntimeQueueStatus extends RuntimeWorkerPoolStatus {
@@ -260,7 +270,13 @@ export interface RuntimeController {
     permissionMode?: PermissionMode;
   }): Promise<void>;
   discardCursorPrepare(input: { cwd: string; model?: string }): Promise<void>;
-  warmCursorAuth(model?: string): Promise<void>;
+  warmCursorAuth(input: { cwd: string; model?: string }): Promise<void>;
+  /**
+   * Antigravity warm state is in-memory in the process that claims it, so
+   * external mode runs warm/close inside the resident runtime.
+   */
+  warmAgy?(input: { cwd: string }): Promise<void>;
+  closeAgyWarm?(): Promise<void>;
   queueMessage(
     input: QueueRuntimeMessageRequest,
   ): Promise<RuntimeQueueMessageResponse>;
@@ -294,6 +310,7 @@ export interface RuntimeController {
   deferMessage(
     sessionId: string,
     message: UserMessage,
+    modelSettings?: ModelSettings,
   ): Promise<{ queued: boolean }>;
   cancelDeferredMessage(
     sessionId: string,

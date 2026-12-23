@@ -30,6 +30,7 @@ import type { CodexSessionCatalog } from "../codex-history/CodexSessionCatalog.j
 import type { SessionIndexService } from "../indexes/index.js";
 import type { SessionMetadataService } from "../metadata/SessionMetadataService.js";
 import type { NotificationService } from "../notifications/index.js";
+import type { AgySessionScanner } from "../projects/agy-scanner.js";
 import type { CodexSessionScanner } from "../projects/codex-scanner.js";
 import type { CursorSessionScanner } from "../projects/cursor-scanner.js";
 import type { DshSessionScanner } from "../projects/dsh-scanner.js";
@@ -38,6 +39,7 @@ import type { McodeSessionScanner } from "../projects/mcode-scanner.js";
 import type { PiSessionScanner } from "../projects/pi-scanner.js";
 import type { ProjectScanner } from "../projects/scanner.js";
 import type { RuntimeController } from "../runtime/types.js";
+import type { AgySessionReader } from "../sessions/agy-reader.js";
 import type { CodexSessionReader } from "../sessions/codex-reader.js";
 import type { DshSessionReader } from "../sessions/dsh-reader.js";
 import type { GeminiSessionReader } from "../sessions/gemini-reader.js";
@@ -51,6 +53,7 @@ import {
   type SessionRuntimeProcess,
   deriveSessionRuntime,
   pendingInputTypeFromProcess,
+  presentRuntimeLastTurnStatus,
 } from "../sessions/session-runtime.js";
 import type { ISessionReader } from "../sessions/types.js";
 import type { ExternalSessionTracker } from "../supervisor/ExternalSessionTracker.js";
@@ -105,8 +108,10 @@ export interface GlobalSessionsDeps {
   piReaderFactory?: (projectPath: string) => PiSessionReader;
   cursorScanner?: CursorSessionScanner;
   mcodeScanner?: McodeSessionScanner;
+  agyScanner?: AgySessionScanner;
   dshScanner?: DshSessionScanner;
   mcodeReaderFactory?: (projectPath: string) => McodeSessionReader;
+  agyReaderFactory?: (projectPath: string) => AgySessionReader;
   dshReaderFactory?: (projectPath: string) => DshSessionReader;
   /** Event bus for cache invalidation */
   eventBus?: EventBus;
@@ -152,6 +157,8 @@ export interface GlobalSessionItem {
   aiTitle?: string;
   isArchived?: boolean;
   isStarred?: boolean;
+  /** Pinned in the provider's own app (e.g. Cursor App); read-only in Yep. */
+  isProviderPinned?: boolean;
   /** SSH host alias for remote execution (undefined = local) */
   executor?: string;
   /** Explicit creation owner recorded by Yep metadata. */
@@ -198,6 +205,8 @@ export interface GlobalSessionStats {
   totalCount: number;
   unreadCount: number;
   starredCount: number;
+  /** Sessions pinned in the provider's own app (e.g. Cursor App). */
+  providerPinnedCount: number;
   archivedCount: number;
   /** Counts per provider (non-archived only) */
   providerCounts: Partial<Record<ProviderName, number>>;
@@ -241,6 +250,7 @@ function createEmptyStats(): GlobalSessionStats {
     totalCount: 0,
     unreadCount: 0,
     starredCount: 0,
+    providerPinnedCount: 0,
     archivedCount: 0,
     providerCounts: {},
     executorCounts: {},
@@ -249,7 +259,7 @@ function createEmptyStats(): GlobalSessionStats {
 
 function addSessionToStats(
   stats: GlobalSessionStats,
-  session: Pick<SessionSummary, "provider">,
+  session: Pick<SessionSummary, "provider" | "isProviderPinned">,
   options: {
     isArchived: boolean;
     isStarred: boolean;
@@ -269,6 +279,9 @@ function addSessionToStats(
       (stats.executorCounts[executorKey] ?? 0) + 1;
   }
   if (options.isStarred) stats.starredCount++;
+  if (session.isProviderPinned && !options.isArchived) {
+    stats.providerPinnedCount++;
+  }
 }
 
 function updatedAtMs(session: Pick<GlobalSessionItem, "updatedAt">): number {
@@ -419,6 +432,7 @@ export function createGlobalSessionsRoutes(deps: GlobalSessionsDeps): Hono {
         piSessionsDir: deps.piSessionsDir,
         piReaderFactory: deps.piReaderFactory,
         mcodeReaderFactory: deps.mcodeReaderFactory,
+        agyReaderFactory: deps.agyReaderFactory,
         dshReaderFactory: deps.dshReaderFactory,
         allowStaleSessionCache: true,
       },
@@ -437,6 +451,7 @@ export function createGlobalSessionsRoutes(deps: GlobalSessionsDeps): Hono {
       piScanner: deps.piScanner,
       cursorScanner: deps.cursorScanner,
       mcodeScanner: deps.mcodeScanner,
+      agyScanner: deps.agyScanner,
       dshScanner: deps.dshScanner,
       codexSessionCatalog: deps.codexSessionCatalog,
     });
@@ -651,6 +666,7 @@ export function createGlobalSessionsRoutes(deps: GlobalSessionsDeps): Hono {
         piScanner: deps.piScanner,
         cursorScanner: deps.cursorScanner,
         mcodeScanner: deps.mcodeScanner,
+        agyScanner: deps.agyScanner,
         dshScanner: deps.dshScanner,
         codexSessionCatalog: deps.codexSessionCatalog,
       }),
@@ -766,7 +782,10 @@ export function createGlobalSessionsRoutes(deps: GlobalSessionsDeps): Hono {
           maxCandidates,
         );
         const coversProject = isCoverageCandidate(session);
-        const coversPinnedSession = includePinned && isStarred;
+        // Provider-app pins (Cursor App) are covered like Yep pins so an old
+        // pinned chat is not cut off by the ordinary recency page.
+        const coversPinnedSession =
+          includePinned && (isStarred || session.isProviderPinned === true);
         if (!entersTopSessions && !coversProject && !coversPinnedSession) {
           continue;
         }
@@ -825,6 +844,7 @@ export function createGlobalSessionsRoutes(deps: GlobalSessionsDeps): Hono {
           aiTitle,
           isArchived,
           isStarred,
+          ...(session.isProviderPinned ? { isProviderPinned: true } : {}),
           executor,
           createdBy,
           originChannel,
@@ -841,7 +861,11 @@ export function createGlobalSessionsRoutes(deps: GlobalSessionsDeps): Hono {
             ownership.owner === "none" ? session.interrupted : undefined,
           lastTurnStatus: bridgedSession
             ? bridgedSession.session.lastTurnStatus
-            : session.lastTurnStatus,
+            : presentRuntimeLastTurnStatus(
+                session.lastTurnStatus,
+                runtime,
+                process,
+              ),
           lastErrorMessage: bridgedSession
             ? bridgedSession.session.lastErrorMessage
             : session.lastErrorMessage,
@@ -973,7 +997,10 @@ export function createGlobalSessionsRoutes(deps: GlobalSessionsDeps): Hono {
         model: session.model,
         reasoningEffort: session.reasoningEffort,
         serviceTier: session.serviceTier,
-        lastTurnStatus: session.lastTurnStatus,
+        lastTurnStatus: presentRuntimeLastTurnStatus(
+          session.lastTurnStatus,
+          runtime,
+        ),
         lastErrorMessage: session.lastErrorMessage,
         retryStatus: session.retryStatus,
         interrupted:

@@ -4,6 +4,7 @@ import { NewSessionFormSkeleton } from "../components/NewSessionSkeleton";
 import { PageHeader } from "../components/PageHeader";
 import { ProjectSelector } from "../components/ProjectSelector";
 import { useDocumentTitle } from "../hooks/useDocumentTitle";
+import { useHideSplashOnReady } from "../hooks/useHideSplashOnReady";
 import { useProject, useProjects } from "../hooks/useProjects";
 import {
   getRecentProjectId,
@@ -52,6 +53,10 @@ export function NewSessionPage() {
   // only decorates the header and can arrive in the background.
   const loading = !effectiveProjectId && projectsLoading;
   const projectError = !projectsLoading && !listedProject ? error : null;
+
+  // Dismiss cold-start splash once a project id is known (e.g. direct
+  // /new-session?projectId=... URL) or the fallback project list finishes.
+  useHideSplashOnReady(!loading || projectError !== null);
 
   // Guard against missing projectId (no projects available)
   if (!effectiveProjectId && !projectsLoading && projects.length === 0) {

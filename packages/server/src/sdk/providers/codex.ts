@@ -106,6 +106,7 @@ import {
   UploadManager,
 } from "../../uploads/index.js";
 import { AsyncQueue } from "../../utils/async-queue.js";
+import { terminateProcessTree } from "../../utils/processTree.js";
 import { findCodexCliPath, whichCommand } from "../cli-detection.js";
 import { logSDKMessage } from "../messageLogger.js";
 import { MessageQueue, getUserPromptProjection } from "../messageQueue.js";
@@ -169,6 +170,7 @@ import type {
   TurnStartParams,
   TurnStartResponse,
 } from "./codex-protocol/index.js";
+import { nextTurnEvent } from "./codex-turn-liveness.js";
 import type {
   AgentProvider,
   AgentSession,
@@ -235,6 +237,7 @@ const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
 // Codex app-server cold start can take a few seconds; give model/list enough
 // time so we use the live list instead of silently dropping to the fallback.
 const MODEL_LIST_TIMEOUT_MS = 15000;
+const BRIDGE_WEBSOCKET_HANDSHAKE_TIMEOUT_MS = 10_000;
 const APP_SERVER_INIT_REQUEST_ID = 1;
 const APP_SERVER_MODEL_LIST_REQUEST_ID = 2;
 const APP_SERVER_SHUTDOWN_GRACE_MS = 1500;
@@ -415,6 +418,12 @@ interface CodexTurnRuntimeState {
   modelProvider?: string;
   reasoningEffort?: string;
   serviceTier?: string;
+  /**
+   * Composer selection for the next `turn/start`. Codex keeps turn overrides
+   * for subsequent turns, so sending them again on every turn is harmless.
+   */
+  turnModelOverride?: string;
+  turnEffortOverride?: string;
 }
 
 type CodexMessagePhase = "commentary" | "final_answer";
@@ -466,43 +475,11 @@ function formatCodexGoal(goal: CodexThreadGoal | null): string {
   return lines.join("\n");
 }
 
-async function terminateChildProcess(
+function terminateChildProcess(
   child: ChildProcess | null | undefined,
   graceMs = APP_SERVER_SHUTDOWN_GRACE_MS,
 ): Promise<void> {
-  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) {
-    return;
-  }
-
-  const exited = new Promise<void>((resolve) => {
-    child.once("exit", () => resolve());
-  });
-
-  const killTarget =
-    process.platform !== "win32" && child.pid > 0 ? -child.pid : child.pid;
-
-  try {
-    process.kill(killTarget, "SIGTERM");
-  } catch {
-    return;
-  }
-
-  const timer = setTimeout(() => {
-    if (child.exitCode !== null || child.signalCode !== null) {
-      return;
-    }
-    try {
-      process.kill(killTarget, "SIGKILL");
-    } catch {
-      // Ignore escalation failures during shutdown.
-    }
-  }, graceMs);
-
-  try {
-    await exited;
-  } finally {
-    clearTimeout(timer);
-  }
+  return terminateProcessTree(child, graceMs);
 }
 
 type NormalizedThreadItem =
@@ -888,7 +865,10 @@ export class CodexAppServerClient {
   private async connectWebSocket(
     transport: CodexAppServerWebSocketTransport,
   ): Promise<void> {
+    // Bridge side conversations open this socket outside the Supervisor's
+    // session wait, so the handshake needs its own bound.
     const socket = new WebSocket(transport.url, {
+      handshakeTimeout: BRIDGE_WEBSOCKET_HANDSHAKE_TIMEOUT_MS,
       ...(transport.headers ? { headers: transport.headers } : {}),
     });
     this.socket = socket;
@@ -2247,6 +2227,52 @@ export class CodexProvider implements AgentProvider {
             request,
           }),
       },
+      // Model/effort switches ride on the next `turn/start` (as the Codex TUI
+      // does); a different model source needs a new thread and is refused.
+      setModel: async (model?: string) => {
+        const nextModel = normalizeCodexModelOption(model);
+        if (!nextModel) {
+          throw new Error("Codex model switch requires a model");
+        }
+        const registry = getCodexModelSourceRegistry();
+        const currentSource =
+          runtimeState.modelProvider ||
+          options.codexModelProvider ||
+          DEFAULT_CODEX_MODEL_PROVIDER;
+        const targetSource =
+          registry.findModelSource(nextModel) ?? DEFAULT_CODEX_MODEL_PROVIDER;
+        if (targetSource !== currentSource) {
+          throw new Error(
+            `Codex model ${nextModel} belongs to source ${targetSource}, not ${currentSource}`,
+          );
+        }
+        runtimeState.turnModelOverride = nextModel;
+        runtimeState.model = nextModel;
+        if (runtimeState.turnEffortOverride ?? runtimeState.reasoningEffort) {
+          const clamped = registry.resolveReasoningEffort(
+            currentSource,
+            nextModel,
+            runtimeState.turnEffortOverride ?? runtimeState.reasoningEffort,
+          );
+          if (clamped) runtimeState.turnEffortOverride = clamped;
+        }
+      },
+      setReasoningEffort: async (effort: string) => {
+        const trimmed = effort.trim();
+        if (!trimmed) throw new Error("Codex reasoning effort is required");
+        const sourceId =
+          runtimeState.modelProvider ||
+          options.codexModelProvider ||
+          DEFAULT_CODEX_MODEL_PROVIDER;
+        const resolved =
+          getCodexModelSourceRegistry().resolveReasoningEffort(
+            sourceId,
+            runtimeState.turnModelOverride ?? runtimeState.model,
+            trimmed,
+          ) ?? trimmed;
+        runtimeState.turnEffortOverride = resolved;
+        runtimeState.reasoningEffort = resolved;
+      },
       getGoal: async () => {
         return this.codexGoalToProviderState(
           () => activeClient,
@@ -3082,14 +3108,6 @@ export class CodexProvider implements AgentProvider {
         uploadManager,
         materializer: new GeneratedArtifactMaterializer({ uploadManager }),
       };
-      await uploadManager
-        .cleanupExpiredTaskAttachments({ limit: 25 })
-        .catch(() => {
-          log.warn(
-            { sessionId: sessionId || undefined },
-            "Generated artifact retention cleanup failed safely",
-          );
-        });
       return generatedArtifactRuntime;
     };
     const logMessage = (message: SDKMessage): SDKMessage => {
@@ -3821,7 +3839,10 @@ export class CodexProvider implements AgentProvider {
           threadId: sessionId,
           clientUserMessageId: message.uuid,
           input: buildCodexUserInput(message, internalPrompt),
-          effort: requestedReasoningEffort,
+          effort: runtimeState.turnEffortOverride ?? requestedReasoningEffort,
+          ...(runtimeState.turnModelOverride
+            ? { model: runtimeState.turnModelOverride }
+            : {}),
         };
         const retryObserver = async (update: AppServerRetryUpdate) =>
           await activeEventIngress.ingestClientRetry({
@@ -3973,8 +3994,17 @@ export class CodexProvider implements AgentProvider {
         let turnComplete =
           turnResult !== undefined && turnResult.turn.status !== "inProgress";
         let emittedTurnError = false;
+        const turnServer = appServer;
         while (!turnComplete && !signal.aborted) {
-          const rawNotification = await nextNotification();
+          const rawNotification = await nextTurnEvent(
+            nextNotification,
+            () =>
+              turnServer.request<ThreadReadResponse>("thread/read", {
+                threadId: sessionId,
+                includeTurns: false,
+              }),
+            () => turnServer.close(),
+          );
           // A synthetic transport error is terminal for the input consumer,
           // unlike a failed model turn on an otherwise healthy connection.
           if (appServer.isClosed) queue.close();

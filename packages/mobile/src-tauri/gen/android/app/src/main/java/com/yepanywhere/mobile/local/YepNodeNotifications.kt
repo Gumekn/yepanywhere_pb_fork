@@ -1,6 +1,5 @@
 package com.yepanywhere.mobile.local
 
-import android.webkit.CookieManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -57,11 +56,10 @@ class YepNodeNotifications {
         requestMethod = "GET"
         connectTimeout = 5_000
         readTimeout = 8_000
-        // Never forward this server's cookies through a redirect.
+        // Never forward this server's cookies or token through a redirect.
         instanceFollowRedirects = false
         setRequestProperty("Accept", "application/json")
-        CookieManager.getInstance().getCookie(url)?.takeIf { it.isNotBlank() }
-          ?.let { setRequestProperty("Cookie", it) }
+        YepSessionTokens.authorize(this, url)
       }
       try {
         val status = connection.responseCode
@@ -110,7 +108,7 @@ class YepNodeNotifications {
   companion object {
     // Fixed allowlist; iframe messages cannot choose arbitrary network targets.
     private val NODES = linkedMapOf(
-      "home" to "http://47.95.254.240:5750",
+      "home" to "http://8.137.212.122:5750",
       "mini" to "http://39.106.189.88:18022",
     )
   }

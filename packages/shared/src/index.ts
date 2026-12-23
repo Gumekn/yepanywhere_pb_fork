@@ -67,7 +67,9 @@ export type {
   GeneratedArtifactWarning,
 } from "./generated-artifact.js";
 export {
+  generatedArtifactDownloadUrl,
   isGeneratedArtifactDownloadUrl,
+  isGeneratedArtifactRetention,
   isSafeGeneratedArtifactFileName,
 } from "./generated-artifact.js";
 export type {
@@ -292,6 +294,15 @@ export {
 
 export type {
   UploadedFile,
+  StoredUpload,
+  ManagedUploadLocation,
+  UploadCatalogEntry,
+  UploadListResponse,
+  UploadSessionListResponse,
+  UploadSessionRef,
+  UploadSessionSummary,
+  UploadSource,
+  UploadTotals,
   UploadStartMessage,
   UploadEndMessage,
   UploadCancelMessage,
@@ -301,7 +312,14 @@ export type {
   UploadClientMessage,
   UploadServerMessage,
 } from "./upload.js";
-export { isManagedUploadDownloadUrl } from "./upload.js";
+export {
+  isManagedUploadDownloadUrl,
+  isSafeManagedUploadFileName,
+  isSafeUploadSessionId,
+  managedUploadRef,
+  managedUploadRefFromLegacyPath,
+  parseManagedUploadRef,
+} from "./upload.js";
 
 // SDK schema types (type-only, no Zod runtime)
 export type {
@@ -405,7 +423,9 @@ export {
   // Context window utilities
   DEFAULT_CONTEXT_WINDOW,
   CODEX_DEFAULT_CONTEXT_WINDOW,
+  AGY_DEFAULT_CONTEXT_WINDOW,
   escalateContextWindow,
+  getAgyContextWindow,
   getModelContextWindow,
   getLlmGatewayModelDefaultLimits,
   resolveModelDisplayLabel,
@@ -428,6 +448,7 @@ export type {
   SessionLocation,
   SessionLocationSource,
   SessionLocateResponse,
+  SessionSourceFileResponse,
 } from "./session/index.js";
 
 // Lightweight, read-only session display projection.
@@ -439,6 +460,7 @@ export {
   SESSION_DISPLAY_THINKING_PREVIEW_MAX_LENGTH,
   SESSION_DISPLAY_TOOL_DETAIL_PAGE_LIMIT,
   SessionDisplayActionRequiredSegmentSchema,
+  SessionDisplayArtifactSegmentSchema,
   SessionDisplayAssistantTextSegmentSchema,
   SessionDisplayBranchRefSchema,
   SessionDisplayErrorSegmentSchema,
@@ -447,6 +469,7 @@ export {
   SessionDisplayProcessSegmentSchema,
   SessionDisplayQuestionSchema,
   SessionDisplaySegmentSchema,
+  SessionDisplaySwarmSegmentSchema,
   SessionDisplayThinkingSegmentSchema,
   SessionDisplayToolGroupSegmentSchema,
   SessionDisplayTurnSchema,
@@ -461,6 +484,7 @@ export type {
   SessionDisplayPage,
   SessionDisplayQuestion,
   SessionDisplaySegment,
+  SessionDisplaySwarmSegment,
   SessionDisplayTurn,
   SessionDisplayTurnStatus,
   SessionDisplayUserContent,
@@ -681,6 +705,18 @@ export {
 } from "./compression.js";
 
 export {
+  BackgroundWorkKindSchema,
+  BackgroundWorkTargetSchema,
+  BackgroundWorkItemSchema,
+  isSideConversationOnlyBackgroundWork,
+  backgroundWorkSignature,
+} from "./background-work.js";
+export type {
+  BackgroundWorkKind,
+  BackgroundWorkTarget,
+  BackgroundWorkItem,
+} from "./background-work.js";
+export {
   SessionDisplayToolStepSchema,
   SessionDisplaySnapshotSchema,
   SessionDisplayPatchSchema,
@@ -715,6 +751,7 @@ export type {
   HarnessUpdateBlockReason,
   HarnessUpdateInfo,
   HarnessUpdateJob,
+  HarnessUpdateManager,
 } from "./harness-updates.js";
 export {
   extractBashCommandFromInput,
@@ -746,6 +783,46 @@ export type {
   CursorModelConfigOption,
   CursorUsage,
 } from "./cursor.js";
+export type {
+  PiGoogleUltraAccountResponse,
+  PiGoogleUltraLoginState,
+  PiGoogleUltraLoginStatus,
+} from "./pi-google-ultra.js";
+export {
+  PI_GOOGLE_AI_ULTRA_CREDENTIAL_ID,
+  PI_GOOGLE_AI_ULTRA_DEFAULT_MODEL_ID,
+  PI_GOOGLE_AI_ULTRA_MODEL_PREFIX,
+  PI_GOOGLE_AI_ULTRA_PROVIDER_ID,
+  isPiGoogleAiUltraModelId,
+  piGoogleAiUltraBareModelId,
+} from "./pi-google-ultra.js";
+export type {
+  AgyAccountResponse,
+  AgyCredits,
+  AgyLoginState,
+  AgyLoginStatus,
+  AgySwarmBoardControl,
+  AgySwarmBoardMessage,
+  AgySwarmChannelInfo,
+  AgySwarmMemberState,
+  AgySwarmMemberSummary,
+  AgySwarmOverview,
+  AgySwarmSnapshotResponse,
+  AgyUsageBucket,
+  AgyUsageGroup,
+  AgyUsageResponse,
+  AgyUsageState,
+} from "./agy.js";
+export {
+  AgySwarmBoardControlSchema,
+  AgySwarmBoardMessageSchema,
+  AgySwarmChannelInfoSchema,
+  AgySwarmMemberStateSchema,
+  AgySwarmMemberSummarySchema,
+  AgySwarmOverviewSchema,
+  AgySwarmSnapshotResponseSchema,
+  formatAgyModelLabel,
+} from "./agy.js";
 export * from "./curl.js";
 export type {
   PublicSessionShareResponse,

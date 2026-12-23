@@ -4,6 +4,7 @@
 
 import type {
   AgentActivity,
+  BackgroundWorkItem,
   ContextCompactEvent,
   ContextCumulativeUsage,
   ContextUsage,
@@ -24,6 +25,7 @@ export type WatchProvider =
   | "pi"
   | "cursor"
   | "mcode"
+  | "agy"
   | "dsh";
 
 export interface FileChangeEvent {
@@ -109,6 +111,10 @@ export interface ProcessStateEvent {
   lastErrorMessage?: string;
   /** Present while the provider is retrying a failed request. */
   retryStatus?: SessionRetryStatus;
+  /** Idle, but provider background work will start a turn on its own. */
+  hasPendingBackgroundWork?: boolean;
+  /** Structured details for active background work items, when available. */
+  backgroundWork?: BackgroundWorkItem[];
   timestamp: string;
 }
 

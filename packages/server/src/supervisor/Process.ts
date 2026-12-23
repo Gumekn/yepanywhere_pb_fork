@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { DEFAULT_PERMISSION_MODE } from "@yep-anywhere/shared";
 import type {
+  BackgroundWorkItem,
   ContextStatusSdkPayload,
   EffortLevel,
   ModelInfo,
@@ -41,6 +42,7 @@ import type {
 import { validateQuestionAnswers } from "../sessions/question-answers.js";
 import type { SideConversationControl } from "../side-conversations/session.js";
 import { StreamingTextAccumulator } from "./StreamingTextAccumulator.js";
+import type { ModelSettings } from "./Supervisor.js";
 import type {
   AgentActivity,
   InputRequest,
@@ -48,6 +50,7 @@ import type {
   ProcessInfo,
   ProcessOptions,
   ProcessState,
+  ProcessTurnOutcome,
   SessionRetryStatus,
 } from "./types.js";
 import { DEFAULT_IDLE_TIMEOUT_MS } from "./types.js";
@@ -86,6 +89,17 @@ export function shouldEmitMessage(_message: SDKMessage): boolean {
   // Always emit. DO NOT add filtering here!
   // See docstring above for why this is critical.
   return true;
+}
+
+/** Read a turn's ending off its closing `result` message. */
+export function turnOutcomeFromResult(
+  message: SDKMessage,
+): ProcessTurnOutcome["status"] {
+  const record = message as { turnStatus?: unknown; is_error?: unknown };
+  if (record.turnStatus === "interrupted") return "interrupted";
+  if (record.turnStatus === "failed" || record.is_error === true)
+    return "failed";
+  return "completed";
 }
 
 /** Structural comparison so an unchanged retry state does not re-broadcast. */
@@ -144,6 +158,12 @@ export interface ProcessConstructorOptions extends ProcessOptions {
   abortFn?: () => void;
   /** Check if underlying CLI process is still alive (for stale detection) */
   isProcessAlive?: () => boolean;
+  /** Background work that will wake the agent later (see AgentSession). */
+  hasPendingBackgroundWork?: () => boolean;
+  /** Structured details for active background work items (see AgentSession). */
+  getPendingBackgroundWork?: () => BackgroundWorkItem[];
+  /** Optional listener invoked when background work changes while idle. */
+  onBackgroundWorkChange?: (listener: () => void) => () => void;
   /** Function to change max thinking tokens at runtime (SDK 0.2.7+) */
   setMaxThinkingTokensFn?: (tokens: number | null) => Promise<void>;
   /** Function to interrupt current turn gracefully (SDK 0.2.7+) */
@@ -168,7 +188,9 @@ export interface ProcessConstructorOptions extends ProcessOptions {
   /** Function to change model mid-session (SDK 0.2.7+) */
   setModelFn?: (model?: string) => Promise<void>;
   /** Function to change the provider-native permission/session mode */
-  setPermissionModeFn?: (mode: PermissionMode) => Promise<void>;
+  setPermissionModeFn?:
+    | ((mode: PermissionMode) => Promise<PermissionMode>)
+    | ((mode: PermissionMode) => Promise<void>);
   /** Function to trigger a provider-native context compaction mid-session */
   compactFn?: (options?: CompactOptions) => Promise<void>;
   /** Function to change the provider-native reasoning effort mid-session */
@@ -192,6 +214,14 @@ export interface ProcessConstructorOptions extends ProcessOptions {
   initializationResultFn?: () => Promise<{
     models: Array<{ id: string; contextWindow?: number }>;
   } | null>;
+  /**
+   * Dispatches a deferred message that carried per-turn model settings after
+   * the active turn finishes, so model changes or restarts wait until idle.
+   */
+  onDeferredDispatch?: (
+    message: UserMessage,
+    modelSettings: ModelSettings,
+  ) => Promise<ProcessQueueMessageResult>;
 }
 
 export class Process {
@@ -203,8 +233,8 @@ export class Process {
   readonly startedAt: Date;
   readonly provider: ProviderName;
   readonly model: string | undefined;
-  /** Exact provider reasoning effort requested when the process started. */
-  readonly requestedReasoningEffort: string | undefined;
+  /** Exact provider reasoning effort requested when the process started or updated mid-session. */
+  private _requestedReasoningEffort: string | undefined;
   /** SSH host for remote execution (undefined = local) */
   readonly executor: string | undefined;
   private readonly startupStartedAtMs: number;
@@ -215,6 +245,7 @@ export class Process {
   private legacyQueue: UserMessage[] = [];
   private messageQueue: MessageQueue | null;
   private abortFn: (() => void) | null;
+  private _aborted = false;
   private _state: ProcessState = { type: "in-turn" };
   private _retryStatus: SessionRetryStatus | undefined;
   private listeners: Set<Listener> = new Set();
@@ -295,7 +326,17 @@ export class Process {
     | null;
 
   /** Function to change the provider-native permission/session mode */
-  private setPermissionModeFn: ((mode: PermissionMode) => Promise<void>) | null;
+  private setPermissionModeFn:
+    | ((mode: PermissionMode) => Promise<PermissionMode>)
+    | ((mode: PermissionMode) => Promise<void>)
+    | null;
+
+  private onDeferredDispatch:
+    | ((
+        message: UserMessage,
+        modelSettings: ModelSettings,
+      ) => Promise<ProcessQueueMessageResult>)
+    | null;
 
   /** Function returning structured live context-window breakdown (SDK 0.2.7+) */
   private getContextUsageFn:
@@ -322,6 +363,10 @@ export class Process {
 
   /** Check if underlying CLI process is still alive (undefined = not available, fall back to time heuristic) */
   private _isProcessAlive: (() => boolean) | null;
+  private _hasPendingBackgroundWork: (() => boolean) | null;
+  private _getPendingBackgroundWork: (() => BackgroundWorkItem[]) | null;
+  private _unsubscribeBackgroundWorkChange: (() => void) | null = null;
+  private _lastTurnOutcome: ProcessTurnOutcome | undefined;
 
   /** OS PID of the spawned agent child process (supports deferred resolution) */
   private _pidResolver: number | (() => number | undefined) | undefined;
@@ -336,7 +381,11 @@ export class Process {
   private _contextWindow: number | undefined;
 
   /** Deferred message queue — messages queued while agent is in-turn, auto-sent when turn ends */
-  private deferredQueue: { message: UserMessage; timestamp: string }[] = [];
+  private deferredQueue: {
+    message: UserMessage;
+    timestamp: string;
+    modelSettings?: ModelSettings;
+  }[] = [];
   private interruptSendInProgress = false;
 
   /** Whether the process is held (soft pause) */
@@ -372,7 +421,7 @@ export class Process {
     this._permissions = options.permissions;
     this.provider = options.provider;
     this.model = options.model;
-    this.requestedReasoningEffort = options.reasoningEffort;
+    this._requestedReasoningEffort = options.reasoningEffort;
     this.executor = options.executor;
     this._thinking = options.thinking;
     this._effort = options.effort;
@@ -393,7 +442,19 @@ export class Process {
     this.setPermissionModeFn = options.setPermissionModeFn ?? null;
     this.getContextUsageFn = options.getContextUsageFn ?? null;
     this.initializationResultFn = options.initializationResultFn ?? null;
+    this.onDeferredDispatch = options.onDeferredDispatch ?? null;
     this._isProcessAlive = options.isProcessAlive ?? null;
+    this._hasPendingBackgroundWork = options.hasPendingBackgroundWork ?? null;
+    this._getPendingBackgroundWork = options.getPendingBackgroundWork ?? null;
+    if (options.onBackgroundWorkChange) {
+      this._unsubscribeBackgroundWorkChange = options.onBackgroundWorkChange(
+        () => {
+          if (this._state.type === "idle") {
+            this.emit({ type: "background-work-change" });
+          }
+        },
+      );
+    }
     this._lastMessageTime = new Date();
 
     // Exit promise resolves when the CLI process fully terminates
@@ -427,6 +488,10 @@ export class Process {
       clearInterval(this.bucketSwapTimer);
       this.bucketSwapTimer = null;
     }
+    if (this._unsubscribeBackgroundWorkChange) {
+      this._unsubscribeBackgroundWorkChange();
+      this._unsubscribeBackgroundWorkChange = null;
+    }
   }
 
   get sessionId(): string {
@@ -446,10 +511,23 @@ export class Process {
     return this._resolvedModel ?? this.model;
   }
 
+  get requestedReasoningEffort(): string | undefined {
+    return this._requestedReasoningEffort;
+  }
+
+  /**
+   * Provider-native reasoning effort currently active on this process (resolved
+   * from init/mid-session change, or the launch-time override). Excludes
+   * Claude's `_effort` so launch-setting comparisons stay provider-scoped.
+   */
+  get currentReasoningEffort(): string | undefined {
+    return this._resolvedReasoningEffort ?? this._requestedReasoningEffort;
+  }
+
   get resolvedReasoningEffort(): string | undefined {
     return (
       this._resolvedReasoningEffort ??
-      this.requestedReasoningEffort ??
+      this._requestedReasoningEffort ??
       this._effort
     );
   }
@@ -496,6 +574,28 @@ export class Process {
    */
   get isProcessAlive(): boolean | undefined {
     return this._isProcessAlive?.();
+  }
+
+  /** Structured details for the agent's active background work items. */
+  get backgroundWork(): BackgroundWorkItem[] {
+    return this._getPendingBackgroundWork?.() ?? [];
+  }
+
+  /** The agent has background work that will start a turn on its own. */
+  get hasPendingBackgroundWork(): boolean {
+    if (this._hasPendingBackgroundWork) {
+      return this._hasPendingBackgroundWork() === true;
+    }
+    return this.backgroundWork.length > 0;
+  }
+
+  /**
+   * How the most recent turn ended, as this process observed it. Cleared when
+   * the next turn starts. Lets status arbitration trust a just-finished turn
+   * while the provider is still flushing its transcript.
+   */
+  get lastTurnOutcome(): ProcessTurnOutcome | undefined {
+    return this._lastTurnOutcome;
   }
 
   /** OS PID of the spawned agent child process */
@@ -763,8 +863,18 @@ export class Process {
       "Changing provider reasoning effort",
     );
     await this.setReasoningEffortFn(effort);
+    this._requestedReasoningEffort = effort;
     this._resolvedReasoningEffort = effort;
     return true;
+  }
+
+  /**
+   * Clear provider reasoning effort when switching to a model that does not
+   * use a session effort level. Preserves `_effort` (Claude's shared toggle).
+   */
+  clearReasoningEffort(): void {
+    this._requestedReasoningEffort = undefined;
+    this._resolvedReasoningEffort = undefined;
   }
 
   get supportsGoal(): boolean {
@@ -955,8 +1065,8 @@ export class Process {
    * Providers without a native mode API keep the existing Yep-only behavior.
    */
   async syncPermissionMode(mode: PermissionMode): Promise<void> {
-    await this.setPermissionModeFn?.(mode);
-    this.setPermissionMode(mode);
+    const resolved = await this.setPermissionModeFn?.(mode);
+    this.setPermissionMode(typeof resolved === "string" ? resolved : mode);
   }
 
   /**
@@ -1074,22 +1184,65 @@ export class Process {
     });
   }
 
-  private getProviderInitializationError(): Error | null {
+  private getLatestProviderError(
+    fallbackMessage: string,
+    options?: { currentTurnOnly?: boolean },
+  ): Error | null {
     const history = this.getMessageHistory();
     let providerError: SDKMessage | undefined;
+    let seenResultBoundary = false;
+    let seenTurnActivity = false;
     for (let index = history.length - 1; index >= 0; index -= 1) {
       const message = history[index];
-      if (message?.type === "error") {
+      if (!message) continue;
+      const rec = message as Record<string, unknown>;
+      if (options?.currentTurnOnly) {
+        if (
+          message.type === "result" ||
+          (message.type === "system" && rec.subtype === "turn_complete")
+        ) {
+          if (
+            rec.turnStatus === "completed" ||
+            rec.subtype === "success" ||
+            seenResultBoundary ||
+            seenTurnActivity
+          ) {
+            break;
+          }
+          seenResultBoundary = true;
+          continue;
+        }
+        if (seenResultBoundary && message.type === "user") {
+          break;
+        }
+      }
+      if (message.type === "error") {
+        if (rec.willRetry === true) continue;
         providerError = message;
         break;
+      }
+      if (options?.currentTurnOnly) {
+        seenTurnActivity = true;
       }
     }
     if (!providerError) return null;
     const detail =
       typeof providerError.error === "string"
         ? providerError.error
-        : "Provider failed before returning a session ID";
+        : fallbackMessage;
     return new Error(detail);
+  }
+
+  private getProviderInitializationError(): Error | null {
+    return this.getLatestProviderError(
+      "Provider failed before returning a session ID",
+    );
+  }
+
+  private getProviderExitError(): Error | null {
+    return this.getLatestProviderError("Codex provider exited", {
+      currentTurnOnly: true,
+    });
   }
 
   private rejectSessionIdWaiters(error: Error): void {
@@ -1146,7 +1299,15 @@ export class Process {
     // Add idleSince if idle
     if (this._state.type === "idle") {
       info.idleSince = this._state.since.toISOString();
+      const work = this.backgroundWork;
+      if (work.length > 0) {
+        info.hasPendingBackgroundWork = true;
+        info.backgroundWork = work;
+      } else if (this.hasPendingBackgroundWork) {
+        info.hasPendingBackgroundWork = true;
+      }
     }
+    if (this._lastTurnOutcome) info.lastTurnOutcome = this._lastTurnOutcome;
 
     // Add holdSince if held
     if (this._state.type === "hold") {
@@ -1515,10 +1676,14 @@ export class Process {
    * Add a message to the deferred queue.
    * Start the next queued message immediately if idle; otherwise wait for the current turn.
    */
-  deferMessage(message: UserMessage): { success: true } {
+  deferMessage(
+    message: UserMessage,
+    modelSettings?: ModelSettings,
+  ): { success: true } {
     this.deferredQueue.push({
       message,
       timestamp: new Date().toISOString(),
+      ...(modelSettings ? { modelSettings } : {}),
     });
     this.emitDeferredQueueChange();
     // The turn may have ended before a client's deferred request arrives.
@@ -1526,6 +1691,30 @@ export class Process {
     // and blocked inputs when the resident provider can no longer accept them.
     if (this._state.type === "idle") this.transitionToIdle();
     return { success: true };
+  }
+
+  /** Drain queued deferred entries before an intentional restart transfers ownership. */
+  takeDeferredMessages(): {
+    message: UserMessage;
+    timestamp: string;
+    modelSettings?: ModelSettings;
+  }[] {
+    const entries = this.deferredQueue.splice(0);
+    if (entries.length > 0) this.emitDeferredQueueChange();
+    return entries;
+  }
+
+  /** Restore deferred entries onto a replacement process after a restart. */
+  restoreDeferredMessages(
+    entries: {
+      message: UserMessage;
+      timestamp: string;
+      modelSettings?: ModelSettings;
+    }[],
+  ): void {
+    if (entries.length === 0) return;
+    this.deferredQueue.push(...entries);
+    this.emitDeferredQueueChange();
   }
 
   /**
@@ -1689,9 +1878,17 @@ export class Process {
       };
     }
 
-    // Check permission rules (deny/allow patterns) before mode-based logic
+    // Check permission rules (deny/allow patterns) before mode-based logic.
+    // Interactive prompts (AskUserQuestion, ExitPlanMode) must never be
+    // auto-allowed without human answers.
     const permissionResult = this.checkPermissionRules(toolName, input);
-    if (permissionResult) {
+    if (
+      permissionResult &&
+      !(
+        permissionResult.behavior === "allow" &&
+        (toolName === "AskUserQuestion" || toolName === "ExitPlanMode")
+      )
+    ) {
       return permissionResult;
     }
 
@@ -2052,6 +2249,7 @@ export class Process {
   }
 
   async abort(): Promise<void> {
+    this._aborted = true;
     this.clearIdleTimer();
     this.stopBucketSwapTimer();
     this.closeMessageQueue("process_aborted");
@@ -2126,6 +2324,10 @@ export class Process {
               new Error("Provider ended before returning a session ID"),
             );
           }
+          if (this._aborted && this.deferredQueue.length === 0) {
+            this.markTerminated("Process aborted");
+            break;
+          }
           // Codex's resident iterator only ends when its transport is closed.
           // Retain blocked drafts for recovery, but remove empty dead processes
           // so a retry can resume the session instead of entering a closed queue.
@@ -2134,7 +2336,7 @@ export class Process {
             this.messageQueue &&
             this.deferredQueue.length === 0
           ) {
-            const error = this.getProviderInitializationError();
+            const error = this.getProviderExitError();
             this.markTerminated(
               error?.message ?? "Codex provider exited",
               error ?? undefined,
@@ -2223,6 +2425,7 @@ export class Process {
         // Exclude stream_event messages - they're transient streaming deltas that
         // are redundant once the final assistant message arrives. Replaying them
         // causes flickering as the last message appears to stream in again.
+        let emittedMessage = message;
         if (shouldEmitMessage(message) && message.type !== "stream_event") {
           // Check for duplicates before adding to history
           // This handles the case where queueMessage added the optimistic message
@@ -2248,7 +2451,7 @@ export class Process {
             if (optimistic) {
               // Keep one public-history row, but enrich the optimistic entry
               // with the provider's authoritative turn correlation.
-              duplicateBucket[duplicateIndex] = {
+              const merged = {
                 ...optimistic,
                 ...message,
                 tempId: message.tempId ?? optimistic.tempId,
@@ -2260,6 +2463,8 @@ export class Process {
                     ? false
                     : (message.isOptimistic ?? false),
               } as TimestampedSDKMessage;
+              duplicateBucket[duplicateIndex] = merged;
+              emittedMessage = merged;
             }
           } else {
             this.currentBucket.push(message);
@@ -2287,6 +2492,13 @@ export class Process {
           }
           if (typeof message.serviceTier === "string" && message.serviceTier) {
             this._serviceTier = message.serviceTier;
+          }
+          if (
+            typeof message.permissionMode === "string" &&
+            message.permissionMode &&
+            message.permissionMode !== this._permissionMode
+          ) {
+            this.setPermissionMode(message.permissionMode as PermissionMode);
           }
 
           log.info(
@@ -2337,8 +2549,18 @@ export class Process {
 
         // Emit to SSE subscribers
         // See shouldEmitMessage() for why we never filter messages
-        if (shouldEmitMessage(message)) {
-          this.emit({ type: "message", message });
+        if (shouldEmitMessage(emittedMessage)) {
+          this.emit({ type: "message", message: emittedMessage });
+        }
+
+        if (
+          message.type === "system" &&
+          message.subtype === "mode_change" &&
+          typeof message.permissionMode === "string" &&
+          message.permissionMode &&
+          message.permissionMode !== this._permissionMode
+        ) {
+          this.setPermissionMode(message.permissionMode as PermissionMode);
         }
 
         if (
@@ -2373,11 +2595,14 @@ export class Process {
           this.setState({ type: "in-turn" });
         }
 
-        // Codex can start a turn on its own (goal continuation, review,
-        // compaction). Without this the session would look idle while the
-        // agent works, and idle reclamation could stop it mid-goal.
+        // Agents start turns on their own: Codex goal continuations, review
+        // and compaction; Pi extension wake-ups (async subagent results, goal
+        // continuation); agy and Cursor background-task completions. The
+        // provider announces such a turn with `turn_started` and closes it
+        // with a `result`. Without this the session would look idle (and its
+        // history "cut short") while the agent works, and idle reclamation
+        // could stop it mid-turn.
         if (
-          this.provider === "codex" &&
           message.type === "system" &&
           message.subtype === "turn_started" &&
           this._state.type === "idle"
@@ -2409,6 +2634,10 @@ export class Process {
               }
             }
           }
+          this._lastTurnOutcome = {
+            status: turnOutcomeFromResult(message),
+            endedAt: Date.now(),
+          };
           this.transitionToIdle({ continueQueuedTurn: true });
         }
       }
@@ -2536,10 +2765,14 @@ export class Process {
     const next = this.deferredQueue.shift();
     if (next) {
       this.emitDeferredQueueChange();
-      void this.queueMessage(next.message, {
-        allowSteer: false,
-        turnEnded: true,
-      })
+      const dispatch =
+        next.modelSettings && this.onDeferredDispatch
+          ? this.onDeferredDispatch(next.message, next.modelSettings)
+          : this.queueMessage(next.message, {
+              allowSteer: false,
+              turnEnded: true,
+            });
+      void dispatch
         .then((result) => {
           if (result.success || this._state.type === "terminated") return;
           getLogger().warn(
@@ -2665,6 +2898,9 @@ export class Process {
   }
 
   private setState(state: ProcessState): void {
+    // A new turn makes the previous turn's outcome stale.
+    if (state.type === "in-turn" && this._state.type !== "in-turn")
+      this._lastTurnOutcome = undefined;
     this._state = state;
     this.emit({ type: "state-change", state });
   }

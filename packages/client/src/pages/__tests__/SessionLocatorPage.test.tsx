@@ -6,10 +6,14 @@ import { SessionLocatorPage } from "../SessionLocatorPage";
 
 const mocks = vi.hoisted(() => ({
   locateSession: vi.fn(),
+  useHideSplashOnReady: vi.fn(),
 }));
 
 vi.mock("../../api/client", () => ({
   api: { locateSession: mocks.locateSession },
+}));
+vi.mock("../../hooks/useHideSplashOnReady", () => ({
+  useHideSplashOnReady: mocks.useHideSplashOnReady,
 }));
 
 function renderAt(path: string) {
@@ -75,6 +79,7 @@ describe("SessionLocatorPage", () => {
 
     expect(screen.getByText("Finding this session…")).toBeTruthy();
     expect(screen.getByText("ses_slow")).toBeTruthy();
+    expect(mocks.useHideSplashOnReady).toHaveBeenLastCalledWith(false);
   });
 
   it("reports a 404 as an unowned session id, not an error", async () => {
@@ -87,6 +92,7 @@ describe("SessionLocatorPage", () => {
     });
     expect(screen.getByText("ses_nope")).toBeTruthy();
     expect(screen.getByText("Back to all sessions")).toBeTruthy();
+    expect(mocks.useHideSplashOnReady).toHaveBeenLastCalledWith(true);
   });
 
   it("surfaces non-404 failures verbatim", async () => {
@@ -98,6 +104,7 @@ describe("SessionLocatorPage", () => {
       expect(screen.getByText("Could not look up this session")).toBeTruthy();
     });
     expect(screen.getByText("boom")).toBeTruthy();
+    expect(mocks.useHideSplashOnReady).toHaveBeenLastCalledWith(true);
   });
 
   it("does not redirect after unmount", async () => {

@@ -1,7 +1,4 @@
-import {
-  isReadOnlyProvider,
-  parseSideConversationCommand,
-} from "@yep-anywhere/shared";
+import { parseSideConversationCommand } from "@yep-anywhere/shared";
 import type {
   ProviderName,
   SessionDisplayPage,
@@ -17,16 +14,17 @@ import {
   useSearchParams,
 } from "react-router-dom";
 import { api, isQueuedResumeSessionResponse } from "../api/client";
+import { DisplaySchemaMismatchNotice } from "../components/DisplaySchemaMismatchNotice";
 import { ExpandableSessionTitle } from "../components/ExpandableSessionTitle";
 import { FileViewer } from "../components/FileViewer";
 import { GoalModal } from "../components/GoalModal";
-import { ModelSwitchModal } from "../components/ModelSwitchModal";
 import { PinIcon } from "../components/PinIcon";
 import { ProcessInfoModal } from "../components/ProcessInfoModal";
-import { ReadOnlySessionBar } from "../components/ReadOnlySessionBar";
+import { ProviderPinBadge } from "../components/ProviderPinBadge";
 import { RemoteProjectIcon } from "../components/RemoteProjectIcon";
 import { SessionInspector } from "../components/SessionInspector";
-import { SessionMenu } from "../components/SessionMenu";
+import { SessionMenu, type SessionMenuProps } from "../components/SessionMenu";
+import type { SessionModelPickerProps } from "../components/SessionModelPicker";
 import {
   SessionSearchBar,
   type SessionSearchOccurrence,
@@ -35,6 +33,7 @@ import { SessionTitleGenerationStatus } from "../components/SessionTitleGenerati
 import { SideConversationPanel } from "../components/SideConversationPanel";
 import { SubagentDetailProvider } from "../components/SubagentDetailProvider";
 import { TranscriptRendererProvider } from "../components/TranscriptRendererProvider";
+import { SwarmBoardProvider } from "../components/blocks/DisplaySwarmCard";
 import { FileTabOpenerContext } from "../contexts/FileTabOpenerContext";
 import {
   StreamingMarkdownProvider,
@@ -54,6 +53,7 @@ import type { DraftControls } from "../hooks/useDraftPersistence";
 import { useEngagementTracking } from "../hooks/useEngagementTracking";
 import { useHideSplashOnReady } from "../hooks/useHideSplashOnReady";
 import { getModelSetting, getThinkingSetting } from "../hooks/useModelSettings";
+import { usePendingModelSelection } from "../hooks/usePendingModelSelection";
 import { useProject } from "../hooks/useProjects";
 import { useProviders } from "../hooks/useProviders";
 import { recordSessionVisit } from "../hooks/useRecentSessions";
@@ -78,9 +78,11 @@ import {
   parseCodexSlashCommand,
   resolveCodexSkillInputs,
 } from "../lib/codexInputCommands";
+import { isDisplaySchemaMismatchError } from "../lib/displaySchemaMismatch";
 import { normalizeExternalHttpUrl } from "../lib/externalUrl";
 import { getMessageId } from "../lib/mergeMessages";
 import { isStalePendingInputError } from "../lib/pendingInputError";
+import { pendingPromptStatusKey } from "../lib/pendingPromptFeedback";
 import {
   MAX_PI_COMPACT_INSTRUCTIONS_LENGTH,
   parsePiSlashCommand,
@@ -117,6 +119,54 @@ import {
 import type { Message, Session, SessionNavigationState } from "../types";
 import { getSessionDisplayTitle } from "../utils";
 import { SessionComposer, SessionTranscript } from "./SessionStreamPanes";
+
+export interface EmbeddedSessionChange {
+  sessionId: string;
+  branchId?: string;
+  navigationState?: SessionNavigationState | null;
+  replace?: boolean;
+}
+
+export interface EmbeddedSessionViewProps {
+  projectId: string;
+  sessionId: string;
+  branchId?: string;
+  initialNavigationState?: SessionNavigationState | null;
+  onSessionChange?: (change: EmbeddedSessionChange) => void;
+  onClose?: () => void;
+  closeLabel?: string;
+  openFullSessionLabel?: string;
+}
+
+export function EmbeddedSessionView({
+  projectId,
+  sessionId,
+  branchId,
+  initialNavigationState,
+  onSessionChange,
+  onClose,
+  closeLabel,
+  openFullSessionLabel,
+}: EmbeddedSessionViewProps) {
+  return (
+    <StreamingMarkdownProvider>
+      <TranscriptRendererProvider>
+        <SessionPageContent
+          key={`${projectId}:${sessionId}`}
+          projectId={projectId}
+          sessionId={sessionId}
+          embedded
+          initialBranchId={branchId}
+          initialNavigationState={initialNavigationState}
+          onSessionChange={onSessionChange}
+          onClose={onClose}
+          closeLabel={closeLabel}
+          openFullSessionLabel={openFullSessionLabel}
+        />
+      </TranscriptRendererProvider>
+    </StreamingMarkdownProvider>
+  );
+}
 
 export function SessionPage() {
   const { projectId, sessionId } = useParams<{
@@ -187,6 +237,8 @@ function getApprovalAgentName(
       return "Cursor";
     case "mcode":
       return "MiniMax Code";
+    case "agy":
+      return "Antigravity";
     case "dsh":
       return "dsh";
     default:
@@ -255,9 +307,23 @@ const NO_PROVIDER_COMMANDS: SlashCommand[] = [];
 function SessionPageContent({
   projectId,
   sessionId,
+  embedded = false,
+  initialBranchId,
+  initialNavigationState,
+  onSessionChange,
+  onClose,
+  closeLabel,
+  openFullSessionLabel,
 }: {
   projectId: string;
   sessionId: string;
+  embedded?: boolean;
+  initialBranchId?: string;
+  initialNavigationState?: SessionNavigationState | null;
+  onSessionChange?: (change: EmbeddedSessionChange) => void;
+  onClose?: () => void;
+  closeLabel?: string;
+  openFullSessionLabel?: string;
 }) {
   const { t } = useI18n();
   const { openSidebar, isWideScreen } = useNavigationLayout();
@@ -266,18 +332,62 @@ function SessionPageContent({
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
-  const selectedBranchId = searchParams.get("branch") || undefined;
-  const displayHistoryEnabled = searchParams.get("history") !== "legacy";
+  const [embeddedBranchId, setEmbeddedBranchId] = useState<string | undefined>(
+    initialBranchId,
+  );
+  useEffect(() => {
+    setEmbeddedBranchId(initialBranchId);
+  }, [initialBranchId]);
+  const selectedBranchId = embedded
+    ? embeddedBranchId
+    : searchParams.get("branch") || undefined;
+  const displayHistoryEnabled = embedded
+    ? true
+    : searchParams.get("history") !== "legacy";
   // Get initial status and title from navigation state (passed by NewSessionPage)
   // This allows SSE to connect immediately and show optimistic title without waiting for getSession
   // Also get provider so provider-specific controls can render immediately
-  const navState = location.state as SessionNavigationState | null;
+  const navState = embedded
+    ? (initialNavigationState ?? null)
+    : (location.state as SessionNavigationState | null);
   const initialStatus = navState?.initialStatus;
   const initialTitle = navState?.initialTitle;
   const initialProvider = navState?.initialProvider;
   const initialBranchFocus = resolveBranchNavigationFocus(
     navState,
     selectedBranchId,
+  );
+
+  const navigateToSession = useCallback(
+    (
+      nextSessionId: string,
+      options?: {
+        branchId?: string;
+        replace?: boolean;
+        state?: SessionNavigationState | null;
+      },
+    ) => {
+      if (embedded && onSessionChange) {
+        onSessionChange({
+          sessionId: nextSessionId,
+          branchId: options?.branchId,
+          navigationState: options?.state,
+          replace: options?.replace,
+        });
+        return;
+      }
+      const query = options?.branchId
+        ? `?${new URLSearchParams({ branch: options.branchId }).toString()}`
+        : "";
+      navigate(
+        `${basePath}/projects/${projectId}/sessions/${nextSessionId}${query}`,
+        {
+          replace: options?.replace,
+          state: options?.state,
+        },
+      );
+    },
+    [basePath, embedded, navigate, onSessionChange, projectId],
   );
 
   // Get streaming markdown context for server-rendered markdown streaming
@@ -332,6 +442,7 @@ function SessionPageContent({
     addPendingMessage,
     removePendingMessage,
     updatePendingMessage,
+    clearAwaitingTurnMessages,
     deferredMessages,
     slashCommandDetails,
     setSessionModel,
@@ -368,7 +479,7 @@ function SessionPageContent({
 
   // Dismiss cold-start splash once the session has loaded (covers deep-link
   // launches that land directly on a session URL).
-  useHideSplashOnReady(!loading || error !== null);
+  useHideSplashOnReady(!embedded && (!loading || error !== null));
   const preprocessCacheRef = useRef<PreprocessMessagesCache | null>(null);
 
   // Developer mode settings
@@ -389,13 +500,31 @@ function SessionPageContent({
 
   // Effective provider for immediate display before session data loads
   const effectiveProvider = session?.provider ?? initialProvider;
+  // Pi and MiniMax Code never confirm their prose echo from the live stream, so
+  // an insert bubble is released when the turn settles and the persisted
+  // transcript takes over. Providers that expand the prompt before persisting
+  // it would otherwise leave the bubble behind for good.
+  const pendingTurnStateRef = useRef(processState);
+  useEffect(() => {
+    const wasRunning = pendingTurnStateRef.current !== "idle";
+    pendingTurnStateRef.current = processState;
+    if (!wasRunning || processState !== "idle") return;
+    if (
+      effectiveProvider !== "pi" &&
+      effectiveProvider !== "mcode" &&
+      effectiveProvider !== "agy" &&
+      effectiveProvider !== "dsh"
+    )
+      return;
+    clearAwaitingTurnMessages();
+  }, [clearAwaitingTurnMessages, effectiveProvider, processState]);
   const approvalAgentName = getApprovalAgentName(effectiveProvider);
-  // dsh sessions are displayed read-only; the embedded dsh page owns input.
-  const isReadOnlySession = isReadOnlyProvider(effectiveProvider);
   useEffect(() => {
     if (effectiveProvider !== "cursor" || !session?.id) return;
-    void api.warmCursorSession({ model: session.model }).catch(() => undefined);
-  }, [effectiveProvider, session?.id, session?.model]);
+    void api
+      .warmCursorSession({ projectId, model: session.model })
+      .catch(() => undefined);
+  }, [effectiveProvider, projectId, session?.id, session?.model]);
 
   const [scrollTrigger, setScrollTrigger] = useState(0);
   const draftControlsRef = useRef<DraftControls | null>(null);
@@ -441,11 +570,15 @@ function SessionPageContent({
   );
   const [sideVisible, setSideVisible] = useState(false);
   const hasSideConversation =
-    effectiveProvider === "codex" || effectiveProvider === "pi";
+    !embedded &&
+    (effectiveProvider === "codex" ||
+      effectiveProvider === "pi" ||
+      effectiveProvider === "agy");
   const side = useSideConversation(
     actualSessionId,
     hasSideConversation,
     sideVisible,
+    projectId,
   );
   const [isInspectorDrawerOpen, setInspectorDrawerOpen] = useState(false);
   const openSideConversation = useCallback(() => {
@@ -561,21 +694,22 @@ function SessionPageContent({
         sessionBranchState,
       );
       if (target.crossesSession) {
-        const nextSearch = new URLSearchParams({ branch: target.branchId });
-        navigate(
-          `${basePath}/projects/${projectId}/sessions/${target.sessionId}?${nextSearch.toString()}`,
-          {
-            state: {
-              initialProvider: effectiveProvider,
-              targetBranchId: target.focusBranchId,
-              targetMessageId: target.focusMessageId,
-            },
+        navigateToSession(target.sessionId, {
+          branchId: target.branchId,
+          state: {
+            initialProvider: effectiveProvider,
+            targetBranchId: target.focusBranchId,
+            targetMessageId: target.focusMessageId,
           },
-        );
+        });
         return;
       }
 
       setPendingBranchFocusId(branchId);
+      if (embedded) {
+        setEmbeddedBranchId(branchId);
+        return;
+      }
       setSearchParams(
         (current) => {
           const next = new URLSearchParams(current);
@@ -586,10 +720,9 @@ function SessionPageContent({
       );
     },
     [
-      basePath,
       effectiveProvider,
-      navigate,
-      projectId,
+      embedded,
+      navigateToSession,
       sessionBranchState,
       sessionId,
       setSearchParams,
@@ -632,6 +765,10 @@ function SessionPageContent({
   const clearSelectedBranchAfterEdit = useCallback(() => {
     setPendingBranchFocusId(null);
     if (!selectedBranchId) return;
+    if (embedded) {
+      setEmbeddedBranchId(undefined);
+      return;
+    }
     setSearchParams(
       (current) => {
         const next = new URLSearchParams(current);
@@ -640,7 +777,7 @@ function SessionPageContent({
       },
       { replace: true },
     );
-  }, [selectedBranchId, setSearchParams]);
+  }, [embedded, selectedBranchId, setSearchParams]);
 
   useEffect(() => clearEditBranchRefreshTimer, [clearEditBranchRefreshTimer]);
 
@@ -724,7 +861,7 @@ function SessionPageContent({
       projectId,
       provider: effectiveProvider,
       sessionId: actualSessionId ?? sessionId,
-      refreshKey: `${status.owner}:${ownedProcessId ?? ""}`,
+      refreshKey: `${status.owner}:${ownedProcessId ?? ""}:${processState === "idle" ? "idle" : "busy"}`,
     });
   const codexSkills = useMemo<CodexSkillCommand[]>(
     () =>
@@ -771,6 +908,20 @@ function SessionPageContent({
   );
   const supportsThinkingToggle =
     currentProviderInfo?.supportsThinkingToggle ?? true;
+  // Pre-boot an idle agy ACP process while viewing an unowned agy session so
+  // the next message does not pay the full cold startup (~4s+) on send.
+  useEffect(() => {
+    if (
+      effectiveProvider !== "agy" ||
+      !pageVisible ||
+      !projectId ||
+      status.owner !== "none" ||
+      !session?.id
+    ) {
+      return;
+    }
+    void api.warmAgySession({ projectId }).catch(() => undefined);
+  }, [effectiveProvider, pageVisible, projectId, session?.id, status.owner]);
   const supportsSlashCommands = currentProviderInfo?.supportsSlashCommands;
   // The Codex CLI lists `/fast` when the session's model offers the tier.
   const codexFastMode =
@@ -841,22 +992,12 @@ function SessionPageContent({
   useEffect(() => {
     if (actualSessionId && actualSessionId !== sessionId) {
       // Use replace to avoid creating a history entry for the temp ID
-      navigate(
-        `${basePath}/projects/${projectId}/sessions/${actualSessionId}`,
-        {
-          replace: true,
-          state: location.state, // Preserve initial state for seamless transition
-        },
-      );
+      navigateToSession(actualSessionId, {
+        replace: true,
+        state: navState, // Preserve initial state for seamless transition
+      });
     }
-  }, [
-    actualSessionId,
-    sessionId,
-    projectId,
-    navigate,
-    location.state,
-    basePath,
-  ]);
+  }, [actualSessionId, sessionId, navigateToSession, navState]);
 
   // File attachment state. Persisted alongside the draft text so the inline
   // `@[name]` tokens keep working after navigating away and back.
@@ -1003,8 +1144,10 @@ function SessionPageContent({
   // Process info modal state
   const [showProcessInfoModal, setShowProcessInfoModal] = useState(false);
 
-  // Model switch modal state
-  const [showModelSwitchModal, setShowModelSwitchModal] = useState(false);
+  // Composer model/effort for the next send; null keeps the session's own.
+  const [pendingModelSelection, setPendingModelSelection] =
+    usePendingModelSelection(sessionId);
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [showGoalModal, setShowGoalModal] = useState(false);
   const [goalInitialObjective, setGoalInitialObjective] = useState("");
   /**
@@ -1229,13 +1372,13 @@ function SessionPageContent({
   const openCodexGoalRef = useRef(openCodexGoal);
   openCodexGoalRef.current = openCodexGoal;
 
-  /** `/model` switches through the live provider process. */
+  /** `/model` opens the composer picker; the choice applies on next send. */
   const openModelSwitch = (): boolean => {
-    if (status.owner !== "self" || !status.processId) {
+    if (!effectiveProvider) {
       showToast(t("slashCommandNeedsSession", { command: "model" }), "error");
       return false;
     }
-    setShowModelSwitchModal(true);
+    setModelPickerOpen(true);
     return true;
   };
   const openModelSwitchRef = useRef(openModelSwitch);
@@ -1360,6 +1503,21 @@ function SessionPageContent({
 
     // Add to pending queue and get tempId to pass to server
     const tempId = addPendingMessage(text);
+    // Mid-turn input is steered into the running turn: Pi and MiniMax Code only
+    // pick it up after the current tool calls finish, and their live display
+    // transport drops the prose echo. Say what the prompt is waiting for so the
+    // bubble does not vanish into an empty transcript.
+    const pendingStatusKey = pendingPromptStatusKey(
+      effectiveProvider,
+      status.owner,
+      processState,
+    );
+    const pendingStatus = pendingStatusKey ? t(pendingStatusKey) : undefined;
+    if (pendingStatus)
+      updatePendingMessage(tempId, {
+        status: pendingStatus,
+        awaitingTurn: true,
+      });
     let historicalEditPostAttempted = false;
     let historicalEditRequestStarted = false;
     setProcessState("in-turn"); // Optimistic: show processing indicator immediately
@@ -1367,6 +1525,21 @@ function SessionPageContent({
 
     // Capture already-completed attachments
     const currentAttachments = [...attachments];
+    // The composer's model choice for this send (null keeps the session's).
+    const modelChoice = pendingModelSelection;
+    const nextModel = modelChoice?.model ?? session?.model;
+    const nextReasoningEffort = modelChoice
+      ? (modelChoice.reasoningEffort ??
+        (modelChoice.model ? undefined : session?.reasoningEffort))
+      : session?.reasoningEffort;
+    const nextModelSwitch = modelChoice?.model !== undefined;
+    const nextEffortSwitch = modelChoice?.reasoningEffort !== undefined;
+    const queueModelChoice = modelChoice
+      ? {
+          ...(modelChoice.model ? { model: modelChoice.model } : {}),
+          ...(modelChoice.reasoningEffort ? { effortSwitch: true } : {}),
+        }
+      : undefined;
 
     // Wait for any in-flight uploads to complete before sending
     const pendingAtSendTime = uploads.pendingUploads();
@@ -1387,7 +1560,7 @@ function SessionPageContent({
       // started after send was clicked.
       const sentIds = new Set(currentAttachments.map((a) => a.id));
       setAttachments((prev) => prev.filter((a) => !sentIds.has(a.id)));
-      updatePendingMessage(tempId, { status: undefined });
+      updatePendingMessage(tempId, { status: pendingStatus });
     } else {
       setAttachments([]);
     }
@@ -1397,16 +1570,20 @@ function SessionPageContent({
       // new native session while preserving the source; Claude resumes
       // through the prompt parent.
       if (editRewind) {
-        const model = session?.model ?? getModelSetting();
-        const thinking = getThinkingSetting();
+        const model = nextModel ?? getModelSetting();
+        const thinking = supportsThinkingToggle
+          ? getThinkingSetting()
+          : undefined;
         const sessionOptions = {
           mode: permissionMode,
           model,
           thinking,
-          reasoningEffort: session?.reasoningEffort,
+          reasoningEffort: nextReasoningEffort,
           provider: effectiveProvider,
           executor: session?.executor,
           codexInputs,
+          modelSwitch: nextModelSwitch,
+          effortSwitch: nextEffortSwitch,
         };
         const attachmentsArg =
           currentAttachments.length > 0 ? currentAttachments : undefined;
@@ -1453,20 +1630,17 @@ function SessionPageContent({
           // This optimistic message belongs to the unchanged source page.
           // The fork receives its own provider echo/history after navigation.
           removePendingMessage(tempId);
-          navigate(
-            `${basePath}/projects/${projectId}/sessions/${result.sessionId}`,
-            {
-              state: {
-                initialStatus: {
-                  owner: "self",
-                  processId: result.processId,
-                },
-                initialProvider: effectiveProvider,
-                initialTitle: session?.title ?? undefined,
-                refreshBranchAfterNavigation: true,
+          navigateToSession(result.sessionId, {
+            state: {
+              initialStatus: {
+                owner: "self",
+                processId: result.processId,
               },
+              initialProvider: effectiveProvider,
+              initialTitle: session?.title ?? undefined,
+              refreshBranchAfterNavigation: true,
             },
-          );
+          });
         } else if (editSubmission.kind === "claude-resume") {
           historicalEditPostAttempted = true;
           const result = await requireStartedHistoricalEdit(
@@ -1489,9 +1663,7 @@ function SessionPageContent({
           clearSelectedBranchAfterEdit();
           queueEditBranchRefresh(text);
           if (result.sessionId !== sessionId) {
-            navigate(
-              `${basePath}/projects/${projectId}/sessions/${result.sessionId}`,
-            );
+            navigateToSession(result.sessionId);
           } else {
             reconnectStream();
           }
@@ -1520,21 +1692,18 @@ function SessionPageContent({
           // This pending bubble belongs to the old page. The new session gets
           // its own provider echo/history after navigation.
           removePendingMessage(tempId);
-          navigate(
-            `${basePath}/projects/${projectId}/sessions/${result.sessionId}`,
-            {
-              state: {
-                initialStatus: {
-                  owner: "self",
-                  processId: result.processId,
-                },
-                initialProvider: effectiveProvider,
-                // Metadata can load before the edited prompt reaches the
-                // fork's file; poll until its branch switcher is derivable.
-                refreshBranchAfterNavigation: true,
+          navigateToSession(result.sessionId, {
+            state: {
+              initialStatus: {
+                owner: "self",
+                processId: result.processId,
               },
+              initialProvider: effectiveProvider,
+              // Metadata can load before the edited prompt reaches the
+              // fork's file; poll until its branch switcher is derivable.
+              refreshBranchAfterNavigation: true,
             },
-          );
+          });
         } else if (editSubmission.kind === "start-new") {
           // Existing Claude behavior for its first prompt: no ancestor exists.
           historicalEditPostAttempted = true;
@@ -1551,9 +1720,7 @@ function SessionPageContent({
           setEditRewind(null);
           draftControlsRef.current?.clearDraft();
           removePendingMessage(tempId);
-          navigate(
-            `${basePath}/projects/${projectId}/sessions/${result.sessionId}`,
-          );
+          navigateToSession(result.sessionId);
         } else if (editSubmission.kind === "invalid-codex-boundary") {
           throw new Error("Could not determine Codex fork point");
         } else {
@@ -1561,6 +1728,7 @@ function SessionPageContent({
             `Editing historical messages is not supported for ${effectiveProvider ?? "this provider"}`,
           );
         }
+        if (modelChoice) setPendingModelSelection(null);
         return;
       }
 
@@ -1568,8 +1736,10 @@ function SessionPageContent({
         // Resume the session with current permission mode and model settings
         // Use session's existing model if available (important for non-Claude providers),
         // otherwise fall back to user's model preference for new Claude sessions
-        const model = session?.model ?? getModelSetting();
-        const thinking = getThinkingSetting();
+        const model = nextModel ?? getModelSetting();
+        const thinking = supportsThinkingToggle
+          ? getThinkingSetting()
+          : undefined;
         // Use effectiveProvider to ensure correct provider even if session data hasn't loaded
         // effectiveProvider = session?.provider ?? initialProvider (from navigation state)
         const result = await api.resumeSession(
@@ -1580,15 +1750,21 @@ function SessionPageContent({
             mode: permissionMode,
             model,
             thinking,
-            reasoningEffort: session?.reasoningEffort,
+            reasoningEffort: nextReasoningEffort,
             provider: effectiveProvider,
             executor: session?.executor,
             codexInputs,
+            modelSwitch: nextModelSwitch,
+            effortSwitch: nextEffortSwitch,
           },
           currentAttachments.length > 0 ? currentAttachments : undefined,
           tempId,
         );
         if (isQueuedResumeSessionResponse(result)) {
+          if (modelChoice) {
+            setSessionModel(nextModel, nextReasoningEffort ?? null);
+            setPendingModelSelection(null);
+          }
           updatePendingMessage(tempId, {
             status: `Queued (#${result.position}) — waiting to start`,
           });
@@ -1603,13 +1779,13 @@ function SessionPageContent({
         // Update status to trigger SSE connection
         setStatus({ owner: "self", processId: result.processId });
         if (result.sessionId !== sessionId) {
-          navigate(
-            `${basePath}/projects/${projectId}/sessions/${result.sessionId}`,
-          );
+          navigateToSession(result.sessionId);
         }
       } else {
         // Queue to existing process with current permission mode and thinking setting
-        const thinking = getThinkingSetting();
+        const thinking = supportsThinkingToggle
+          ? getThinkingSetting()
+          : undefined;
         const result = await api.queueMessage(
           sessionId,
           text,
@@ -1617,16 +1793,22 @@ function SessionPageContent({
           currentAttachments.length > 0 ? currentAttachments : undefined,
           tempId,
           thinking,
-          session?.reasoningEffort,
+          nextReasoningEffort,
           false,
           codexInputs,
           effectiveProvider === "codex" && interruptBeforeSend,
+          queueModelChoice,
         );
         // If process was restarted due to thinking mode change, reconnect stream
         if (result.restarted && result.processId) {
           setStatus({ owner: "self", processId: result.processId });
           reconnectStream();
         }
+      }
+      // The choice now belongs to the session: it is the default next time.
+      if (modelChoice) {
+        setSessionModel(nextModel, nextReasoningEffort ?? null);
+        setPendingModelSelection(null);
       }
       // Success - clear the draft from localStorage
       draftControlsRef.current?.clearDraft();
@@ -1640,8 +1822,10 @@ function SessionPageContent({
           err.message.includes("No active process"));
       if (is404 && !editRewind) {
         try {
-          const model = session?.model ?? getModelSetting();
-          const thinking = getThinkingSetting();
+          const model = nextModel ?? getModelSetting();
+          const thinking = supportsThinkingToggle
+            ? getThinkingSetting()
+            : undefined;
           const result = await api.resumeSession(
             projectId,
             sessionId,
@@ -1650,15 +1834,21 @@ function SessionPageContent({
               mode: permissionMode,
               model,
               thinking,
-              reasoningEffort: session?.reasoningEffort,
+              reasoningEffort: nextReasoningEffort,
               provider: effectiveProvider,
               executor: session?.executor,
               codexInputs,
+              modelSwitch: nextModelSwitch,
+              effortSwitch: nextEffortSwitch,
             },
             currentAttachments.length > 0 ? currentAttachments : undefined,
             tempId,
           );
           if (isQueuedResumeSessionResponse(result)) {
+            if (modelChoice) {
+              setSessionModel(nextModel, nextReasoningEffort ?? null);
+              setPendingModelSelection(null);
+            }
             updatePendingMessage(tempId, {
               status: `Queued (#${result.position}) — waiting to start`,
             });
@@ -1670,11 +1860,13 @@ function SessionPageContent({
             );
             return;
           }
+          if (modelChoice) {
+            setSessionModel(nextModel, nextReasoningEffort ?? null);
+            setPendingModelSelection(null);
+          }
           setStatus({ owner: "self", processId: result.processId });
           if (result.sessionId !== sessionId) {
-            navigate(
-              `${basePath}/projects/${projectId}/sessions/${result.sessionId}`,
-            );
+            navigateToSession(result.sessionId);
           }
           draftControlsRef.current?.clearDraft();
           return;
@@ -1737,6 +1929,18 @@ function SessionPageContent({
 
     // Capture already-completed attachments
     const currentAttachments = [...attachments];
+    const modelChoice = pendingModelSelection;
+    const nextModel = modelChoice?.model ?? session?.model;
+    const nextReasoningEffort = modelChoice
+      ? (modelChoice.reasoningEffort ??
+        (modelChoice.model ? undefined : session?.reasoningEffort))
+      : session?.reasoningEffort;
+    const queueModelChoice = modelChoice
+      ? {
+          ...(modelChoice.model ? { model: modelChoice.model } : {}),
+          ...(modelChoice.reasoningEffort ? { effortSwitch: true } : {}),
+        }
+      : undefined;
 
     // Wait for any in-flight uploads to complete before queuing
     const pendingAtSendTime = uploads.pendingUploads();
@@ -1754,13 +1958,16 @@ function SessionPageContent({
       );
       const sentIds = new Set(currentAttachments.map((a) => a.id));
       setAttachments((prev) => prev.filter((a) => !sentIds.has(a.id)));
-      updatePendingMessage(tempId, { status: undefined });
+      updatePendingMessage(tempId, { status: t("sessionQueuedWaiting") });
     } else {
       setAttachments([]);
+      updatePendingMessage(tempId, { status: t("sessionQueuedWaiting") });
     }
 
     try {
-      const thinking = getThinkingSetting();
+      const thinking = supportsThinkingToggle
+        ? getThinkingSetting()
+        : undefined;
       const resolvedCodexInputs =
         effectiveProvider === "codex"
           ? resolveCodexSkillInputs(text, codexSkills)
@@ -1772,11 +1979,19 @@ function SessionPageContent({
         currentAttachments.length > 0 ? currentAttachments : undefined,
         tempId,
         thinking,
-        session?.reasoningEffort,
+        nextReasoningEffort,
         true, // deferred
         resolvedCodexInputs.length > 0 ? resolvedCodexInputs : undefined,
+        undefined,
+        queueModelChoice,
       );
-      removePendingMessage(tempId);
+      if (modelChoice) {
+        setSessionModel(nextModel, nextReasoningEffort ?? null);
+        setPendingModelSelection(null);
+      }
+      // Keep the bubble until the server's deferred-queue snapshot carries the
+      // tempId: the queued prompt is then visible and cancellable right away
+      // instead of disappearing while the round trip completes.
       draftControlsRef.current?.clearDraft();
     } catch (err) {
       console.error("Failed to queue deferred message:", err);
@@ -1799,6 +2014,34 @@ function SessionPageContent({
       );
     },
     [setSessionModel, showToast, t],
+  );
+
+  const modelPicker = useMemo<SessionModelPickerProps | undefined>(
+    () =>
+      !effectiveProvider
+        ? undefined
+        : {
+            provider: effectiveProvider,
+            sessionModel: session?.model ?? navState?.initialModel,
+            sessionReasoningEffort:
+              session?.reasoningEffort ?? navState?.initialReasoningEffort,
+            selection: pendingModelSelection,
+            onSelectionChange: setPendingModelSelection,
+            open: modelPickerOpen,
+            onOpenChange: setModelPickerOpen,
+            disabled: isRestoringEdit,
+          },
+    [
+      effectiveProvider,
+      isRestoringEdit,
+      modelPickerOpen,
+      navState?.initialModel,
+      navState?.initialReasoningEffort,
+      pendingModelSelection,
+      session?.model,
+      session?.reasoningEffort,
+      setPendingModelSelection,
+    ],
   );
 
   const handleReasoningEffortChanged = useCallback(
@@ -2200,7 +2443,7 @@ function SessionPageContent({
     getArchiveBlockReasonForState(status.owner, processState);
 
   // Update browser tab title
-  useDocumentTitle(project?.name, displayTitle);
+  useDocumentTitle(project?.name, displayTitle, !embedded);
 
   const handleStartEditingTitle = () => {
     setRenameValue(displayTitle);
@@ -2337,7 +2580,7 @@ function SessionPageContent({
       await requestCodexCompaction();
       return;
     }
-    if (effectiveProvider === "pi") {
+    if (effectiveProvider === "pi" || effectiveProvider === "dsh") {
       requestPiCompaction();
       return;
     }
@@ -2373,7 +2616,9 @@ function SessionPageContent({
   const abortTurn = useStableCallback(handleAbort);
 
   if (error)
-    return (
+    return isDisplaySchemaMismatchError(error) ? (
+      <DisplaySchemaMismatchNotice detail={error.detail} />
+    ) : (
       <div className="error">
         {t("sessionErrorPrefix")} {error.message}
       </div>
@@ -2450,27 +2695,86 @@ function SessionPageContent({
     </svg>
   );
 
+  const sessionMenuProps:
+    | Omit<
+        SessionMenuProps,
+        "useFixedPositioning" | "useEllipsisIcon" | "className" | "triggerLabel"
+      >
+    | undefined = !loading
+    ? {
+        sessionId: actualSessionId,
+        projectId,
+        title: displayTitle,
+        isPinned,
+        isArchived,
+        hasUnread,
+        provider: effectiveProvider,
+        processId: status.owner === "self" ? status.processId : undefined,
+        canArchive,
+        archiveBlockReason,
+        onTogglePin: handleTogglePin,
+        onToggleArchive: handleToggleArchive,
+        onToggleRead: handleToggleRead,
+        onRename: handleStartEditingTitle,
+        onTitleGenerated: (generatedTitle) => {
+          setLocalCustomTitle(generatedTitle);
+        },
+        onTitleGenerationStateChange: setIsGeneratingTitle,
+        onClone: (newSessionId) => {
+          navigateToSession(newSessionId);
+        },
+        onTerminate: handleTerminate,
+        onCompact:
+          ((session?.provider === "pi" || session?.provider === "dsh") &&
+            status.owner !== "external") ||
+          (session?.provider === "codex" &&
+            status.owner === "self" &&
+            status.processId)
+            ? handleCompact
+            : undefined,
+        onGoal:
+          session?.provider === "codex" && status.owner !== "external"
+            ? () => void openCodexGoal()
+            : session?.provider === "dsh" &&
+                status.owner === "self" &&
+                status.processId
+              ? () => {
+                  setGoalInitialObjective("");
+                  setShowGoalModal(true);
+                }
+              : undefined,
+        sharingConfigured,
+        onShare: handleShare,
+      }
+    : undefined;
+
+  const fullSessionUrl = `${basePath}/projects/${projectId}/sessions/${actualSessionId}`;
+
   const content = (
     <div
       className={
-        isWideScreen
-          ? "main-content-wrapper session-main-wrapper"
-          : "main-content-mobile"
+        embedded
+          ? "embedded-session-view"
+          : isWideScreen
+            ? "main-content-wrapper session-main-wrapper"
+            : "main-content-mobile"
       }
     >
       <div
-        inert={sideVisible && !isWideScreen ? true : undefined}
+        inert={!embedded && sideVisible && !isWideScreen ? true : undefined}
         className={
-          isWideScreen
-            ? "main-content-constrained"
-            : "main-content-mobile-inner"
+          embedded
+            ? "embedded-session-view-inner"
+            : isWideScreen
+              ? "main-content-constrained"
+              : "main-content-mobile-inner"
         }
       >
         <header className="session-header">
           <div className="session-header-inner">
             <div className="session-header-left">
               {/* Desktop sidebar controls live in the sidebar itself. */}
-              {!isWideScreen && (
+              {!embedded && !isWideScreen && (
                 <button
                   type="button"
                   className="sidebar-toggle"
@@ -2482,7 +2786,7 @@ function SessionPageContent({
                 </button>
               )}
               {/* Project breadcrumb */}
-              {project?.name && (
+              {!embedded && project?.name && (
                 <Link
                   to={`${basePath}/sessions?project=${projectId}`}
                   className="project-breadcrumb"
@@ -2506,6 +2810,9 @@ function SessionPageContent({
                   >
                     <PinIcon size={12} />
                   </span>
+                )}
+                {session?.isProviderPinned && (
+                  <ProviderPinBadge provider={session.provider} />
                 )}
                 {loading ? (
                   <span className="session-title-skeleton" />
@@ -2534,52 +2841,9 @@ function SessionPageContent({
                     {t("sessionArchivedBadge")}
                   </span>
                 )}
-                {!loading && (
+                {sessionMenuProps && (
                   <SessionMenu
-                    sessionId={sessionId}
-                    projectId={projectId}
-                    title={displayTitle}
-                    isPinned={isPinned}
-                    isArchived={isArchived}
-                    hasUnread={hasUnread}
-                    provider={session?.provider}
-                    processId={
-                      status.owner === "self" ? status.processId : undefined
-                    }
-                    canArchive={canArchive}
-                    archiveBlockReason={archiveBlockReason}
-                    onTogglePin={handleTogglePin}
-                    onToggleArchive={handleToggleArchive}
-                    onToggleRead={handleToggleRead}
-                    onRename={handleStartEditingTitle}
-                    onTitleGenerated={(generatedTitle) => {
-                      setLocalCustomTitle(generatedTitle);
-                    }}
-                    onTitleGenerationStateChange={setIsGeneratingTitle}
-                    onClone={(newSessionId) => {
-                      navigate(
-                        `${basePath}/projects/${projectId}/sessions/${newSessionId}`,
-                      );
-                    }}
-                    onTerminate={handleTerminate}
-                    onCompact={
-                      (session?.provider === "pi" &&
-                        status.owner !== "external") ||
-                      (session?.provider === "codex" &&
-                        status.owner === "self" &&
-                        status.processId)
-                        ? handleCompact
-                        : undefined
-                    }
-                    onGoal={
-                      session?.provider === "codex" &&
-                      status.owner !== "external" &&
-                      !isReadOnlySession
-                        ? () => void openCodexGoal()
-                        : undefined
-                    }
-                    sharingConfigured={sharingConfigured}
-                    onShare={handleShare}
+                    {...sessionMenuProps}
                     useFixedPositioning
                     useEllipsisIcon
                   />
@@ -2607,36 +2871,37 @@ function SessionPageContent({
               >
                 <SessionSearchIcon />
               </button>
-              {(!isWideScreen || !isInspectorExpanded || sideVisible) && (
-                <button
-                  type="button"
-                  className="session-inspector-toggle"
-                  onClick={() => {
-                    setSideVisible(false);
-                    if (isWideScreen) {
-                      setInspectorExpanded(true);
-                    } else {
-                      setInspectorDrawerOpen(true);
+              {!embedded &&
+                (!isWideScreen || !isInspectorExpanded || sideVisible) && (
+                  <button
+                    type="button"
+                    className="session-inspector-toggle"
+                    onClick={() => {
+                      setSideVisible(false);
+                      if (isWideScreen) {
+                        setInspectorExpanded(true);
+                      } else {
+                        setInspectorDrawerOpen(true);
+                      }
+                    }}
+                    title={
+                      isWideScreen
+                        ? t("sessionInspectorExpand")
+                        : t("sessionInspectorOpen")
                     }
-                  }}
-                  title={
-                    isWideScreen
-                      ? t("sessionInspectorExpand")
-                      : t("sessionInspectorOpen")
-                  }
-                  aria-label={
-                    isWideScreen
-                      ? t("sessionInspectorExpand")
-                      : t("sessionInspectorOpen")
-                  }
-                  aria-controls="session-inspector-panel"
-                  aria-expanded={
-                    isWideScreen ? isInspectorExpanded : isInspectorDrawerOpen
-                  }
-                >
-                  <SessionOutlineIcon />
-                </button>
-              )}
+                    aria-label={
+                      isWideScreen
+                        ? t("sessionInspectorExpand")
+                        : t("sessionInspectorOpen")
+                    }
+                    aria-controls="session-inspector-panel"
+                    aria-expanded={
+                      isWideScreen ? isInspectorExpanded : isInspectorDrawerOpen
+                    }
+                  >
+                    <SessionOutlineIcon />
+                  </button>
+                )}
               {!loading && session && (
                 <button
                   type="button"
@@ -2646,6 +2911,59 @@ function SessionPageContent({
                   aria-label={t("sessionViewInfo")}
                 >
                   <SessionInfoIcon />
+                </button>
+              )}
+              {embedded && (
+                <Link
+                  to={fullSessionUrl}
+                  state={navState}
+                  className="session-embedded-action"
+                  title={
+                    openFullSessionLabel ?? t("reportsAnalysisOpenFullSession")
+                  }
+                  aria-label={
+                    openFullSessionLabel ?? t("reportsAnalysisOpenFullSession")
+                  }
+                >
+                  <svg
+                    width="15"
+                    height="15"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M15 3h6v6" />
+                    <path d="M10 14 21 3" />
+                    <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                  </svg>
+                </Link>
+              )}
+              {embedded && onClose && (
+                <button
+                  type="button"
+                  className="session-embedded-action"
+                  onClick={onClose}
+                  title={closeLabel ?? t("reportsAnalysisClosePanel")}
+                  aria-label={closeLabel ?? t("reportsAnalysisClosePanel")}
+                >
+                  <svg
+                    width="16"
+                    height="16"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <line x1="18" y1="6" x2="6" y2="18" />
+                    <line x1="6" y1="6" x2="18" y2="18" />
+                  </svg>
                 </button>
               )}
             </div>
@@ -2660,6 +2978,7 @@ function SessionPageContent({
           onClose={handleCloseSessionSearch}
           onSelectMatch={handleSelectSearchMatch}
           onQueryChange={setSessionSearchQuery}
+          disableGlobalShortcut={embedded}
         />
 
         {session?.parentSessionId && (
@@ -2700,19 +3019,6 @@ function SessionPageContent({
           />
         )}
 
-        {/* Model Switch Modal */}
-        {showModelSwitchModal &&
-          status.owner === "self" &&
-          status.processId && (
-            <ModelSwitchModal
-              processId={status.processId}
-              currentModel={session?.model}
-              currentReasoningEffort={session?.reasoningEffort}
-              onModelChanged={handleModelChanged}
-              onClose={() => setShowModelSwitchModal(false)}
-            />
-          )}
-
         {/* Provider-native Goal lifecycle dialog (Codex). */}
         {showGoalModal && status.owner === "self" && status.processId && (
           <GoalModal
@@ -2722,7 +3028,7 @@ function SessionPageContent({
           />
         )}
 
-        {status.owner === "external" && !isReadOnlySession && (
+        {status.owner === "external" && (
           <div className="external-session-warning">
             {t("sessionExternalWarning")}
           </div>
@@ -2805,6 +3111,10 @@ function SessionPageContent({
               isProcessing={
                 status.owner === "self" && processState === "in-turn"
               }
+              latestTurnUsesUpdateTime={
+                status.owner === "external" ||
+                (status.owner === "self" && processState === "waiting-input")
+              }
               lastActivityAt={lastStreamActivityAt}
               isCompacting={
                 isCompacting ||
@@ -2851,70 +3161,67 @@ function SessionPageContent({
               displayRevision={displayPage?.revision}
               sessionUpdatesConnected={sessionUpdatesConnected}
               selectedBranchId={selectedBranchId}
+              hasSideConversation={hasSideConversation}
+              openSideConversation={openSideConversation}
+              onCloseSideConversation={side.close}
+              sideConversationBusy={side.busy}
             />
-            {isReadOnlySession ? (
-              <ReadOnlySessionBar
-                sessionId={actualSessionId ?? sessionId}
-                basePath={basePath}
-                status={status}
-                processState={processState}
-              />
-            ) : (
-              <SessionComposer
-                sessionConnectionStatus={sessionConnectionStatus}
-                pendingInputRequest={pendingInputRequest}
-                actualSessionId={actualSessionId}
-                sessionId={sessionId}
-                projectId={projectId}
-                isAskUserQuestion={isAskUserQuestion}
-                isPersistedInputRequest={isPersistedInputRequest}
-                hasSideConversation={hasSideConversation}
-                sideVisible={sideVisible}
-                openSideConversation={openSideConversation}
-                approvalAgentName={approvalAgentName}
-                provider={effectiveProvider}
-                approvalCollapsed={approvalCollapsed}
-                setApprovalCollapsed={setApprovalCollapsed}
-                permissionMode={permissionMode}
-                setPermissionMode={setPermissionMode}
-                holdModeEnabled={holdModeEnabled}
-                isHeld={isHeld}
-                setHold={setHold}
-                supportsPermissionMode={supportsPermissionMode}
-                permissionModes={permissionModes}
-                supportsThinkingToggle={supportsThinkingToggle}
-                contextUsage={session?.contextUsage}
-                status={status}
-                processState={processState}
-                onAbort={abortTurn}
-                turnHealth={turnHealth}
-                retryActionLink={retryActionLink}
-                isRestoringEdit={isRestoringEdit}
-                onCancelEdit={handleCancelEdit}
-                historyRewritePending={historyRewritePending}
-                onSend={sendMessage}
-                onQueue={queueMessage}
-                editRewindActive={Boolean(editRewind)}
-                attachments={attachments}
-                onAttach={uploads.attach}
-                onRemoveAttachment={(id) => uploads.remove([id])}
-                onRestoreAttachment={uploads.restoreFile}
-                attachmentOrder={uploads.orderRef.current}
-                uploadProgress={uploads.uploadProgress}
-                commandButtons={commandButtons}
-                onCommandMenuOpen={refreshCommandListing}
-                onCustomCommand={handleCustomCommand}
-                onDraftControlsReady={handleDraftControlsReady}
-                onQuestionSubmit={handleQuestionSubmit}
-                onDeny={handleDeny}
-                onApprove={handleApprove}
-                onApproveAcceptEdits={handleApproveAcceptEdits}
-                onApproveForSession={handleApproveForSession}
-                onApproveStrictAutoReview={handleApproveStrictAutoReview}
-                onApproveAlways={handleApproveAlways}
-                onDenyWithFeedback={handleDenyWithFeedback}
-              />
-            )}
+            <SessionComposer
+              sessionConnectionStatus={sessionConnectionStatus}
+              pendingInputRequest={pendingInputRequest}
+              actualSessionId={actualSessionId}
+              sessionId={sessionId}
+              projectId={projectId}
+              isAskUserQuestion={isAskUserQuestion}
+              isPersistedInputRequest={isPersistedInputRequest}
+              hasSideConversation={hasSideConversation}
+              sideVisible={sideVisible}
+              openSideConversation={openSideConversation}
+              approvalAgentName={approvalAgentName}
+              provider={effectiveProvider}
+              approvalCollapsed={approvalCollapsed}
+              setApprovalCollapsed={setApprovalCollapsed}
+              permissionMode={permissionMode}
+              setPermissionMode={setPermissionMode}
+              holdModeEnabled={holdModeEnabled}
+              isHeld={isHeld}
+              setHold={setHold}
+              supportsPermissionMode={supportsPermissionMode}
+              permissionModes={permissionModes}
+              supportsThinkingToggle={supportsThinkingToggle}
+              contextUsage={session?.contextUsage}
+              status={status}
+              processState={processState}
+              onAbort={abortTurn}
+              turnHealth={turnHealth}
+              retryActionLink={retryActionLink}
+              isRestoringEdit={isRestoringEdit}
+              onCancelEdit={handleCancelEdit}
+              historyRewritePending={historyRewritePending}
+              onSend={sendMessage}
+              onQueue={queueMessage}
+              editRewindActive={Boolean(editRewind)}
+              attachments={attachments}
+              onAttach={uploads.attach}
+              onAttachExisting={uploads.attachExisting}
+              onRemoveAttachment={(id) => uploads.remove([id])}
+              onRestoreAttachment={uploads.restoreFile}
+              attachmentOrder={uploads.orderRef.current}
+              uploadProgress={uploads.uploadProgress}
+              commandButtons={commandButtons}
+              onCommandMenuOpen={refreshCommandListing}
+              onCustomCommand={handleCustomCommand}
+              modelPicker={modelPicker}
+              onDraftControlsReady={handleDraftControlsReady}
+              onQuestionSubmit={handleQuestionSubmit}
+              onDeny={handleDeny}
+              onApprove={handleApprove}
+              onApproveAcceptEdits={handleApproveAcceptEdits}
+              onApproveForSession={handleApproveForSession}
+              onApproveStrictAutoReview={handleApproveStrictAutoReview}
+              onApproveAlways={handleApproveAlways}
+              onDenyWithFeedback={handleDenyWithFeedback}
+            />
           </div>
           {openFileTabs.map((path) => (
             <div
@@ -2929,42 +3236,91 @@ function SessionPageContent({
           ))}
         </FileTabOpenerContext.Provider>
       </div>
-      <SideConversationPanel
-        side={side}
-        projectId={projectId}
-        projectPath={project?.path ?? null}
-        sessionId={actualSessionId}
-        provider={effectiveProvider}
-        visible={sideVisible}
-        mobile={!isWideScreen}
-        parentStatus={t(
-          pendingInputRequest
-            ? "sideChatMainWaiting"
-            : processState === "in-turn"
-              ? "sideChatMainRunning"
-              : "sideChatMainIdle",
-        )}
-        onClose={() => setSideVisible(false)}
-        onBringBack={(text) => {
-          if (editRewind) {
-            showToast(t("sideChatHistoricalEdit"), "error");
-            return;
-          }
-          const existing = draftControlsRef.current?.getText?.() ?? "";
-          draftControlsRef.current?.setText(
-            [existing, t("sideChatHandoff", { content: text })]
-              .filter(Boolean)
-              .join("\n\n"),
-          );
-          setSideVisible(false);
-        }}
-      />
-      {isWideScreen ? (
-        isInspectorExpanded && !sideVisible ? (
+      {!embedded && (
+        <SideConversationPanel
+          side={side}
+          projectId={projectId}
+          projectPath={project?.path ?? null}
+          sessionId={actualSessionId}
+          provider={effectiveProvider}
+          visible={sideVisible}
+          mobile={!isWideScreen}
+          parentStatus={t(
+            pendingInputRequest
+              ? "sideChatMainWaiting"
+              : processState === "in-turn"
+                ? "sideChatMainRunning"
+                : "sideChatMainIdle",
+          )}
+          onClose={() => setSideVisible(false)}
+          onBringBack={(text) => {
+            if (editRewind) {
+              showToast(t("sideChatHistoricalEdit"), "error");
+              return;
+            }
+            const existing = draftControlsRef.current?.getText?.() ?? "";
+            draftControlsRef.current?.setText(
+              [existing, t("sideChatHandoff", { content: text })]
+                .filter(Boolean)
+                .join("\n\n"),
+            );
+            setSideVisible(false);
+          }}
+        />
+      )}
+      {!embedded &&
+        (isWideScreen ? (
+          isInspectorExpanded && !sideVisible ? (
+            <SessionInspector
+              branchId={selectedBranchId}
+              presentation="sidebar"
+              onClose={() => setInspectorExpanded(false)}
+              messages={inspectorMessages}
+              userQuestions={
+                displayPage ? displayQuestions : session?.userQuestions
+              }
+              questionCoverage={
+                displayPage ? displayQuestionCoverage : "complete"
+              }
+              hasLegacyDetails={
+                !displayPage || legacyInspectorMessages !== null
+              }
+              legacyDetailsLoading={legacyInspectorLoading}
+              legacyDetailsError={legacyInspectorError}
+              onLoadLegacyDetails={
+                legacyInspectorError
+                  ? () => loadLegacyInspectorHistory(true)
+                  : undefined
+              }
+              markdownAugments={markdownAugments}
+              activeToolApproval={activeToolApproval}
+              projectId={projectId}
+              sessionId={actualSessionId}
+              sessionTitle={displayTitle}
+              provider={effectiveProvider}
+              model={session?.model ?? navState?.initialModel}
+              reasoningEffort={
+                session?.reasoningEffort ?? navState?.initialReasoningEffort
+              }
+              serviceTier={session?.serviceTier ?? navState?.initialServiceTier}
+              basePath={basePath}
+              status={status}
+              processState={processState}
+              sessionMenuProps={sessionMenuProps}
+              onSelectMessage={handleSelectMessage}
+              onOpenFile={openOrFocusFileTab}
+              processId={status.owner === "self" ? status.processId : undefined}
+              providers={providers}
+              onModelChanged={handleModelChanged}
+              onReasoningEffortChanged={handleReasoningEffortChanged}
+            />
+          ) : null
+        ) : (
           <SessionInspector
             branchId={selectedBranchId}
-            presentation="sidebar"
-            onClose={() => setInspectorExpanded(false)}
+            presentation="drawer"
+            isOpen={isInspectorDrawerOpen && !sideVisible}
+            onClose={() => setInspectorDrawerOpen(false)}
             messages={inspectorMessages}
             userQuestions={
               displayPage ? displayQuestions : session?.userQuestions
@@ -2984,6 +3340,7 @@ function SessionPageContent({
             activeToolApproval={activeToolApproval}
             projectId={projectId}
             sessionId={actualSessionId}
+            sessionTitle={displayTitle}
             provider={effectiveProvider}
             model={session?.model ?? navState?.initialModel}
             reasoningEffort={
@@ -2993,6 +3350,7 @@ function SessionPageContent({
             basePath={basePath}
             status={status}
             processState={processState}
+            sessionMenuProps={sessionMenuProps}
             onSelectMessage={handleSelectMessage}
             onOpenFile={openOrFocusFileTab}
             processId={status.owner === "self" ? status.processId : undefined}
@@ -3000,47 +3358,7 @@ function SessionPageContent({
             onModelChanged={handleModelChanged}
             onReasoningEffortChanged={handleReasoningEffortChanged}
           />
-        ) : null
-      ) : (
-        <SessionInspector
-          branchId={selectedBranchId}
-          presentation="drawer"
-          isOpen={isInspectorDrawerOpen && !sideVisible}
-          onClose={() => setInspectorDrawerOpen(false)}
-          messages={inspectorMessages}
-          userQuestions={
-            displayPage ? displayQuestions : session?.userQuestions
-          }
-          questionCoverage={displayPage ? displayQuestionCoverage : "complete"}
-          hasLegacyDetails={!displayPage || legacyInspectorMessages !== null}
-          legacyDetailsLoading={legacyInspectorLoading}
-          legacyDetailsError={legacyInspectorError}
-          onLoadLegacyDetails={
-            legacyInspectorError
-              ? () => loadLegacyInspectorHistory(true)
-              : undefined
-          }
-          markdownAugments={markdownAugments}
-          activeToolApproval={activeToolApproval}
-          projectId={projectId}
-          sessionId={actualSessionId}
-          provider={effectiveProvider}
-          model={session?.model ?? navState?.initialModel}
-          reasoningEffort={
-            session?.reasoningEffort ?? navState?.initialReasoningEffort
-          }
-          serviceTier={session?.serviceTier ?? navState?.initialServiceTier}
-          basePath={basePath}
-          status={status}
-          processState={processState}
-          onSelectMessage={handleSelectMessage}
-          onOpenFile={openOrFocusFileTab}
-          processId={status.owner === "self" ? status.processId : undefined}
-          providers={providers}
-          onModelChanged={handleModelChanged}
-          onReasoningEffortChanged={handleReasoningEffortChanged}
-        />
-      )}
+        ))}
     </div>
   );
   return (
@@ -3050,7 +3368,9 @@ function SessionPageContent({
       projectPath={project?.path ?? null}
       sessionId={actualSessionId}
     >
-      {content}
+      <SwarmBoardProvider projectId={projectId} sessionId={actualSessionId}>
+        {content}
+      </SwarmBoardProvider>
     </SubagentDetailProvider>
   );
 }

@@ -26,6 +26,7 @@ import { getLogger } from "../logging/logger.js";
 import { isRetiredProviderName } from "../sdk/providers/policy.js";
 import type { ISessionReader, SessionFileEntry } from "../sessions/types.js";
 import type { Message } from "../supervisor/types.js";
+import { withDirLock } from "../utils/dirLock.js";
 import type { EventBus, FileChangeEvent } from "../watcher/index.js";
 import {
   type IndexedMessage,
@@ -138,6 +139,13 @@ export class SessionContentIndexService {
   private dirtySessionsByDir: Map<string, Set<string>> = new Map();
   private inFlightEnsures: Map<string, Promise<SessionContentIndexState>> =
     new Map();
+  /**
+   * Deduplicates cold index loads per scope so concurrent callers share one
+   * index object; otherwise the last load replaces `indexCache` and earlier
+   * callers mutate an orphan that `doSaveIndex` never persists.
+   */
+  private inFlightIndexLoads: Map<string, Promise<SessionContentIndexState>> =
+    new Map();
   private unsubscribeEventBus: (() => void) | null = null;
 
   constructor(options: SessionContentIndexServiceOptions = {}) {
@@ -205,10 +213,42 @@ export class SessionContentIndexService {
     reader?: ISessionReader,
   ): Promise<SessionContentIndexState> {
     const cacheKey = this.getScopeKey(sessionDir, reader);
-    const indexPath = this.getIndexPath(sessionDir, reader);
-
     const cached = this.indexCache.get(cacheKey);
     if (cached) return cached;
+
+    const inFlight = this.inFlightIndexLoads.get(cacheKey);
+    if (inFlight) return inFlight;
+
+    const promise = this.loadIndexFromDisk(sessionDir, projectId, reader).then(
+      (loaded) => {
+        if (this.inFlightIndexLoads.get(cacheKey) !== promise) {
+          return this.indexCache.get(cacheKey) ?? loaded;
+        }
+        const existing = this.indexCache.get(cacheKey);
+        if (existing) return existing;
+        this.indexCache.set(cacheKey, loaded);
+        this.evictIfNeeded();
+        return loaded;
+      },
+    );
+    this.inFlightIndexLoads.set(cacheKey, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this.inFlightIndexLoads.get(cacheKey) === promise) {
+        this.inFlightIndexLoads.delete(cacheKey);
+      }
+    }
+  }
+
+  /** Read and validate the persisted index; never touches `indexCache`. */
+  private async loadIndexFromDisk(
+    sessionDir: string,
+    projectId: UrlProjectId,
+    reader?: ISessionReader,
+  ): Promise<SessionContentIndexState> {
+    const cacheKey = this.getScopeKey(sessionDir, reader);
+    const indexPath = this.getIndexPath(sessionDir, reader);
 
     const fresh: SessionContentIndexState = {
       version: CURRENT_VERSION,
@@ -223,8 +263,6 @@ export class SessionContentIndexService {
         parsed.version === CURRENT_VERSION &&
         parsed.projectId === projectId
       ) {
-        this.indexCache.set(cacheKey, parsed);
-        this.evictIfNeeded();
         return parsed;
       }
     } catch (error) {
@@ -236,8 +274,6 @@ export class SessionContentIndexService {
       }
     }
 
-    this.indexCache.set(cacheKey, fresh);
-    this.evictIfNeeded();
     return fresh;
   }
 
@@ -297,58 +333,19 @@ export class SessionContentIndexService {
     }
   }
 
-  private async withWriteLock<T>(
+  private withWriteLock<T>(
     lockPath: string,
     callback: () => Promise<T>,
   ): Promise<T> {
-    await this.acquireWriteLock(lockPath);
-    try {
-      return await callback();
-    } finally {
-      await fs.rm(lockPath, { recursive: true, force: true }).catch(() => {});
-    }
-  }
-
-  private async acquireWriteLock(lockPath: string): Promise<void> {
-    const start = Date.now();
-    while (true) {
-      try {
-        await fs.mkdir(lockPath);
-        return;
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "EEXIST") throw error;
-
-        if (await this.isLockStale(lockPath)) {
-          await fs
-            .rm(lockPath, { recursive: true, force: true })
-            .catch(() => {});
-          continue;
-        }
-
-        if (Date.now() - start >= this.writeLockTimeoutMs) {
-          throw new Error(
-            `Timed out acquiring content index write lock: ${lockPath}`,
-          );
-        }
-
-        await this.sleep(25);
-      }
-    }
-  }
-
-  private async isLockStale(lockPath: string): Promise<boolean> {
-    try {
-      const stats = await fs.stat(lockPath);
-      return Date.now() - stats.mtimeMs > this.writeLockStaleMs;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-      throw error;
-    }
-  }
-
-  private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+    return withDirLock(
+      lockPath,
+      {
+        timeoutMs: this.writeLockTimeoutMs,
+        staleMs: this.writeLockStaleMs,
+        label: "content index write lock",
+      },
+      callback,
+    );
   }
 
   private markSessionDirty(
@@ -421,6 +418,11 @@ export class SessionContentIndexService {
 
     if (event.provider === "mcode") {
       this.markMatchingScopesDirty("mcode::");
+      return;
+    }
+
+    if (event.provider === "agy") {
+      this.markMatchingScopesDirty("agy::");
       return;
     }
 
@@ -694,6 +696,7 @@ export class SessionContentIndexService {
 
   clearCache(sessionDir: string): void {
     this.indexCache.delete(sessionDir);
+    this.inFlightIndexLoads.delete(sessionDir);
     this.dirtyDirs.delete(sessionDir);
     this.dirtySessionsByDir.delete(sessionDir);
   }

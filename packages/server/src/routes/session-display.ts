@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  type AgentActivity,
+  type BackgroundWorkItem,
   type InputRequest,
   type ProviderName,
   SESSION_DISPLAY_INITIAL_TURN_LIMIT,
@@ -9,10 +11,12 @@ import {
   type SessionBranchState,
   type SessionDisplayPage,
   type SessionFileActivityIndex,
+  type SessionLastTurnStatus,
   type SessionQuestionPage,
   SessionQuestionPageSchema,
   type SessionThinkingDetail,
   type SessionToolGroupDetailPage,
+  backgroundWorkSignature,
   isMarkdownFilePath,
   isUrlProjectId,
   normalizeSessionFilePath,
@@ -77,6 +81,7 @@ import { normalizeProviderGroup } from "../sessions/provider-groups.js";
 import {
   type ProviderResolutionDeps,
   type SessionSource,
+  createCursorSource,
   findSessionSummaryAcrossProviders,
   resolveSessionSources,
 } from "../sessions/provider-resolution.js";
@@ -86,6 +91,10 @@ import {
   collectSessionFileEdits,
   reconstructSessionBaseline,
 } from "../sessions/session-file-changes.js";
+import {
+  type SessionLifecycleTurnOutcome,
+  resolveSessionLifecycle,
+} from "../sessions/session-lifecycle.js";
 import type { GetSessionOptions, LoadedSession } from "../sessions/types.js";
 import { isUserPromptMessage } from "../sessions/user-prompt-message.js";
 import { compactQuestionText } from "../sessions/user-questions.js";
@@ -121,7 +130,22 @@ export interface SessionDisplayRuntimeState {
   projectId?: string;
   provider?: ProviderName;
   toolsMayBeActive: boolean;
+  /**
+   * Who drives the session. A transcript that stops mid-turn is hidden while
+   * a live writer may still extend it (see `resolveSessionLifecycle`).
+   */
+  owner?: "self" | "external" | "none";
   pendingInputRequest?: InputRequest | null;
+  /** Activity of the owned process, when `owner` is `self`. */
+  processState?: AgentActivity;
+  /** The owned idle process still holds provider-side background work. */
+  hasPendingBackgroundWork?: boolean;
+  /** Structured details for active background work items, when available. */
+  backgroundWork?: BackgroundWorkItem[];
+  /** How the owned process saw its most recent turn end. */
+  lastTurnOutcome?: SessionLifecycleTurnOutcome;
+  /** Inspecting the live runtime failed; liveness cannot be told. */
+  runtimeUnavailable?: boolean;
 }
 
 export interface SessionDisplayRoutesDeps {
@@ -837,21 +861,45 @@ export function createSessionDisplaySource(
       stats?.size,
       resolved.runtime.toolsMayBeActive,
       resolved.runtime.pendingInputRequest?.id,
+      resolved.runtime.owner,
+      resolved.runtime.processState,
+      resolved.runtime.hasPendingBackgroundWork === true,
+      backgroundWorkSignature(resolved.runtime.backgroundWork),
+      resolved.runtime.runtimeUnavailable === true,
     ]);
+  };
+  const lifecycle = (
+    resolved: ResolvedDisplaySession,
+    persistedStatus?: SessionLastTurnStatus,
+  ) => {
+    const runtime = resolved.runtime;
+    const self = runtime.owner === "self";
+    return resolveSessionLifecycle({
+      process: self
+        ? {
+            id: "display",
+            // Older runtime sources report only whether tools may be active.
+            state:
+              runtime.processState ??
+              (runtime.toolsMayBeActive ? "in-turn" : "idle"),
+            hasPendingBackgroundWork: runtime.hasPendingBackgroundWork,
+            ...(runtime.backgroundWork && runtime.backgroundWork.length > 0
+              ? { backgroundWork: runtime.backgroundWork }
+              : {}),
+            lastTurnOutcome: runtime.lastTurnOutcome,
+          }
+        : null,
+      pendingInput: Boolean(runtime.pendingInputRequest),
+      externalActive:
+        runtime.owner === "external" || (!self && runtime.toolsMayBeActive),
+      runtimeUnavailable: runtime.runtimeUnavailable,
+      persistedLastTurnStatus: persistedStatus,
+    });
   };
   const activity = (
     resolved: ResolvedDisplaySession,
-    lastTurnStatus?: string,
-  ) =>
-    resolved.runtime.pendingInputRequest
-      ? ("waiting-input" as const)
-      : resolved.runtime.toolsMayBeActive
-        ? ("running" as const)
-        : lastTurnStatus === "completed" ||
-            lastTurnStatus === "failed" ||
-            lastTurnStatus === "interrupted"
-          ? lastTurnStatus
-          : ("unknown" as const);
+    persistedStatus?: SessionLastTurnStatus,
+  ) => lifecycle(resolved, persistedStatus).displayActivity;
   const encode = (source: "native" | "reader", cursor: string) =>
     Buffer.from(JSON.stringify({ source, cursor })).toString("base64url");
   const decode = (
@@ -933,12 +981,19 @@ export function createSessionDisplaySource(
                     },
                   }
                 : {}),
+              // Codex reports a newest turn nobody finished as interrupted
+              // without timing; unless a live writer explains it, it stopped
+              // mid-turn.
               activity: activity(
                 resolved,
                 native.inferredLatestTurnId
-                  ? undefined
+                  ? "incomplete"
                   : native.summary.lastTurnStatus,
               ),
+              ...(resolved.runtime.backgroundWork &&
+              resolved.runtime.backgroundWork.length > 0
+                ? { backgroundWork: resolved.runtime.backgroundWork }
+                : {}),
               stamp: sourceStamp,
               ...(native.nextCursor
                 ? { cursor: encode("native", native.nextCursor) }
@@ -960,11 +1015,22 @@ export function createSessionDisplaySource(
             deferThinking: true,
           },
         );
-        if (!loaded && resolved.runtime.toolsMayBeActive && !cursor)
+        if (
+          !loaded &&
+          !cursor &&
+          (resolved.runtime.toolsMayBeActive ||
+            (resolved.source.provider === "cursor" &&
+              resolved.runtime.provider === "cursor" &&
+              resolved.runtime.projectId === resolved.project.id))
+        )
           return {
             provider: resolved.source.provider,
             messages: [],
             activity: activity(resolved),
+            ...(resolved.runtime.backgroundWork &&
+            resolved.runtime.backgroundWork.length > 0
+              ? { backgroundWork: resolved.runtime.backgroundWork }
+              : {}),
             stamp: sourceStamp,
           };
         if (!loaded) throw sessionNotFoundError();
@@ -1001,18 +1067,51 @@ export function createSessionDisplaySource(
             : loaded.pagination?.hasOlderMessages
               ? loaded.pagination.truncatedBeforeMessageId
               : undefined;
-        const statuses = loaded.summary.lastTurnStatus;
+        const statuses =
+          loaded.summary.lastTurnStatus ??
+          (loaded.summary.interrupted ? "incomplete" : undefined);
+        let agyTurnCompletedAt: string | undefined;
+        if (
+          !cursor &&
+          resolved.source.provider === "agy" &&
+          loaded.summary.updatedAt
+        ) {
+          const updatedMs = Date.parse(loaded.summary.updatedAt);
+          const lastMessageTimestamp = selectedMessages.at(-1)?.timestamp;
+          const lastMsgMs =
+            typeof lastMessageTimestamp === "string"
+              ? Date.parse(lastMessageTimestamp)
+              : Number.NaN;
+          if (
+            Number.isFinite(updatedMs) &&
+            (!Number.isFinite(lastMsgMs) ||
+              (updatedMs > lastMsgMs && updatedMs - lastMsgMs <= 30 * 60_000))
+          ) {
+            agyTurnCompletedAt = loaded.summary.updatedAt;
+          }
+        }
         return {
           provider: resolved.source.provider,
           messages: selectedMessages,
           contextUsage: session.contextUsage,
+          // Only recorded outcomes close the run; `incomplete` is a
+          // presentation of the runtime state, applied through `activity`.
           ...(!resolved.runtime.toolsMayBeActive &&
           (statuses === "completed" ||
             statuses === "failed" ||
             statuses === "interrupted")
-            ? { turnStatuses: { session: statuses } }
+            ? {
+                turnStatuses: { session: statuses },
+                ...(agyTurnCompletedAt
+                  ? { turnCompletedAt: { session: agyTurnCompletedAt } }
+                  : {}),
+              }
             : {}),
           activity: activity(resolved, statuses),
+          ...(resolved.runtime.backgroundWork &&
+          resolved.runtime.backgroundWork.length > 0
+            ? { backgroundWork: resolved.runtime.backgroundWork }
+            : {}),
           stamp: sourceStamp,
           ...(typeof next === "string" && next
             ? { cursor: encode("reader", next) }
@@ -1150,6 +1249,25 @@ async function resolveDisplaySession(
     : { toolsMayBeActive: false };
   const preferredProvider =
     runtime.provider ?? deps.getPersistedProvider?.(sessionId);
+  if (allowUnpersisted && preferredProvider === "cursor") {
+    const source = createCursorSource(project, deps.providerResolution);
+    // The reader checks meta.json for this chat's project before opening SQLite.
+    // A new chat may have no store yet, but its runtime still knows its project.
+    const targetProjectId = project.id;
+    const summary = await timed(timing, "summary", () =>
+      source.reader.getSessionSummary(sessionId, targetProjectId),
+    );
+    if (summary) return { project, sessionId, source, summary, runtime };
+    if (runtime.provider === "cursor" && runtime.projectId === project.id) {
+      return {
+        project,
+        sessionId,
+        source,
+        runtime,
+        summary: unpersistedDisplaySummary(sessionId, project.id, "cursor"),
+      };
+    }
+  }
   const findSummary = (target: Project) =>
     timed(timing, "summary", () =>
       findSessionSummaryAcrossProviders(
@@ -1193,17 +1311,11 @@ async function resolveDisplaySession(
     if (source)
       resolved = {
         source,
-        summary: {
-          id: sessionId,
-          projectId: project.id,
-          title: null,
-          fullTitle: null,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-          messageCount: 0,
-          ownership: { owner: "none" },
-          provider: runtime.provider,
-        },
+        summary: unpersistedDisplaySummary(
+          sessionId,
+          project.id,
+          runtime.provider,
+        ),
       };
   }
   if (!resolved) {
@@ -1219,6 +1331,25 @@ async function resolveDisplaySession(
     source: resolved.source,
     summary: resolved.summary,
     runtime,
+  };
+}
+
+function unpersistedDisplaySummary(
+  sessionId: string,
+  projectId: Project["id"],
+  provider: ProviderName,
+): SessionSummary {
+  const now = new Date().toISOString();
+  return {
+    id: sessionId,
+    projectId,
+    title: null,
+    fullTitle: null,
+    createdAt: now,
+    updatedAt: now,
+    messageCount: 0,
+    ownership: { owner: "none" },
+    provider,
   };
 }
 

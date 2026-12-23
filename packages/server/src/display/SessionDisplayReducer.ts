@@ -1,4 +1,7 @@
-import type { CodexAsyncMessage } from "@yep-anywhere/shared";
+import type {
+  BackgroundWorkItem,
+  CodexAsyncMessage,
+} from "@yep-anywhere/shared";
 import {
   SESSION_DISPLAY_LIVE_STEP_LIMIT,
   SESSION_DISPLAY_PROCESS_MAX_MESSAGE_IDS,
@@ -10,13 +13,18 @@ import {
   type SessionDisplayToolStep,
   type SessionDisplayTurnStatus,
   type SessionDisplayView,
+  formatAgyModelLabel,
 } from "@yep-anywhere/shared";
 import { renderSafeMarkdown } from "../augments/safe-markdown.js";
 import { isCodexAgentWaitTool } from "../codex/agent-wait.js";
 import { normalizeCodexToolInvocation } from "../codex/normalization.js";
 import {
+  type ToolArtifactInfo,
+  type ToolSwarmInfo,
   buildSessionDisplayProjection,
+  extractToolArtifactInfo,
   extractToolPaths,
+  extractToolSwarmInfo,
   getCodexSubagentOperation,
   isCheckTool,
 } from "../sessions/display-projection.js";
@@ -38,6 +46,7 @@ const SETTLED_RUNTIME_STATES = new Set<SessionDisplayActivity["state"]>([
   "completed",
   "interrupted",
   "failed",
+  "incomplete",
   "unknown",
 ]);
 /** Visible markers that stay in the timeline when a settled answer folds. */
@@ -47,6 +56,7 @@ const PINNED_NOTICE_KINDS = new Set<string>([
   "warning",
   "turn_aborted",
   "goal",
+  "provider_event",
 ]);
 
 export interface SessionDisplayReducerOptions {
@@ -68,6 +78,15 @@ function isPinnedSegment(segment: DisplaySegment): boolean {
   if (segment.type === "error") return true;
   if (segment.type === "notice") return PINNED_NOTICE_KINDS.has(segment.kind);
   return isAsyncText(segment);
+}
+
+/** Cursor's background-task notice. It stays in the same user turn. */
+function isCursorTaskNotice(segment: DisplaySegment): boolean {
+  return (
+    segment.type === "notice" &&
+    segment.kind === "provider_event" &&
+    segment.title === "cursor-task"
+  );
 }
 
 /**
@@ -177,9 +196,7 @@ function cursorTextsMatch(native: string, live: string): boolean {
   const left = native.trim();
   const right = live.trim();
   if (!left || !right) return false;
-  if (left === right) return true;
-  if (Math.min(left.length, right.length) < 24) return false;
-  return left.includes(right) || right.includes(left);
+  return left === right || left.includes(right) || right.includes(left);
 }
 
 function readCursorThinkingPlacement(
@@ -200,9 +217,72 @@ function readCursorThinkingPlacement(
   };
 }
 
-function toolSummary(input: unknown): string {
+function compactOneLine(value: string, maxLen = 120): string {
+  const flat = value.replace(/\s+/gu, " ").trim();
+  return flat.length > maxLen
+    ? `${flat.slice(0, maxLen - 1).trimEnd()}…`
+    : flat;
+}
+
+function toolSummary(input: unknown, toolName?: string): string {
   const args = record(input);
   if (!args) return typeof input === "string" ? input.slice(0, 1_024) : "";
+
+  if (toolName === "swarm") {
+    const action = string(args.action) ?? "";
+    const name = string(args.name);
+    const model = string(args.model);
+    const modelLabel = formatAgyModelLabel(model) ?? model;
+    if (action === "add") {
+      return `add ${name ? `@${name}` : "worker"}${modelLabel ? ` (${modelLabel})` : ""}`.slice(
+        0,
+        1_024,
+      );
+    }
+    if (action === "kill") {
+      return `kill ${name ? `@${name}` : ""}`.trim().slice(0, 1_024);
+    }
+    if (action === "model") {
+      return `model ${name ? `@${name} → ` : ""}${modelLabel ?? ""}`
+        .trim()
+        .slice(0, 1_024);
+    }
+    if (action === "title") {
+      const title = string(args.title);
+      return title ? `title "${compactOneLine(title, 80)}"` : "title";
+    }
+    if (action === "channel") {
+      const op = string(args.op) ?? "";
+      const ch = string(args.channel);
+      return `channel ${op}${ch ? ` #${ch}` : ""}`.trim().slice(0, 1_024);
+    }
+    if (action) return action.slice(0, 1_024);
+  } else if (toolName === "post_message") {
+    const channel = string(args.channel);
+    const text = string(args.text) ?? "";
+    const prefix = channel && channel !== "main" ? `#${channel} ` : "";
+    return `${prefix}${compactOneLine(text, 140)}`.trim().slice(0, 1_024);
+  } else if (toolName === "read_board") {
+    const channel = string(args.channel);
+    const since =
+      typeof args.since === "number" && Number.isFinite(args.since)
+        ? `since #${args.since}`
+        : "";
+    return `${channel ? `#${channel} ` : ""}${since}`.trim() || "board";
+  } else if (toolName === "swarm_wait") {
+    return typeof args.since === "number" && Number.isFinite(args.since)
+      ? `since #${args.since}`
+      : "board";
+  } else if (toolName === "agy_send_message") {
+    const recipient = string(args.recipient) ?? string(args.Recipient) ?? "";
+    const msg = string(args.message) ?? string(args.Message) ?? "";
+    return `${recipient ? `→ ${recipient}: ` : ""}${compactOneLine(msg, 120)}`
+      .trim()
+      .slice(0, 1_024);
+  } else if (toolName === "agy_manage_subagents") {
+    return (string(args.action) ?? string(args.Action) ?? "").slice(0, 1_024);
+  }
+
   for (const key of [
     "command",
     "cmd",
@@ -231,10 +311,38 @@ export class SessionDisplayReducer {
   private renderedNodes = new WeakMap<SessionDisplayNode, SessionDisplayNode>();
   private nodeIndices = new Map<string, number>();
   private groups = new Map<string, Group>();
+  private artifacts = new Map<
+    string,
+    {
+      section: string;
+      filePath: string;
+      calls: Array<{
+        toolId: string;
+        info: ToolArtifactInfo;
+        timestamp?: string;
+        failed?: boolean;
+      }>;
+    }
+  >();
+  private toolArtifacts = new Map<string, string>();
+  private swarmEntry: {
+    id: string;
+    calls: Array<{
+      toolId: string;
+      section: string;
+      info: ToolSwarmInfo;
+      timestamp?: string;
+      failed?: boolean;
+    }>;
+    bumpCount: number;
+  } | null = null;
+  private toolSwarmTracked = new Set<string>();
   readonly tools = new Map<string, DisplayToolRecord>();
   /** Tool records in creation order, used to detect stranded steps. */
   private toolOrder: DisplayToolRecord[] = [];
   private rawToolIds = new Map<string, string>();
+  private ignoredTools = new Set<string>();
+  private ignoredRawToolIds = new Set<string>();
   private aliases = new Map<string, string>();
   private committed = new Set<string>();
   private currentRun = "session";
@@ -248,6 +356,7 @@ export class SessionDisplayReducer {
   /** Known completion time per provider run, bounding a fold's duration. */
   private runEndedAt = new Map<string, string>();
   private runtime: SessionDisplayActivity["state"] = "unknown";
+  private backgroundWork: BackgroundWorkItem[] | undefined;
   private compactionRun: string | undefined;
   private seq = 0;
 
@@ -303,6 +412,179 @@ export class SessionDisplayReducer {
       const current = this.nodes[cursor];
       if (current) this.nodeIndices.set(current.id, cursor);
     }
+  }
+
+  private removeNode(id: string): void {
+    const index = this.nodeIndices.get(id);
+    if (index === undefined) return;
+    this.nodes.splice(index, 1);
+    this.nodeIndices.delete(id);
+    for (let cursor = index; cursor < this.nodes.length; cursor += 1) {
+      const current = this.nodes[cursor];
+      if (current) this.nodeIndices.set(current.id, cursor);
+    }
+  }
+
+  private putToolSegment(node: SessionDisplayNode, toolId: string): void {
+    const index = this.nodeIndices.get(node.id);
+    if (
+      index === undefined
+        ? node.turnId === this.currentSection
+        : this.nodes[index]?.turnId === node.turnId
+    ) {
+      this.put(node);
+      return;
+    }
+    this.removeNode(node.id);
+    const groupId = this.tools.get(toolId)?.step.groupId;
+    const groupIndex =
+      groupId === undefined ? undefined : this.nodeIndices.get(groupId);
+    if (groupIndex === undefined) this.put(node);
+    else this.insertAt(groupIndex + 1, node);
+  }
+
+  private recordToolArtifact(
+    toolId: string,
+    section: string,
+    info: ToolArtifactInfo,
+    timestamp?: string,
+  ): void {
+    const artifactId = `da2.${Buffer.from(JSON.stringify([section, info.filePath])).toString("base64url")}`;
+    this.toolArtifacts.set(toolId, artifactId);
+    let entry = this.artifacts.get(artifactId);
+    if (!entry) {
+      entry = { section, filePath: info.filePath, calls: [] };
+      this.artifacts.set(artifactId, entry);
+    }
+    const existing = entry.calls.find((call) => call.toolId === toolId);
+    if (existing) {
+      existing.info = info;
+      if (timestamp) existing.timestamp = timestamp;
+    } else {
+      entry.calls.push({ toolId, info, timestamp });
+    }
+    this.syncArtifactNode(artifactId);
+  }
+
+  private syncArtifactNode(artifactId: string): void {
+    const entry = this.artifacts.get(artifactId);
+    if (!entry) return;
+    const active = entry.calls.filter((call) => !call.failed);
+    const first = active[0];
+    if (!first) {
+      this.removeNode(artifactId);
+      return;
+    }
+    let title: string | undefined;
+    let summary: string | undefined;
+    let requestFeedback: boolean | undefined;
+    let timestamp: string | undefined;
+    for (const call of active) {
+      if (call.info.title) title = call.info.title;
+      if (call.info.summary) summary = call.info.summary;
+      if (call.info.requestFeedback !== undefined) {
+        requestFeedback = call.info.requestFeedback;
+      }
+      if (call.timestamp) timestamp = call.timestamp;
+    }
+    const updated = first.info.updated === true;
+    this.putToolSegment(
+      {
+        type: "segment",
+        id: artifactId,
+        turnId: entry.section,
+        segment: {
+          type: "artifact",
+          id: artifactId,
+          filePath: entry.filePath,
+          ...(title ? { title } : {}),
+          ...(summary ? { summary } : {}),
+          ...(updated ? { updated: true } : {}),
+          ...(requestFeedback !== undefined ? { requestFeedback } : {}),
+          ...(timestamp ? { timestamp } : {}),
+        },
+      },
+      first.toolId,
+    );
+  }
+
+  private recordToolSwarm(
+    toolId: string,
+    section: string,
+    info: ToolSwarmInfo,
+    timestamp?: string,
+  ): void {
+    if (!this.swarmEntry) {
+      const swarmId = `dsw2.${Buffer.from(JSON.stringify([this.view.sessionId])).toString("base64url")}`;
+      this.swarmEntry = { id: swarmId, calls: [], bumpCount: 0 };
+    }
+    this.toolSwarmTracked.add(toolId);
+    const existing = this.swarmEntry.calls.find(
+      (call) => call.toolId === toolId,
+    );
+    if (existing) {
+      existing.info = info;
+      if (timestamp) existing.timestamp = timestamp;
+    } else {
+      this.swarmEntry.calls.push({ toolId, section, info, timestamp });
+    }
+    this.syncSwarmNode();
+  }
+
+  private syncSwarmNode(): void {
+    const entry = this.swarmEntry;
+    if (!entry) return;
+    const active = entry.calls.filter((call) => !call.failed);
+    const first = active[0];
+    if (!first) {
+      this.removeNode(entry.id);
+      return;
+    }
+    let title: string | undefined;
+    const memberNames: string[] = [];
+    const activeMembers = new Set<string>();
+    let timestamp: string | undefined;
+    for (const call of active) {
+      if (call.info.title) title = call.info.title;
+      if (call.info.memberName) {
+        if (!memberNames.includes(call.info.memberName)) {
+          if (memberNames.length < 64) memberNames.push(call.info.memberName);
+        }
+        activeMembers.add(call.info.memberName);
+      }
+      if (call.info.killedMemberName) {
+        activeMembers.delete(call.info.killedMemberName);
+      }
+      if (call.timestamp) timestamp = call.timestamp;
+    }
+    this.putToolSegment(
+      {
+        type: "segment",
+        id: entry.id,
+        turnId: first.section,
+        segment: {
+          type: "swarm",
+          id: entry.id,
+          ...(title ? { title } : {}),
+          ...(memberNames.length > 0 ? { memberNames } : {}),
+          ...(memberNames.length > 0 ? { active: activeMembers.size > 0 } : {}),
+          version: active.length + entry.bumpCount,
+          ...(timestamp ? { timestamp } : {}),
+        },
+      },
+      first.toolId,
+    );
+  }
+
+  private cursorTurnEnd(section: string): number | undefined {
+    let end = this.nodes.length;
+    for (let index = end - 1; index >= 0; index--) {
+      const node = this.nodes[index];
+      if (node?.type !== "question") continue;
+      if (node.turnId === section) return end;
+      end = index;
+    }
+    return undefined;
   }
 
   /**
@@ -378,22 +660,47 @@ export class SessionDisplayReducer {
           return index;
       }
     }
-    for (let index = this.nodes.length - 1; index >= 0; index -= 1) {
+    let lastText: number | undefined;
+    let firstTool: number | undefined;
+    for (let index = 0; index < this.nodes.length; index += 1) {
       const node = this.nodes[index];
-      if (
-        node?.type === "segment" &&
-        node.segment.type === "assistant_text" &&
-        node.turnId === section
-      )
-        return index;
+      if (node?.type !== "segment" || node.turnId !== section) continue;
+      if (node.segment.type === "assistant_text") lastText = index;
+      if (node.segment.type === "tool_group" && firstTool === undefined)
+        firstTool = index;
     }
-    return undefined;
+    // A missed anchor stays in this turn, before the reply it belongs with,
+    // or before the tools when the reply has not been written yet. It must
+    // not be appended after the answer.
+    return lastText ?? firstTool ?? this.cursorTurnEnd(section);
   }
 
-  setRuntime(state: SessionDisplayActivity["state"]): void {
+  setRuntime(
+    state: SessionDisplayActivity["state"],
+    backgroundWork?: BackgroundWorkItem[],
+  ): void {
     if (state !== "running" && state !== "unknown") this.stopStreaming();
-    if (["completed", "interrupted", "failed"].includes(state))
+    if (["completed", "interrupted", "failed", "incomplete"].includes(state))
       this.compactionRun = undefined;
+    this.backgroundWork =
+      state === "background" && backgroundWork && backgroundWork.length > 0
+        ? backgroundWork
+        : undefined;
+    // Nothing runs an incomplete session any more: a call without a result
+    // will never get one, so stop showing it as running. `background` keeps
+    // its tools running, and `unknown` cannot tell either way.
+    if (state === "incomplete") {
+      for (const tool of this.tools.values()) {
+        if (tool.step.status !== "running") continue;
+        tool.step = {
+          ...tool.step,
+          version: tool.step.version + 1,
+          status: "unknown",
+        };
+        this.updateToolSegments(tool.step.id, true);
+        this.releasePreview(tool);
+      }
+    }
     const last = this.nodes.at(-1);
     this.runtime =
       state === "running" &&
@@ -451,6 +758,7 @@ export class SessionDisplayReducer {
           version: tool.step.version + 1,
           status: status === "interrupted" ? "interrupted" : "unknown",
         };
+        this.updateToolSegments(tool.step.id, true);
       }
     }
     if (runId === this.currentRun) {
@@ -559,8 +867,10 @@ export class SessionDisplayReducer {
     if (
       (this.provider === "codex" || this.provider === "codex-oss") &&
       isCodexAgentWaitTool(originalName)
-    )
+    ) {
+      this.ignoreToolCall(id, rawId);
       return;
+    }
     const normalized =
       block.input !== undefined &&
       (this.provider === "codex" || this.provider === "codex-oss")
@@ -569,6 +879,7 @@ export class SessionDisplayReducer {
     const name = normalized?.toolName ?? originalName;
     const normalizedName = name.toLowerCase().replace(/[^a-z]/g, "");
     if (["updateplan", "todowrite", "todoupdate"].includes(normalizedName)) {
+      this.ignoreToolCall(id, rawId);
       const args = record(block.input);
       const plan = args?.plan ?? args?.todos;
       const text = Array.isArray(plan)
@@ -656,7 +967,7 @@ export class SessionDisplayReducer {
     const input = normalized?.input ?? block.input;
     const partial = string(block.partialOutput);
     const summary =
-      input === undefined ? tool.step.summary : toolSummary(input);
+      input === undefined ? tool.step.summary : toolSummary(input, name);
     const completed =
       block.status === "completed" || block.status === "complete";
     const nextStep = {
@@ -687,8 +998,49 @@ export class SessionDisplayReducer {
           )
         : extractToolPaths(input);
       for (const path of paths) tool.paths.add(path);
+      const artifact = extractToolArtifactInfo(input);
+      if (artifact) {
+        const section =
+          this.nodes[this.nodeIndices.get(tool.step.groupId) ?? -1]?.turnId ??
+          this.currentSection;
+        this.recordToolArtifact(tool.step.id, section, artifact, timestamp);
+      }
+    }
+    const swarmInfo = extractToolSwarmInfo(name, input);
+    if (swarmInfo) {
+      const section =
+        this.nodes[this.nodeIndices.get(tool.step.groupId) ?? -1]?.turnId ??
+        this.currentSection;
+      this.recordToolSwarm(tool.step.id, section, swarmInfo, timestamp);
     }
     tool.check ||= isCheckTool(input);
+  }
+
+  private ignoreToolCall(id: string, rawId: string): void {
+    this.ignoredTools.add(id);
+    this.ignoredRawToolIds.add(rawId);
+    const existing = this.tools.get(id);
+    if (!existing) return;
+    this.tools.delete(id);
+    if (this.rawToolIds.get(rawId) === id) {
+      this.rawToolIds.delete(rawId);
+    }
+    const orderIdx = this.toolOrder.indexOf(existing);
+    if (orderIdx >= 0) this.toolOrder.splice(orderIdx, 1);
+    const group = this.groups.get(existing.step.groupId);
+    if (group) {
+      group.tools = group.tools.filter((toolId) => toolId !== id);
+      if (group.tools.length === 0) {
+        this.groups.delete(group.id);
+        this.removeNode(group.id);
+        if (this.currentGroup === group.id) this.currentGroup = undefined;
+      } else {
+        group.tools.forEach((toolId, pos) => {
+          const member = this.tools.get(toolId);
+          if (member) member.position = pos;
+        });
+      }
+    }
   }
 
   private completionTimestamp(
@@ -720,7 +1072,12 @@ export class SessionDisplayReducer {
     const rawId = string(block.tool_use_id);
     if (!rawId) return;
     let id = displayToolId(runId, rawId);
-    if (!this.tools.has(id)) id = this.rawToolIds.get(rawId) ?? id;
+    if (this.ignoredTools.has(id)) return;
+    if (!this.tools.has(id)) {
+      if (this.ignoredRawToolIds.has(rawId)) return;
+      id = this.rawToolIds.get(rawId) ?? id;
+    }
+    if (this.ignoredTools.has(id)) return;
     let tool = this.tools.get(id);
     if (!tool) {
       // A result without its call cannot establish when execution started.
@@ -747,6 +1104,30 @@ export class SessionDisplayReducer {
       nextStep.version++;
     tool.step = nextStep;
     this.releasePreview(tool);
+    this.updateToolSegments(tool.step.id, block.is_error === true);
+  }
+
+  private updateToolSegments(toolId: string, failed: boolean): void {
+    const artifactId = this.toolArtifacts.get(toolId);
+    if (artifactId) {
+      const call = this.artifacts
+        .get(artifactId)
+        ?.calls.find((entry) => entry.toolId === toolId);
+      if (call && call.failed !== failed) {
+        call.failed = failed;
+        this.syncArtifactNode(artifactId);
+      }
+    }
+    if (this.toolSwarmTracked.has(toolId) && this.swarmEntry) {
+      const call = this.swarmEntry.calls.find(
+        (entry) => entry.toolId === toolId,
+      );
+      if (call) {
+        call.failed = failed;
+      }
+      this.swarmEntry.bumpCount += 1;
+      this.syncSwarmNode();
+    }
   }
 
   private releasePreview(tool: DisplayToolRecord): void {
@@ -830,7 +1211,7 @@ export class SessionDisplayReducer {
         resultRun,
         message.turnStatus === "interrupted"
           ? "interrupted"
-          : message.is_error === true
+          : message.turnStatus === "failed" || message.is_error === true
             ? "failed"
             : "completed",
       );
@@ -917,8 +1298,22 @@ export class SessionDisplayReducer {
       const previous =
         previousIndex === undefined ? undefined : this.nodes[previousIndex];
       if (previous?.type === "question") {
+        const turnId =
+          this.provider === "cursor" &&
+          runId &&
+          previous.turnId === `turn:${rawId}`
+            ? `turn:${runId}`
+            : previous.turnId;
+        if (
+          turnId !== previous.turnId &&
+          this.currentSection === previous.turnId
+        ) {
+          this.currentRun = runId ?? this.currentRun;
+          this.currentSection = turnId;
+        }
         this.put({
           ...previous,
+          turnId,
           question: {
             ...previous.question,
             ...question,
@@ -947,7 +1342,16 @@ export class SessionDisplayReducer {
       if (startsNewRun) this.setRuntime("running");
       return;
     }
-    if (runId) this.currentRun = runId;
+    // Recovered Cursor thoughts and errors can target a previous question.
+    // They must not change which run subsequent live events belong to.
+    if (
+      runId &&
+      !(
+        this.provider === "cursor" &&
+        (message.type === "error" || message.cursorThinkingBefore !== undefined)
+      )
+    )
+      this.currentRun = runId;
     const effectiveRun = runId ?? this.currentRun;
     if (message.type === "system") {
       const nativeItem = record(message.codexThreadItem);
@@ -1016,7 +1420,9 @@ export class SessionDisplayReducer {
           } else if (
             block.type === "thinking" &&
             typeof block.thinking === "string" &&
-            (this.provider === "pi" || this.provider === "cursor")
+            (this.provider === "pi" ||
+              this.provider === "cursor" ||
+              this.provider === "agy")
           ) {
             this.text(
               `thinking:${identity}:${index}`,
@@ -1050,12 +1456,18 @@ export class SessionDisplayReducer {
         string(message.error) ??
         string(record(message.error)?.message) ??
         (outputText(content) || "Agent error");
-      this.put({
+      const node: SegmentNode = {
         type: "segment",
         id,
         turnId: `turn:${effectiveRun}`,
         segment: { type: "error", id, message: text.slice(0, 8_192) },
-      });
+      };
+      const at =
+        this.provider === "cursor" && !this.nodeIndices.has(id)
+          ? this.cursorTurnEnd(node.turnId)
+          : undefined;
+      if (at === undefined) this.put(node);
+      else this.insertAt(at, node);
       this.closeRun(effectiveRun, "failed");
     }
   }
@@ -1112,6 +1524,31 @@ export class SessionDisplayReducer {
     }
   }
 
+  /**
+   * Antigravity persists every call of a planner step under that step's
+   * start, so a response that issues many calls would show one shared start
+   * for all of them. The live ACP event still knows when each call began;
+   * prefer it while the overlay retains it. Only moves a start later.
+   */
+  adoptLiveToolStarts(starts: ReadonlyMap<string, string>): void {
+    for (const [rawId, timestamp] of starts) {
+      const tool = this.tools.get(this.rawToolIds.get(rawId) ?? "");
+      if (!tool) continue;
+      const start = Date.parse(timestamp);
+      const current = Date.parse(tool.step.timestamp ?? "");
+      if (!Number.isFinite(start)) continue;
+      if (Number.isFinite(current) && start <= current) continue;
+      const { completedAt, ...step } = tool.step;
+      const end = Date.parse(completedAt ?? "");
+      tool.step = {
+        ...step,
+        timestamp,
+        ...(completedAt && end > start ? { completedAt } : {}),
+        version: tool.step.version + 1,
+      };
+    }
+  }
+
   private groupSegment(group: Group): GroupSegment {
     const tools = this.groupSteps(group.id) ?? [];
     const running = tools.filter((t) => t.status === "running");
@@ -1120,10 +1557,31 @@ export class SessionDisplayReducer {
     let timedCount = 0;
     for (const tool of tools) {
       if (tool.status === "running") continue;
+      const started = Date.parse(tool.timestamp ?? "");
+      const ended = Date.parse(tool.completedAt ?? "");
+      const span =
+        Number.isFinite(started) && Number.isFinite(ended) && ended > started
+          ? ended - started
+          : undefined;
+      // Equal start and end is not a duration. Cursor must not turn that into
+      // a group total; an explicit positive durationMs still counts.
       const elapsed =
-        tool.durationMs ??
-        Date.parse(tool.completedAt ?? "") - Date.parse(tool.timestamp ?? "");
-      if (!Number.isFinite(elapsed) || elapsed < 0) continue;
+        this.provider === "cursor"
+          ? (span ??
+            (typeof tool.durationMs === "number" && tool.durationMs > 0
+              ? tool.durationMs
+              : undefined))
+          : (tool.durationMs ??
+            (Number.isFinite(ended) && Number.isFinite(started)
+              ? ended - started
+              : Number.NaN));
+      if (
+        typeof elapsed !== "number" ||
+        !Number.isFinite(elapsed) ||
+        elapsed < 0
+      )
+        continue;
+      if (this.provider === "cursor" && elapsed === 0) continue;
       durationMs += elapsed;
       timedCount++;
     }
@@ -1213,6 +1671,7 @@ export class SessionDisplayReducer {
         version: tool.step.version + 1,
         status: "unknown",
       };
+      this.updateToolSegments(tool.step.id, true);
       this.releasePreview(tool);
     }
   }
@@ -1300,31 +1759,86 @@ export class SessionDisplayReducer {
       return block;
     if (block.some((node) => isActiveSegment(node.segment))) return block;
 
-    // The answer is the trailing text after the last working step. Trailing
-    // notices (late subagent/wait updates) fold into the work before it.
+    // The answer is the last real assistant text. A thought or tool row that
+    // lands after it must not pull that text into the fold.
     const tail = new Set<string>();
     let tailStart = block.length;
-    for (let index = block.length - 1; index >= 0; index--) {
-      const node = block[index];
-      if (!node) continue;
-      const segment = node.segment;
-      if (isPinnedSegment(segment) || segment.type === "notice") continue;
-      if (segment.type !== "assistant_text" || segment.phase === "progress")
-        break;
-      tail.add(node.id);
+    const isAnswerText = (segment: DisplaySegment) =>
+      segment.type === "assistant_text" &&
+      segment.phase !== "progress" &&
+      !segment.asyncMessage;
+    let index = block.length - 1;
+    while (index >= 0) {
+      const segment = block[index]?.segment;
+      if (!segment) break;
+      if (
+        isPinnedSegment(segment) ||
+        segment.type === "artifact" ||
+        segment.type === "swarm" ||
+        segment.type === "notice" ||
+        segment.type === "thinking" ||
+        segment.type === "tool_group" ||
+        segment.type === "action_required" ||
+        (segment.type === "assistant_text" && segment.phase === "progress")
+      ) {
+        index -= 1;
+        continue;
+      }
+      break;
+    }
+    const answer = index >= 0 ? block[index] : undefined;
+    if (answer && isAnswerText(answer.segment)) {
       tailStart = index;
+      while (tailStart > 0) {
+        const previous = block[tailStart - 1]?.segment;
+        if (!previous || !isAnswerText(previous)) break;
+        tailStart -= 1;
+      }
+      for (let cursor = tailStart; cursor <= index; cursor += 1) {
+        const node = block[cursor];
+        if (node) tail.add(node.id);
+      }
+    }
+    // A background-task notice is not a new question, and the follow-up it
+    // asks for must not become the only visible reply. Keep the answer that
+    // was already written, then the notice, then the short follow-up.
+    for (let cursor = 0; cursor < block.length; cursor += 1) {
+      const segment = block[cursor]?.segment;
+      if (!segment || !isCursorTaskNotice(segment)) continue;
+      let previous = cursor - 1;
+      let saved = false;
+      while (previous >= 0) {
+        const node = block[previous];
+        if (!node || !isAnswerText(node.segment)) break;
+        tail.add(node.id);
+        saved = true;
+        previous -= 1;
+      }
+      const notice = block[cursor];
+      if (saved && notice) tail.add(notice.id);
     }
     // Visible markers recorded once the answer had begun (a manual compaction
     // between turns, a late warning) keep their source position after it
     // instead of being hoisted above the answer together with the work.
+    // Likewise, artifact/swarm cards emitted after the answer stay after it.
     const afterAnswer = new Set<string>();
+    const afterAnswerCards = new Set<string>();
     for (let index = tailStart + 1; index < block.length; index++) {
       const node = block[index];
-      if (node && !tail.has(node.id) && isPinnedSegment(node.segment))
+      if (!node || tail.has(node.id)) continue;
+      if (isPinnedSegment(node.segment)) {
         afterAnswer.add(node.id);
+      } else if (
+        node.segment.type === "artifact" ||
+        node.segment.type === "swarm"
+      ) {
+        afterAnswerCards.add(node.id);
+      }
     }
     const trailing = (node: SegmentNode) =>
-      tail.has(node.id) || afterAnswer.has(node.id);
+      tail.has(node.id) ||
+      afterAnswer.has(node.id) ||
+      afterAnswerCards.has(node.id);
     let answered = tail.size > 0;
 
     type Part =
@@ -1354,6 +1868,10 @@ export class SessionDisplayReducer {
         close();
         parts.push({ node });
         boundary = segment.timestamp ?? boundary;
+      } else if (segment.type === "artifact" || segment.type === "swarm") {
+        answered = true;
+        if (members.length) held.push(node);
+        else parts.push({ node });
       } else if (isPinnedSegment(segment)) {
         if (members.length) held.push(node);
         else parts.push({ node });
@@ -1370,7 +1888,14 @@ export class SessionDisplayReducer {
     const sessionFacts = isLast && afterAnswer.size === 0;
     const status = this.blockStatus(block, anchor, sessionFacts, answered);
     const runId = this.blockRunId(block, anchor, sessionFacts);
-    const runEnd = runId ? this.runEndedAt.get(runId) : undefined;
+    const anchorRun = anchor?.turnId.startsWith("turn:")
+      ? anchor.turnId.slice("turn:".length)
+      : undefined;
+    // A shared session clock must not lend another turn's duration to this one.
+    const runEnd =
+      runId && (!anchorRun || runId === anchorRun)
+        ? this.runEndedAt.get(runId)
+        : undefined;
     const runEndTime = Date.parse(runEnd ?? "");
     const latest = this.latestTime(
       block.filter((node) => !afterAnswer.has(node.id)),
@@ -1455,7 +1980,8 @@ export class SessionDisplayReducer {
       isLast &&
       (this.runtime === "completed" ||
         this.runtime === "interrupted" ||
-        this.runtime === "failed")
+        this.runtime === "failed" ||
+        this.runtime === "incomplete")
     )
       return this.runtime;
     return answered ? "completed" : "unknown";
@@ -1601,6 +2127,11 @@ export class SessionDisplayReducer {
           .map((t) => ({ ...t.step, preview: "" })),
         runningCount: running.length,
         ...(this.compactionRun ? { isCompacting: true } : {}),
+        ...(this.runtime === "background" &&
+        this.backgroundWork &&
+        this.backgroundWork.length > 0
+          ? { backgroundWork: this.backgroundWork }
+          : {}),
       },
       ...(olderCursor ? { olderCursor } : {}),
     };

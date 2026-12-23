@@ -19,6 +19,7 @@ import type { ComposerAttachment } from "./AttachmentComposer";
 import { ComposerEditor } from "./ComposerEditor";
 import { MessageInputToolbar } from "./MessageInputToolbar";
 import { getProviderAccentColor } from "./ProviderBadge";
+import type { SessionModelPickerProps } from "./SessionModelPicker";
 
 /** Progress info for an in-flight upload */
 export interface UploadProgress {
@@ -66,6 +67,11 @@ interface Props {
   attachmentOrder?: string[];
   /** Callback when user selects files to attach */
   onAttach?: (files: File[], beforeAttachmentId?: string) => void;
+  /** Add uploads already on the server (e.g. pasted from a Yep copy) */
+  onAttachExisting?: (
+    files: UploadedFile[],
+    beforeAttachmentId?: string,
+  ) => void;
   /** Callback when user removes an attachment */
   onRemoveAttachment?: (id: string) => void;
   onRestoreAttachment?: (file: UploadedFile) => void;
@@ -92,6 +98,8 @@ interface Props {
   onCustomCommand?: (command: string) => boolean;
   /** A command menu opened (inline or toolbar); a good moment to refresh. */
   onCommandMenuOpen?: () => void;
+  /** Model/effort picker for the next send. */
+  modelPicker?: SessionModelPickerProps;
 }
 
 export function MessageInput({
@@ -118,6 +126,7 @@ export function MessageInput({
   attachments = [],
   attachmentOrder,
   onAttach,
+  onAttachExisting,
   onRemoveAttachment,
   onRestoreAttachment,
   uploadProgress = [],
@@ -132,6 +141,7 @@ export function MessageInput({
   commandButtons,
   onCustomCommand,
   onCommandMenuOpen,
+  modelPicker,
 }: Props) {
   const { t } = useI18n();
   const connection = useConnection();
@@ -178,10 +188,7 @@ export function MessageInput({
       id: file.id,
       name: file.originalName,
       mimeType: file.mimeType,
-      apiPath:
-        projectId && sessionId
-          ? `/api/projects/${projectId}/sessions/${sessionId}/upload/${encodeURIComponent(file.name)}`
-          : undefined,
+      apiPath: file.ref,
     }),
   );
 
@@ -227,6 +234,7 @@ export function MessageInput({
     disabled,
     canAttach,
     onAttach,
+    onAttachExisting,
     onRemove: onRemoveAttachment
       ? (ids) => {
           for (const id of ids) removeDraftAttachment(id);
@@ -340,6 +348,7 @@ export function MessageInput({
             showCommandButton={showCommandButton}
             commandButtons={commandButtons}
             onSelectCommand={composer.completion.insertCommand}
+            modelPicker={modelPicker}
             contextUsage={contextUsage}
             projectId={projectId}
             sessionId={sessionId}

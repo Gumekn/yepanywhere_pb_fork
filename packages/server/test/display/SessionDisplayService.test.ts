@@ -75,6 +75,61 @@ function fixture(
   };
 }
 describe("SessionDisplayService", () => {
+  it("projects live Antigravity swarm calls and report metadata from the compact overlay", async () => {
+    const { service, source, push } = fixture();
+    source.read.mockResolvedValue({
+      ...(await source.read()),
+      provider: "agy",
+    });
+    await service.subscribe(selection, vi.fn());
+    push("message", {
+      type: "assistant",
+      uuid: "live-agy-tools",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "tool_use",
+            id: "swarm",
+            name: "swarm",
+            input: { action: "add", name: "reviewer" },
+          },
+          {
+            type: "tool_use",
+            id: "report",
+            name: "Write",
+            input: {
+              Path: "/tmp/report.md",
+              Content: "# Review findings\n\nRaw report body",
+              ArtifactMetadata: { UserFacing: true, Summary: "Two findings" },
+            },
+          },
+        ],
+      },
+    });
+
+    const snapshot = await service.snapshot(selection);
+    expect(snapshot.nodes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          segment: expect.objectContaining({
+            type: "swarm",
+            memberNames: ["reviewer"],
+          }),
+        }),
+        expect.objectContaining({
+          segment: expect.objectContaining({
+            type: "artifact",
+            filePath: "/tmp/report.md",
+            title: "Review findings",
+            summary: "Two findings",
+          }),
+        }),
+      ]),
+    );
+    expect(JSON.stringify(snapshot)).not.toContain("Raw report body");
+  });
+
   it("streams and replays Cursor context snapshots even when only usage changes", async () => {
     vi.useFakeTimers();
     const { service, source } = fixture(1_000);
@@ -400,6 +455,75 @@ describe("SessionDisplayService", () => {
       labels.indexOf("text:The answer"),
     );
   });
+  it("drops a finished Cursor journal thought already stored in native history", async () => {
+    const { service, source, runtime } = fixture();
+    runtime.getProcessForSession.mockResolvedValue(null);
+    const thought = (uuid: string, body: string) => ({
+      type: "message",
+      sessionId: selection.sessionId,
+      data: {
+        type: "assistant",
+        uuid,
+        cursorTurnIndex: 1,
+        turnId: "cursor-turn-1",
+        message: {
+          role: "assistant",
+          content: [{ type: "thinking", thinking: body }],
+        },
+      },
+    });
+    (runtime as { replay: (query: unknown) => Promise<unknown[]> }).replay =
+      vi.fn(async () => [
+        thought("journal-unique", "Only in the journal"),
+        thought("journal-duplicate", "All tests passed\n"),
+        {
+          type: "message",
+          sessionId: selection.sessionId,
+          data: {
+            type: "result",
+            uuid: "result:cursor-turn-1",
+            cursorTurnIndex: 1,
+            turnId: "cursor-turn-1",
+            turnStatus: "completed",
+          },
+        },
+      ]);
+    source.read.mockResolvedValue({
+      provider: "cursor",
+      messages: [
+        {
+          uuid: "disk-user",
+          type: "user",
+          cursorTurnIndex: 1,
+          turnId: "cursor-turn-1",
+          message: { role: "user", content: "Explain" },
+        },
+        {
+          uuid: "disk-answer",
+          type: "assistant",
+          cursorTurnIndex: 1,
+          turnId: "cursor-turn-1",
+          message: {
+            role: "assistant",
+            content: [
+              { type: "thinking", thinking: "All tests passed" },
+              { type: "text", text: "完整总结" },
+            ],
+          },
+        },
+      ],
+      activity: "unknown",
+      stamp: "1",
+    });
+    await service.subscribe(selection, vi.fn());
+    const snapshot = await service.snapshot(selection);
+    expect(
+      displayNodeLabels(snapshot).filter((label) =>
+        label.startsWith("thinking:"),
+      ),
+    ).toEqual(["thinking:All tests passed", "thinking:Only in the journal"]);
+    expect(displayNodeLabels(snapshot)).toContain("text:完整总结");
+  });
   it("places recovered Cursor thoughts before the reply or tool that followed them", async () => {
     const { service, source, runtime } = fixture();
     runtime.getProcessForSession.mockResolvedValue(null);
@@ -679,6 +803,231 @@ describe("SessionDisplayService", () => {
       "question",
     ]);
     expect(snapshot.activity.state).toBe("running");
+  });
+
+  it("keeps a live Cursor turn expanded when an older result is still overlaid", async () => {
+    const { service, source, push } = fixture(60_000, {
+      foldSettledTurns: true,
+    });
+    const history: DisplaySourcePage = {
+      provider: "cursor",
+      messages: [
+        {
+          uuid: "user-1",
+          type: "user",
+          turnId: "cursor-turn-1",
+          cursorTurnIndex: 1,
+          timestamp: "2026-01-01T00:00:00.000Z",
+          message: { role: "user", content: "Inspect the sidebar" },
+        },
+        {
+          uuid: "tool-1",
+          type: "assistant",
+          turnId: "cursor-turn-1",
+          cursorTurnIndex: 1,
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "call-1",
+                name: "Bash",
+                input: { command: "ls" },
+              },
+            ],
+          },
+        },
+        {
+          uuid: "tool-result-1",
+          type: "user",
+          turnId: "cursor-turn-1",
+          cursorTurnIndex: 1,
+          message: {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: "call-1", content: "ok" },
+            ],
+          },
+        },
+        {
+          uuid: "answer-1",
+          type: "assistant",
+          turnId: "cursor-turn-1",
+          cursorTurnIndex: 1,
+          message: { role: "assistant", content: "The tools finished" },
+        },
+      ] as Message[],
+      activity: "running",
+      stamp: "1",
+    };
+    source.read.mockResolvedValue(history);
+    await service.subscribe(selection, vi.fn());
+    push("status", { state: "in-turn" });
+    push("message", {
+      type: "result",
+      uuid: "result:cursor-turn-1",
+      turnId: "cursor-turn-1",
+      turnStatus: "completed",
+    });
+
+    await vi.waitFor(async () => {
+      const snapshot = await service.snapshot(selection);
+      expect(snapshot.activity.state).toBe("running");
+      expect(displayNodeLabels(snapshot)).not.toContain("process");
+      expect(displayNodeLabels(snapshot)).toContain("tool_group");
+    });
+
+    // Once the process is actually idle, the same result may settle the turn.
+    push("status", { state: "idle" });
+    await vi.waitFor(async () => {
+      const snapshot = await service.snapshot(selection);
+      expect(snapshot.activity.state).toBe("completed");
+      expect(displayNodeLabels(snapshot)).toContain("process");
+    });
+  });
+
+  it("restores Cursor outcomes and fold timing for each question from the journal", async () => {
+    const { service, source, runtime } = fixture(60_000, {
+      foldSettledTurns: true,
+    });
+    runtime.getProcessForSession.mockResolvedValue(null as never);
+    const turn = (index: number) => ({
+      turnId: `cursor-turn-${index}`,
+      cursorTurnIndex: index,
+    });
+    const questions = [1, 2].map((index) => ({
+      ...turn(index),
+      type: "user",
+      uuid: `native-${index}`,
+      message: { role: "user", content: `Question ${index}` },
+    }));
+    source.read.mockResolvedValue({
+      provider: "cursor",
+      messages: questions.flatMap((question, index) => [
+        question,
+        {
+          ...turn(index + 1),
+          type: "assistant",
+          uuid: `progress-${index}`,
+          codexMessagePhase: "commentary",
+          message: { role: "assistant", content: "Checking" },
+        },
+        {
+          ...turn(index + 1),
+          type: "assistant",
+          uuid: `answer-${index}`,
+          message: { role: "assistant", content: `Answer ${index + 1}` },
+        },
+      ]) as Message[],
+      activity: "unknown",
+      stamp: "1",
+    });
+    const at = (seconds: number) =>
+      new Date(Date.UTC(2026, 0, 1, 0, 0, seconds)).toISOString();
+    const event = (data: Record<string, unknown>, seconds: number) => ({
+      type: "message",
+      sessionId: selection.sessionId,
+      processId: "process",
+      timestamp: at(seconds),
+      data,
+    });
+    Object.assign(runtime, {
+      replay: vi.fn(async () => [
+        event({ ...questions[0], uuid: "live-1" }, 0),
+        event({ ...turn(1), type: "error", error: "Cursor unavailable" }, 5),
+        event({ ...turn(1), type: "result", turnStatus: "failed" }, 6),
+        event({ ...questions[1], uuid: "live-2" }, 20),
+        event({ ...turn(2), type: "result", turnStatus: "completed" }, 32),
+      ]),
+    });
+
+    const snapshot = await service.snapshot(selection);
+    expect(snapshot.activity.state).toBe("completed");
+    expect(displayNodeLabels(snapshot)).toEqual([
+      "question",
+      "process",
+      "text:Answer 1",
+      "error",
+      "question",
+      "process",
+      "text:Answer 2",
+    ]);
+    const folds = snapshot.nodes.flatMap((node) =>
+      node.type === "segment" && node.segment.type === "process"
+        ? [node.segment]
+        : [],
+    );
+    expect(folds).toMatchObject([
+      {
+        id: "process:question:live-1:0",
+        status: "failed",
+        startedAt: at(0),
+        endedAt: at(6),
+      },
+      {
+        id: "process:question:live-2:0",
+        status: "completed",
+        startedAt: at(20),
+        endedAt: at(32),
+      },
+    ]);
+    for (const fold of folds)
+      expect((await service.process(selection, fold.id)).nodes).toHaveLength(1);
+  });
+
+  it("keeps a Cursor fold addressable after the native question replaces the live prompt", async () => {
+    const { service, source, push } = fixture(60_000, {
+      foldSettledTurns: true,
+    });
+    const turn = { turnId: "cursor-turn-1", cursorTurnIndex: 1 };
+    const question = {
+      ...turn,
+      type: "user",
+      uuid: "live-question",
+      timestamp: "2026-01-01T00:00:00.000Z",
+      message: { role: "user", content: "Question" },
+    };
+    const progress = {
+      ...turn,
+      type: "assistant",
+      uuid: "live-progress",
+      codexMessagePhase: "commentary",
+      message: { role: "assistant", content: "Checking" },
+    };
+    const empty = {
+      provider: "cursor",
+      messages: [],
+      activity: "running",
+      stamp: "1",
+    } as const;
+    source.read.mockResolvedValue({ ...empty, messages: [] });
+    await service.subscribe(selection, vi.fn());
+    push("message", question);
+    push("message", progress);
+    push("message", {
+      ...turn,
+      type: "result",
+      uuid: "done",
+      turnStatus: "completed",
+    });
+    const id = "process:question:live-question:0";
+    expect((await service.process(selection, id)).nodes).toHaveLength(1);
+
+    source.read.mockResolvedValue({
+      provider: "cursor",
+      activity: "completed",
+      stamp: "2",
+      messages: [
+        { ...question, uuid: "native-question", timestamp: undefined },
+        { ...progress, uuid: "native-progress" },
+      ] as Message[],
+    });
+    push("status", { state: "idle" });
+    await vi.waitFor(async () => {
+      expect((await service.process(selection, id)).nodes[0]?.id).toBe(
+        "text:native-progress:0",
+      );
+    });
   });
 
   it("keeps an unanchored thought in its own turn during journal recovery", async () => {
@@ -2479,6 +2828,49 @@ describe("SessionDisplayService", () => {
     ).value;
     expect(subscription.cleanup).not.toHaveBeenCalled();
   });
+  it("keeps a Cursor prompt when its turn index already has a different question", async () => {
+    const { service, source, push } = fixture();
+    const history = {
+      provider: "cursor" as const,
+      messages: [
+        {
+          uuid: "disk-user-1",
+          type: "user",
+          cursorTurnIndex: 1,
+          turnId: "cursor-turn-1",
+          message: { role: "user", content: "First" },
+        },
+        {
+          uuid: "disk-answer-1",
+          type: "assistant",
+          cursorTurnIndex: 1,
+          turnId: "cursor-turn-1",
+          message: { role: "assistant", content: "Answer" },
+        },
+      ] as Message[],
+      activity: "running" as const,
+      stamp: "1",
+    };
+    source.read.mockResolvedValue(history);
+    await service.subscribe(selection, vi.fn());
+    push("message", {
+      uuid: "live-user",
+      type: "user",
+      cursorTurnIndex: 1,
+      turnId: "cursor-turn-1",
+      message: { role: "user", content: "Second" },
+    });
+    source.read.mockResolvedValue({ ...history, stamp: "2" });
+    push("status", { state: "idle" });
+    await vi.waitFor(async () => {
+      const snapshot = await service.snapshot(selection);
+      const questions = snapshot.nodes.filter(
+        (node) => node.type === "question",
+      );
+      expect(questions).toHaveLength(2);
+      expect(JSON.stringify(questions[1])).toContain("Second");
+    });
+  });
   it("shows the prompt a replacement process was started with before the projection attached", async () => {
     vi.useFakeTimers();
     const { service, source, runtime, push } = fixture(1_000);
@@ -2553,6 +2945,29 @@ describe("SessionDisplayService", () => {
     expect(runtime.subscribeSession).toHaveBeenCalledTimes(2);
     const snapshot = await service.snapshot(selection);
     expect(JSON.stringify(snapshot)).not.toContain("Already seen");
+  });
+
+  it("resubscribes after the runtime stream is lost without completing", async () => {
+    vi.useFakeTimers();
+    const { service, runtime } = fixture(1_000);
+    let loseStream: ((error: unknown) => void) | undefined;
+    const firstCleanup = vi.fn();
+    runtime.subscribeSession.mockImplementationOnce(
+      async (_id, _emit, options?: { onError?: (error: unknown) => void }) => {
+        loseStream = options?.onError;
+        return { cleanup: firstCleanup };
+      },
+    );
+    await service.subscribe(selection, vi.fn());
+    expect(runtime.subscribeSession).toHaveBeenCalledTimes(1);
+
+    // The runtime restarted: the stream ends with no "complete" event.
+    loseStream?.(
+      new Error("Runtime event stream ended before the session did"),
+    );
+    expect(firstCleanup).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(runtime.subscribeSession).toHaveBeenCalledTimes(2);
   });
 
   it("folds a settled answer in place and serves its members on demand", async () => {
@@ -2707,6 +3122,108 @@ describe("SessionDisplayService", () => {
     await expect(
       service.process(selection, "process:missing:0"),
     ).rejects.toThrow("Display process not found");
+  });
+
+  it("replaces an empty live ACP tool_result with persisted transcript detail once available", async () => {
+    const { service, source, push } = fixture(60_000);
+    source.read.mockResolvedValue({
+      provider: "agy",
+      messages: [
+        {
+          uuid: "u-1",
+          type: "user",
+          message: { role: "user", content: "Read Supervisor.ts" },
+        },
+      ] as Message[],
+      activity: "running",
+      stamp: "1",
+    });
+    await service.subscribe(selection, () => {});
+
+    push("message", {
+      uuid: "live-use",
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "tool_use",
+            id: "call_34",
+            name: "Read",
+            input: {
+              file_path: "/repo/Supervisor.ts",
+              offset: 1400,
+              limit: 61,
+            },
+          },
+        ],
+      },
+    });
+    push("message", {
+      uuid: "live-empty-result",
+      type: "user",
+      message: {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "call_34",
+            content: "",
+          },
+        ],
+      },
+    });
+
+    source.detail.mockResolvedValueOnce([
+      {
+        uuid: "agy-session-step-31",
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "call_34",
+              name: "Read",
+              input: {
+                file_path: "/repo/Supervisor.ts",
+                offset: 1400,
+                limit: 61,
+              },
+            },
+          ],
+        },
+      } as Message,
+      {
+        uuid: "agy-session-step-34",
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "call_34",
+              content:
+                "Showing lines 1400-1401 of 2520\n1400: line a\n1401: line b",
+            },
+          ],
+        },
+      } as Message,
+    ]);
+
+    const toolId = displayToolId("session", "call_34");
+    const firstRead = await service.detail(selection, toolId);
+    expect(source.detail).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(firstRead.messages)).toContain(
+      "Showing lines 1400-1401 of 2520",
+    );
+
+    // Subsequent detail lookups hit the refreshed in-memory detail cache.
+    const secondRead = await service.detail(selection, toolId);
+    expect(source.detail).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(secondRead.messages)).toContain(
+      "Showing lines 1400-1401 of 2520",
+    );
   });
 });
 

@@ -1,5 +1,6 @@
 import {
-  isReadOnlyProvider,
+  type SideConversationRequest,
+  type SideConversationResponse,
   parseSideConversationCommand,
 } from "@yep-anywhere/shared";
 import {
@@ -16,8 +17,8 @@ import {
   type ProviderName,
   type SessionCreatedBy,
   type SessionOriginChannel,
+  type StoredUpload,
   type ThinkingOption,
-  type UploadedFile,
   type UrlProjectId,
   isUrlProjectId,
   thinkingOptionToConfig,
@@ -64,6 +65,7 @@ import {
   CodexModelSourceError,
   getCodexModelSourceRegistry,
 } from "../sdk/providers/codex-model-sources.js";
+import { getProvider } from "../sdk/providers/index.js";
 import {
   isProviderEnabled,
   isRetiredProviderName,
@@ -74,8 +76,10 @@ import type {
   PermissionMode,
   UserMessage,
 } from "../sdk/types.js";
+import type { AgySessionReader } from "../sessions/agy-reader.js";
 import { CodexSessionReader } from "../sessions/codex-reader.js";
 import { computeCodexRollbackNumTurns } from "../sessions/codex-rollback.js";
+import { ensureCursorAcpSessionMaterialized } from "../sessions/cursor-host-store.js";
 import type { DshSessionReader } from "../sessions/dsh-reader.js";
 import type { GeminiSessionReader } from "../sessions/gemini-reader.js";
 import type { McodeSessionReader } from "../sessions/mcode-reader.js";
@@ -92,6 +96,12 @@ import type {
 } from "../supervisor/Supervisor.js";
 import type { QueuedResponse } from "../supervisor/WorkerQueue.js";
 import type { Project, SessionSummary } from "../supervisor/types.js";
+import { UploadCatalog } from "../uploads/catalog.js";
+import {
+  type ManagedUploadInput,
+  ManagedUploadResolutionError,
+  resolveManagedUpload,
+} from "../uploads/manager.js";
 import {
   isValidSshHostAlias,
   normalizeSshHostAlias,
@@ -120,8 +130,11 @@ export interface SessionCommandServiceDeps {
   piSessionsDir?: string;
   piReaderFactory?: (projectPath: string) => PiSessionReader;
   mcodeReaderFactory?: (projectPath: string) => McodeSessionReader;
+  agyReaderFactory?: (projectPath: string) => AgySessionReader;
   dshReaderFactory?: (projectPath: string) => DshSessionReader;
   enabledProviders?: readonly string[];
+  /** Uploads root that attachment references resolve against. */
+  uploadsDir?: string;
 }
 
 export interface StartSessionCommandInput {
@@ -150,7 +163,8 @@ export interface ResumeSessionCommandInput {
   /** Internal provider-native action to run after a message-free resume. */
   controlAfterResume?:
     | ResumableCodexControlRequest
-    | { control: "pi/compact"; customInstructions?: string };
+    | { control: "pi/compact"; customInstructions?: string }
+    | { control: "side/restore" };
   /** Internal-only source override used by the Feishu usage-limit router. */
   codexModelProviderOverride?: {
     sourceId: string;
@@ -209,17 +223,34 @@ export interface SessionCommandOrigin {
   codexEventAccountId?: string;
   /** Trusted, channel-issued MCP configuration; never accepted from a request body. */
   feishuMcpConfig?: FeishuMcpConfig;
+  /**
+   * Attachments a channel adapter produced itself (including derived and
+   * staged copies outside the uploads root). Replaces `body.attachments`.
+   */
+  serverAttachments?: StoredUpload[];
 }
 
 export interface StartSessionBody {
   message: string;
   images?: string[];
   documents?: string[];
-  attachments?: UploadedFile[];
+  /** Managed upload references; the server resolves each to its file. */
+  attachments?: ManagedUploadInput[];
   /** Ordered native Codex skill/mention input items. */
   codexInputs?: CodexStructuredUserInput[];
   mode?: PermissionMode;
   model?: string;
+  /**
+   * The composer's model picker changed `model` for this turn. Lets a Codex
+   * session move to another model source and switches a running process.
+   */
+  modelSwitch?: boolean;
+  /**
+   * The composer's model picker changed `reasoningEffort` for this turn
+   * (separable from `modelSwitch` so an effort-only change never re-routes
+   * model selection).
+   */
+  effortSwitch?: boolean;
   thinking?: ThinkingOption;
   /** Exact provider reasoning effort / gateway model variant. */
   reasoningEffort?: string;
@@ -309,17 +340,14 @@ function commandFailure(
   return { ok: false, status, body: { error, ...details } };
 }
 
-/**
- * Read-only providers (DeepSeek Harness) are displayed by Yep, but their own
- * UI owns every mutation, so Yep never starts or resumes them.
- */
-function readOnlyProviderFailure(): SessionCommandResult<never> {
-  return commandFailure(
-    "This session is read-only in Yep. Continue it in the provider's own UI.",
-    409,
-    { code: "read_only_provider" },
-  );
+/** Providers whose resident process hosts side conversations. */
+function providerHasSideConversation(provider: string | undefined): boolean {
+  return provider === "pi" || provider === "codex" || provider === "agy";
 }
+
+/** How long a freshly restored parent may take to accept side controls. */
+const SIDE_RESTORE_READY_TIMEOUT_MS = 5_000;
+const SIDE_RESTORE_READY_POLL_MS = 150;
 
 function isQueuedResponse(
   result: RuntimeSessionStartResponse,
@@ -486,7 +514,12 @@ function resolveCodexModelProviderForStart(
 function supportsResumeSessionAt(
   provider: ProviderName | string | undefined,
 ): boolean {
-  return provider === "claude" || provider === "pi";
+  return (
+    provider === "claude" ||
+    provider === "pi" ||
+    provider === "agy" ||
+    provider === "dsh"
+  );
 }
 
 function resolveCodexResumeSource(
@@ -819,6 +852,8 @@ export function normalizeReasoningEffortForProvider(
  * so every caller shares one durable broker and one provider-resolution path.
  */
 export class SessionCommandService {
+  private uploadCatalog: UploadCatalog | undefined;
+
   constructor(private readonly deps: SessionCommandServiceDeps) {}
 
   async start(
@@ -872,6 +907,11 @@ export class SessionCommandService {
     }
     const codexInputsError = validateOptionalCodexInputs(body.codexInputs);
     if (codexInputsError) return commandFailure(codexInputsError, 400);
+    const resolvedAttachments = await this.resolveAttachments(
+      body,
+      input.origin,
+    );
+    if (!resolvedAttachments.ok) return resolvedAttachments.result;
 
     const prepared = this.prepareNewSession(project, body);
     if (!prepared.ok) return prepared.result;
@@ -896,7 +936,7 @@ export class SessionCommandService {
 
     const result = await this.deps.runtimeController.startSession({
       projectPath: project.path,
-      message: this.toUserMessage(body),
+      message: this.toUserMessage(body, resolvedAttachments.attachments),
       permissionMode: body.mode,
       modelSettings: {
         ...prepared.modelSettings,
@@ -922,6 +962,11 @@ export class SessionCommandService {
     });
     await this.persistNewSessionMetadata(result, prepared, body.provider);
     await this.recordSessionOrigin(result.sessionId, project, input.origin);
+    await this.recordAttachmentUse(
+      resolvedAttachments.attachments,
+      project.id,
+      result.sessionId,
+    );
 
     return commandSuccess({
       sessionId: result.sessionId,
@@ -1007,6 +1052,10 @@ export class SessionCommandService {
     }
     const controlAfterResume = input.controlAfterResume;
     const piCompaction = controlAfterResume?.control === "pi/compact";
+    // Restores the parent's resident process for a side chat, nothing else.
+    const sideRestore = controlAfterResume?.control === "side/restore";
+    // Message-free restores must not move the session onto a default model.
+    const pinsRecordedModel = piCompaction || sideRestore;
     const persistedProvider =
       this.deps.sessionMetadataService?.getPersistedProvider?.(sessionId) ??
       this.deps.sessionMetadataService?.getProvider(sessionId);
@@ -1053,6 +1102,11 @@ export class SessionCommandService {
     }
     const codexInputsError = validateOptionalCodexInputs(body.codexInputs);
     if (codexInputsError) return commandFailure(codexInputsError, 400);
+    const resolvedAttachments = await this.resolveAttachments(
+      body,
+      input.origin,
+    );
+    if (!resolvedAttachments.ok) return resolvedAttachments.result;
     if (body.mode !== undefined && !this.isPermissionMode(body.mode)) {
       return commandFailure("Invalid permission mode", 400);
     }
@@ -1106,8 +1160,7 @@ export class SessionCommandService {
     }
 
     const metadataProvider = persistedProvider as ProviderName | undefined;
-    const llmGatewayConfig =
-      parsedGatewayConfig.llmGatewayConfig ??
+    const savedGatewayConfig =
       this.deps.sessionMetadataService?.getLlmGatewayConfig?.(sessionId);
 
     let sessionSummary: SessionSummary | null = null;
@@ -1115,7 +1168,7 @@ export class SessionCommandService {
     if (
       !providerName ||
       providerName === "codex" ||
-      piCompaction ||
+      pinsRecordedModel ||
       !parsedReasoningEffort.reasoningEffort
     ) {
       const sessionSummaryResult = await findSessionSummaryAcrossProviders(
@@ -1133,17 +1186,20 @@ export class SessionCommandService {
         body.provider ??
         project.provider;
     }
-    if (isReadOnlyProvider(providerName)) {
-      return readOnlyProviderFailure();
-    }
     if (
       controlAfterResume &&
-      providerName !== (piCompaction ? "pi" : "codex")
+      (sideRestore
+        ? !providerHasSideConversation(providerName)
+        : piCompaction
+          ? providerName !== "pi" && providerName !== "dsh"
+          : providerName !== "codex")
     ) {
       return commandFailure(
-        piCompaction
-          ? "Only Pi sessions can use Pi compaction"
-          : "Only Codex sessions can resume for native controls",
+        sideRestore
+          ? "Side chat is not available for this session's provider"
+          : piCompaction
+            ? "Only Pi and dsh sessions can use native compaction"
+            : "Only Codex sessions can resume for native controls",
         400,
         { code: "unsupported_provider" },
       );
@@ -1155,9 +1211,16 @@ export class SessionCommandService {
     // token means no named model was selected, not a switch to global defaults.
     const model =
       resolveSessionModel(body.model, providerName) ??
-      (providerName === "codex" || piCompaction
+      (providerName === "codex" || pinsRecordedModel
         ? sessionSummary?.model
         : undefined);
+    const clearingPiGatewayConfig =
+      providerName === "pi" &&
+      !parsedGatewayConfig.llmGatewayConfig &&
+      Boolean(body.modelSwitch && model && model !== savedGatewayConfig?.model);
+    const llmGatewayConfig =
+      parsedGatewayConfig.llmGatewayConfig ??
+      (clearingPiGatewayConfig ? undefined : savedGatewayConfig);
     let effectiveCodexForkExcludedTurns = parsedRollbackNumTurns.value;
     if (
       providerName === "codex" &&
@@ -1250,21 +1313,58 @@ export class SessionCommandService {
       "Session resume requested",
     );
 
+    const providerSupportsThinkingToggle =
+      getProvider(providerName)?.supportsThinkingToggle !== false;
     const providerRestoresReasoningEffort =
       providerName === "codex" || providerName === "pi";
+    const explicitModelChange = Boolean(
+      body.modelSwitch && body.model !== undefined,
+    );
     const resumeReasoningEffort =
       parsedReasoningEffort.reasoningEffort ??
-      (providerRestoresReasoningEffort
-        ? sessionSummary?.reasoningEffort
-        : undefined);
+      (explicitModelChange
+        ? undefined
+        : providerRestoresReasoningEffort
+          ? sessionSummary?.reasoningEffort
+          : undefined);
+    // Pi applies `thinking` on every start; message-free restores carry no
+    // client thinking option, so keep the session's recorded level instead of
+    // writing "off" (which Pi clamps to "minimal") into its history.
+    const resumeThinking = !providerSupportsThinkingToggle
+      ? undefined
+      : (thinking ??
+        (providerName === "pi" && pinsRecordedModel
+          ? resumeReasoningEffort === "off"
+            ? ({ type: "disabled" } as const)
+            : ({ type: "adaptive" } as const)
+          : undefined));
+    const resumeEffort = providerSupportsThinkingToggle ? effort : undefined;
     const resumeServiceTier = this.resolveCodexServiceTier(
       sessionId,
       providerName,
       sessionSummary?.serviceTier,
     );
+    // A composer model switch may name another Codex source; the thread is
+    // then resumed against it and the new source becomes the recorded one.
+    // An effort-only pick re-sends the recorded model and keeps the source.
+    const userSelectedCodexSource =
+      providerName === "codex" &&
+      body.modelSwitch &&
+      model &&
+      model !== sessionSummary?.model
+        ? resolveCodexModelProviderForStart("codex", undefined, model)
+        : undefined;
+    if (userSelectedCodexSource?.error) {
+      return commandFailure(userSelectedCodexSource.error, 400, {
+        ...(userSelectedCodexSource.code
+          ? { code: userSelectedCodexSource.code }
+          : {}),
+      });
+    }
     const resumeCodexModelProvider =
       providerName === "codex"
         ? (input.codexModelProviderOverride?.sourceId ??
+          userSelectedCodexSource?.value ??
           resolveCodexResumeSource(
             sessionSummary?.model ?? model,
             sessionSummary?.codexModelProvider ??
@@ -1306,15 +1406,26 @@ export class SessionCommandService {
     const isSourcePreservingFork =
       (providerName === "codex" &&
         effectiveCodexForkExcludedTurns !== undefined) ||
-      (providerName === "pi" && Boolean(body.resumeSessionAt));
+      (providerName === "pi" && Boolean(body.resumeSessionAt)) ||
+      (providerName === "agy" && Boolean(body.resumeSessionAt)) ||
+      (providerName === "dsh" && Boolean(body.resumeSessionAt));
     const runtimeFailure = await this.validateCursorRuntime(providerName);
     if (runtimeFailure) return runtimeFailure;
+    if (providerName === "cursor") {
+      await ensureCursorAcpSessionMaterialized(sessionId, project.path);
+    }
     const result = await this.deps.runtimeController.resumeSession({
       sessionId,
       projectPath: project.path,
       ...(controlAfterResume
         ? {}
-        : { message: this.toUserMessage(body, effectivePermissionMode) }),
+        : {
+            message: this.toUserMessage(
+              body,
+              resolvedAttachments.attachments,
+              effectivePermissionMode,
+            ),
+          }),
       permissionMode: effectivePermissionMode,
       requireImmediate:
         input.requireImmediate ||
@@ -1323,8 +1434,14 @@ export class SessionCommandService {
       allowMissingRolloutReplacement: input.allowMissingRolloutReplacement,
       modelSettings: {
         model,
-        thinking,
-        effort,
+        ...(explicitModelChange ? { applyModelChange: true } : {}),
+        ...(body.effortSwitch ||
+        (body.modelSwitch &&
+          parsedReasoningEffort.reasoningEffort !== undefined)
+          ? { applyReasoningEffortChange: true }
+          : {}),
+        thinking: resumeThinking,
+        effort: resumeEffort,
         reasoningEffort: normalizeReasoningEffortForProvider(
           providerName,
           resumeReasoningEffort,
@@ -1376,6 +1493,11 @@ export class SessionCommandService {
       await this.deps.sessionMetadataService?.setLlmGatewayConfig(
         sessionId,
         parsedGatewayConfig.llmGatewayConfig,
+      );
+    } else if (clearingPiGatewayConfig) {
+      await this.deps.sessionMetadataService?.setLlmGatewayConfig(
+        sessionId,
+        undefined,
       );
     }
 
@@ -1508,6 +1630,47 @@ export class SessionCommandService {
           sessionId,
         );
       }
+      if (
+        (providerName === "agy" || providerName === "dsh") &&
+        body.resumeSessionAt
+      ) {
+        // agy keeps no fork lineage, and an edited first prompt starts a
+        // fresh conversation; Yep's sidecar is the only record of the
+        // family and of the exact prompt the fork replaced.
+        const sourceMetadata =
+          this.deps.sessionMetadataService?.getMetadata(sessionId);
+        const forkSourceSummary =
+          sessionSummary ??
+          (
+            await findSessionSummaryAcrossProviders(
+              project,
+              sessionId,
+              resolvedProjectId,
+              this.toProviderResolutionDeps(),
+              providerName,
+            )
+          )?.summary;
+        const familyTitle =
+          sourceMetadata?.forkFamilyTitle ??
+          sourceMetadata?.customTitle ??
+          sourceMetadata?.aiTitle ??
+          forkSourceSummary?.title ??
+          undefined;
+        await this.deps.sessionMetadataService?.setEditForkMetadata?.(
+          actualSessionId,
+          {
+            forkParentSessionId: sessionId,
+            forkTargetMessageId: body.resumeSessionAt,
+            forkFamilyTitle: familyTitle,
+            forkFamilyFullTitle:
+              sourceMetadata?.forkFamilyFullTitle ??
+              sourceMetadata?.customTitle ??
+              sourceMetadata?.aiTitle ??
+              forkSourceSummary?.fullTitle ??
+              familyTitle,
+          },
+        );
+      }
       await this.recordSessionOrigin(actualSessionId, project, input.origin);
     }
 
@@ -1517,6 +1680,11 @@ export class SessionCommandService {
       sessionId: actualSessionId,
       limits: llmGatewayConfig?.limits,
     });
+    await this.recordAttachmentUse(
+      resolvedAttachments.attachments,
+      resolvedProjectId,
+      actualSessionId,
+    );
     getLogger().info(
       {
         event: "session_resume_process_started",
@@ -1548,6 +1716,20 @@ export class SessionCommandService {
         result.id,
         controlAfterResume.customInstructions,
       );
+    }
+
+    if (sideRestore) {
+      getLogger().info(
+        {
+          event: "side_conversation_parent_restored",
+          sessionId: actualSessionId,
+          processId: result.id,
+          projectId: resolvedProjectId,
+          providerName,
+        },
+        "Restored an inactive parent session for a side conversation",
+      );
+      return commandSuccess(resumeBody);
     }
 
     if (controlAfterResume) {
@@ -1647,24 +1829,27 @@ export class SessionCommandService {
     });
   }
 
-  /** Compact an existing Pi session, restoring its resident process if needed. */
+  /** Compact an existing Pi or dsh session, restoring its resident process if needed. */
   async compactPiSession(input: {
     projectId: string;
     sessionId: string;
     customInstructions?: string;
   }): Promise<SessionCommandResult<Record<string, unknown>>> {
-    const providerFailure = this.validateRequestedProvider("pi");
-    if (providerFailure) return providerFailure;
     const existing =
       await this.deps.runtimeController.getProcessSnapshotForSession(
         input.sessionId,
       );
     if (existing) {
-      if (existing.provider !== "pi") {
-        return commandFailure("Only Pi sessions can use Pi compaction", 400);
+      if (existing.provider !== "pi" && existing.provider !== "dsh") {
+        return commandFailure(
+          "Only Pi and dsh sessions can use native compaction",
+          400,
+        );
       }
-      // Pi queues this control between turns, including when a different
-      // client resumed the session while this request was in flight.
+      const providerFailure = this.validateRequestedProvider(existing.provider);
+      if (providerFailure) return providerFailure;
+      // Queue this control between turns, including when a different client
+      // resumed the session while this request was in flight.
       return this.compactPiProcess(
         input.sessionId,
         existing.id,
@@ -1674,13 +1859,105 @@ export class SessionCommandService {
     return this.resume({
       projectId: input.projectId,
       sessionId: input.sessionId,
-      body: { message: "", provider: "pi" },
+      body: { message: "" },
       requireImmediate: true,
       controlAfterResume: {
         control: "pi/compact",
         customInstructions: input.customInstructions,
       },
     });
+  }
+
+  /**
+   * Side conversations run inside the parent's resident provider process.
+   * When that process is gone (idle release, runtime restart), a probe reports
+   * the chat as available instead of "not ready" forever, and the first create
+   * restores the parent without a user turn before forking the side chat.
+   * Only `create` may restore; every other action stays a pure control.
+   */
+  async sideConversation(input: {
+    sessionId: string;
+    request: SideConversationRequest;
+    /** Parent project; required to restore an inactive parent. */
+    projectId?: string;
+    /** False for sessions another process controls: never take them over. */
+    allowRestore: boolean;
+  }): Promise<SideConversationResponse> {
+    const { sessionId, request } = input;
+    const runtime = this.deps.runtimeController;
+    const unsupported: SideConversationResponse = {
+      supported: false,
+      reason: "unsupported",
+    };
+    const execute = async () =>
+      (await runtime.sideConversation?.(sessionId, request)) ?? unsupported;
+    const response = await execute();
+    if (
+      response.supported ||
+      response.reason !== "not_ready" ||
+      !input.allowRestore ||
+      !input.projectId ||
+      (request.action !== "get" && request.action !== "create")
+    )
+      return response;
+    const existing = await runtime.getProcessSnapshotForSession(sessionId);
+    // A live process that is still starting is genuinely not ready yet.
+    if (existing && existing.state !== "terminated") return response;
+    const provider =
+      this.deps.sessionMetadataService?.getPersistedProvider?.(sessionId) ??
+      this.deps.sessionMetadataService?.getProvider(sessionId);
+    if (provider && !providerHasSideConversation(provider)) return response;
+
+    // Probes never start a process; they only report that create can.
+    if (request.action === "get")
+      return { supported: true, capabilities: { images: true } };
+
+    const restored = await this.resume({
+      projectId: input.projectId,
+      sessionId,
+      body: {
+        message: "",
+        ...(provider ? { provider: provider as ProviderName } : {}),
+      },
+      requireImmediate: true,
+      controlAfterResume: { control: "side/restore" },
+    });
+    if (!restored.ok) {
+      getLogger().warn(
+        {
+          event: "side_conversation_parent_restore_failed",
+          sessionId,
+          status: restored.status,
+          error: restored.body.error,
+        },
+        "Could not restore the parent session for a side conversation",
+      );
+      return {
+        supported: true,
+        capabilities: { images: true },
+        error:
+          restored.status === 503 &&
+          restored.body.code === "immediate_start_unavailable"
+            ? "The main session could not start right now. Try again shortly."
+            : restored.body.error,
+      };
+    }
+    if (restored.body.sessionId !== sessionId) {
+      return { ...unsupported, error: "The main session changed identity." };
+    }
+    const deadline = Date.now() + SIDE_RESTORE_READY_TIMEOUT_MS;
+    let next = await execute();
+    while (
+      !next.supported &&
+      next.reason === "not_ready" &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) =>
+        setTimeout(resolve, SIDE_RESTORE_READY_POLL_MS),
+      );
+      next = await execute();
+    }
+    return next;
   }
 
   private async compactPiProcess(
@@ -1780,21 +2057,26 @@ export class SessionCommandService {
       return commandFailure(parsedReasoningEffort.error, 400);
     }
 
-    const userMessage = this.toUserMessage(body, effectivePermissionMode);
+    const resolvedAttachments = await this.resolveAttachments(
+      body,
+      input.origin,
+    );
+    if (!resolvedAttachments.ok) return resolvedAttachments.result;
+    const userMessage = this.toUserMessage(
+      body,
+      resolvedAttachments.attachments,
+      effectivePermissionMode,
+    );
     if (process.state === "terminated") {
       return commandFailure("Process terminated", 410, {
         reason: process.terminationReason,
       });
     }
-    if (body.deferred) {
-      const deferred = await this.deps.runtimeController.deferMessage(
-        sessionId,
-        userMessage,
-      );
-      return deferred.queued
-        ? commandSuccess({ queued: true, deferred: true })
-        : commandFailure("No active process for session", 410);
-    }
+    await this.recordAttachmentUse(
+      resolvedAttachments.attachments,
+      encodeProjectId(process.projectPath),
+      sessionId,
+    );
 
     const { thinking, effort } = body.thinking
       ? thinkingOptionToConfig(body.thinking)
@@ -1814,13 +2096,91 @@ export class SessionCommandService {
     }
 
     const providerName = metadataProvider ?? body.provider ?? process.provider;
+    // Moving a Codex thread to another model source needs a new app-server
+    // thread binding, so release the idle process and resume against it.
+    if (
+      providerName === "codex" &&
+      body.modelSwitch &&
+      body.model &&
+      body.model.trim() !== process.model
+    ) {
+      const targetSource = resolveCodexModelProviderForStart(
+        "codex",
+        undefined,
+        body.model.trim(),
+      );
+      if (targetSource.error) {
+        return commandFailure(targetSource.error, 400, {
+          ...(targetSource.code ? { code: targetSource.code } : {}),
+        });
+      }
+      const currentSource =
+        resolveCodexResumeSource(
+          process.model,
+          this.deps.sessionMetadataService?.getCodexModelProvider?.(sessionId),
+        ) ?? "openai";
+      if (targetSource.value && targetSource.value !== currentSource) {
+        if (process.state !== "idle") {
+          return commandFailure(
+            "Wait for the active Codex turn before switching model source",
+            409,
+            { code: "session_busy" },
+          );
+        }
+        getLogger().info(
+          {
+            event: "codex_model_source_user_switch",
+            sessionId,
+            from: currentSource,
+            to: targetSource.value,
+            model: body.model,
+          },
+          "Restarting Codex on another model source for the composer selection",
+        );
+        const released = await this.releaseSession(sessionId);
+        if (!released.ok) return released;
+        const resumed = await this.resume({
+          projectId: process.projectId,
+          sessionId,
+          body: { ...body, provider: "codex" },
+          origin: input.origin,
+          requireImmediate: input.requireImmediate,
+        });
+        if (!resumed.ok) return resumed;
+        return commandSuccess({
+          ...resumed.body,
+          queued: true,
+          restarted: true,
+        });
+      }
+    }
+    const providerSupportsThinkingToggle =
+      getProvider(providerName)?.supportsThinkingToggle !== false;
+    const queueThinking = providerSupportsThinkingToggle ? thinking : undefined;
+    const queueEffort = providerSupportsThinkingToggle ? effort : undefined;
+    const explicitModelChange = Boolean(
+      body.modelSwitch && body.model !== undefined,
+    );
+    const explicitEffortChange = Boolean(
+      body.effortSwitch ||
+        (body.modelSwitch &&
+          parsedReasoningEffort.reasoningEffort !== undefined),
+    );
     const model =
       body.model === undefined
         ? process.model
         : resolveSessionModel(body.model, providerName);
+    const savedGatewayConfig =
+      this.deps.sessionMetadataService?.getLlmGatewayConfig?.(sessionId);
+    const clearingPiGatewayConfig =
+      providerName === "pi" &&
+      !parsedGatewayConfig.llmGatewayConfig &&
+      Boolean(
+        explicitModelChange && model && model !== savedGatewayConfig?.model,
+      );
     const llmGatewayConfig =
       parsedGatewayConfig.llmGatewayConfig ??
-      this.deps.sessionMetadataService?.getLlmGatewayConfig?.(sessionId);
+      (clearingPiGatewayConfig ? undefined : savedGatewayConfig);
     const serviceTier = this.resolveCodexServiceTier(
       sessionId,
       providerName,
@@ -1833,6 +2193,67 @@ export class SessionCommandService {
         serviceTier,
       );
     }
+    const queueModelSettings = {
+      feishuMcpConfig: input.origin?.feishuMcpConfig,
+      codexEventAccountId: input.origin?.codexEventAccountId,
+      model,
+      ...(explicitModelChange ? { applyModelChange: true } : {}),
+      ...(explicitEffortChange ? { applyReasoningEffortChange: true } : {}),
+      thinking: queueThinking,
+      effort: queueEffort,
+      reasoningEffort:
+        parsedReasoningEffort.reasoningEffort !== undefined
+          ? normalizeReasoningEffortForProvider(
+              providerName,
+              parsedReasoningEffort.reasoningEffort,
+            )
+          : explicitModelChange
+            ? undefined
+            : process.requestedReasoningEffort,
+      serviceTier,
+      providerName,
+      codexMcpMode:
+        providerName === "codex"
+          ? (parsedCodexMcpMode.codexMcpMode ??
+            this.deps.sessionMetadataService?.getCodexMcpMode?.(sessionId))
+          : undefined,
+      codexModelProvider:
+        providerName === "codex"
+          ? this.deps.sessionMetadataService?.getCodexModelProvider?.(sessionId)
+          : undefined,
+      // A queued message can still restart the process (thinking/effort or
+      // Feishu MCP changes). That restart goes through the same resume path,
+      // so the pinned credentials have to travel with it.
+      ...this.threadCredentialSettings(sessionId, providerName),
+      llmGatewayConfig,
+      executor:
+        parsedBodyExecutor.executor ??
+        metadataExecutor.executor ??
+        process.executor ??
+        undefined,
+      permissions: body.permissions,
+    };
+
+    if (body.deferred) {
+      const hasDeferredModelOverride =
+        explicitModelChange || explicitEffortChange;
+      const deferred = await this.deps.runtimeController.deferMessage(
+        sessionId,
+        userMessage,
+        hasDeferredModelOverride ? queueModelSettings : undefined,
+      );
+      if (!deferred.queued) {
+        return commandFailure("No active process for session", 410);
+      }
+      if (clearingPiGatewayConfig) {
+        await this.deps.sessionMetadataService?.setLlmGatewayConfig(
+          sessionId,
+          undefined,
+        );
+      }
+      return commandSuccess({ queued: true, deferred: true });
+    }
+
     const result = await this.deps.runtimeController.queueMessage({
       sessionId,
       projectPath: process.projectPath,
@@ -1841,46 +2262,16 @@ export class SessionCommandService {
       requireImmediate: input.requireImmediate,
       allowSteer: input.allowSteer,
       interruptBeforeSend: body.interruptBeforeSend,
-      modelSettings: {
-        feishuMcpConfig: input.origin?.feishuMcpConfig,
-        codexEventAccountId: input.origin?.codexEventAccountId,
-        model,
-        thinking,
-        effort,
-        reasoningEffort:
-          parsedReasoningEffort.reasoningEffort !== undefined
-            ? normalizeReasoningEffortForProvider(
-                providerName,
-                parsedReasoningEffort.reasoningEffort,
-              )
-            : process.requestedReasoningEffort,
-        serviceTier,
-        providerName,
-        codexMcpMode:
-          providerName === "codex"
-            ? (parsedCodexMcpMode.codexMcpMode ??
-              this.deps.sessionMetadataService?.getCodexMcpMode?.(sessionId))
-            : undefined,
-        codexModelProvider:
-          providerName === "codex"
-            ? this.deps.sessionMetadataService?.getCodexModelProvider?.(
-                sessionId,
-              )
-            : undefined,
-        // A queued message can still restart the process (thinking/effort or
-        // Feishu MCP changes). That restart goes through the same resume path,
-        // so the pinned credentials have to travel with it.
-        ...this.threadCredentialSettings(sessionId, providerName),
-        llmGatewayConfig,
-        executor:
-          parsedBodyExecutor.executor ??
-          metadataExecutor.executor ??
-          process.executor ??
-          undefined,
-        permissions: body.permissions,
-      },
+      modelSettings: queueModelSettings,
     });
     if (!result.success) {
+      if (result.error === "session_busy") {
+        return commandFailure(
+          "Wait for the active turn to finish before switching models",
+          409,
+          { code: "session_busy" },
+        );
+      }
       if (
         result.error === "interrupt_send_failed" ||
         result.error === "interrupt_not_supported" ||
@@ -1904,7 +2295,17 @@ export class SessionCommandService {
       });
     }
 
-    await this.persistPermissionMode(sessionId, effectivePermissionMode);
+    if (clearingPiGatewayConfig) {
+      await this.deps.sessionMetadataService?.setLlmGatewayConfig(
+        sessionId,
+        undefined,
+      );
+    }
+
+    await this.persistPermissionMode(
+      sessionId,
+      result.process.permissionMode ?? effectivePermissionMode,
+    );
     this.recordGatewayContextWindowOverride({
       provider: providerName,
       model: llmGatewayConfig?.model ?? model,
@@ -2235,9 +2636,6 @@ export class SessionCommandService {
         code: "provider_retired",
       });
     }
-    if (isReadOnlyProvider(typeof provider === "string" ? provider : null)) {
-      return readOnlyProviderFailure();
-    }
     if (
       typeof provider === "string" &&
       !isProviderEnabled(provider, this.deps.enabledProviders)
@@ -2374,6 +2772,8 @@ export class SessionCommandService {
       };
     }
 
+    const providerSupportsThinkingToggle =
+      getProvider(provider)?.supportsThinkingToggle !== false;
     return {
       ok: true,
       executor: parsedExecutor.executor,
@@ -2385,8 +2785,8 @@ export class SessionCommandService {
       llmGatewayKeyId: parsedLlmGatewayKeyId.llmGatewayKeyId,
       modelSettings: {
         model,
-        thinking,
-        effort,
+        thinking: providerSupportsThinkingToggle ? thinking : undefined,
+        effort: providerSupportsThinkingToggle ? effort : undefined,
         reasoningEffort: normalizeReasoningEffortForProvider(
           provider,
           parsedReasoningEffort.reasoningEffort,
@@ -2404,15 +2804,74 @@ export class SessionCommandService {
     };
   }
 
+  /** Attachments are references; resolve them before any process sees one. */
+  private async resolveAttachments(
+    body: StartSessionBody,
+    origin: SessionCommandOrigin | undefined,
+  ): Promise<
+    | { ok: true; attachments: StoredUpload[] | undefined }
+    | { ok: false; result: SessionCommandResult<never> }
+  > {
+    if (origin?.serverAttachments) {
+      return { ok: true, attachments: origin.serverAttachments };
+    }
+    if (body.attachments === undefined) {
+      return { ok: true, attachments: undefined };
+    }
+    if (!Array.isArray(body.attachments)) {
+      return {
+        ok: false,
+        result: commandFailure("Attachments must be an array", 400),
+      };
+    }
+    try {
+      const attachments = await Promise.all(
+        body.attachments.map((attachment) =>
+          resolveManagedUpload(attachment ?? {}, this.deps.uploadsDir),
+        ),
+      );
+      return { ok: true, attachments };
+    } catch (error) {
+      if (error instanceof ManagedUploadResolutionError) {
+        return { ok: false, result: commandFailure(error.message, 400) };
+      }
+      throw error;
+    }
+  }
+
+  /** Feeds the uploads page; a failed record must not fail the send. */
+  private async recordAttachmentUse(
+    attachments: StoredUpload[] | undefined,
+    projectId: string,
+    sessionId: string,
+  ): Promise<void> {
+    if (!attachments?.length) return;
+    this.uploadCatalog ??= new UploadCatalog({
+      uploadsDir: this.deps.uploadsDir,
+    });
+    try {
+      await this.uploadCatalog.recordUse(
+        attachments.map((attachment) => attachment.ref),
+        { projectId, sessionId },
+      );
+    } catch (error) {
+      getLogger().warn(
+        { event: "upload_usage_record_failed", sessionId, err: error },
+        "Failed to record which session sent an upload",
+      );
+    }
+  }
+
   private toUserMessage(
     body: StartSessionBody,
+    attachments: StoredUpload[] | undefined,
     permissionMode: PermissionMode | undefined = body.mode,
   ): UserMessage {
     return {
       text: body.message,
       images: body.images,
       documents: body.documents,
-      attachments: body.attachments,
+      attachments,
       codexInputs: body.codexInputs?.map((input) => ({ ...input })),
       mode: permissionMode,
       tempId: body.tempId,
@@ -2442,6 +2901,7 @@ export class SessionCommandService {
       piSessionsDir: this.deps.piSessionsDir,
       piReaderFactory: this.deps.piReaderFactory,
       mcodeReaderFactory: this.deps.mcodeReaderFactory,
+      agyReaderFactory: this.deps.agyReaderFactory,
       dshReaderFactory: this.deps.dshReaderFactory,
       sessionMetadataService: this.deps.sessionMetadataService,
     };

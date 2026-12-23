@@ -87,6 +87,7 @@ import type {
   Session,
   SessionSummary,
 } from "../supervisor/types.js";
+import { annotateAgyReplyPhases } from "./agy-store.js";
 import { collectVisibleClaudeEntries } from "./claude-messages.js";
 import { codexEntryAnchor } from "./codex-entry-anchor.js";
 import { applyCodexRollbackMarkers } from "./codex-rollback.js";
@@ -479,6 +480,31 @@ export function normalizeSession(
           : messages,
       });
     }
+    case "agy": {
+      const precomputed = loaded.precomputedPiMessages;
+      const deferMedia =
+        options?.deferMedia ?? precomputed?.deferMedia ?? false;
+      const deferThinking =
+        options?.deferThinking ?? precomputed?.deferThinking ?? false;
+      const messages =
+        precomputed &&
+        precomputed.deferMedia === deferMedia &&
+        precomputed.deferThinking === deferThinking
+          ? precomputed.messages
+          : annotateAgyReplyPhases(
+              convertPiSession(data.session, {
+                deferMedia,
+                deferThinking,
+              }).messages,
+            );
+      return sanitizePublicNormalizedSession({
+        ...summary,
+        branchState: loaded.branchState,
+        messages: loaded.branchState
+          ? annotateBranchMessages(messages, loaded.branchState)
+          : messages,
+      });
+    }
     case "mcode":
     case "dsh": {
       const precomputed = loaded.precomputedPiMessages;
@@ -504,6 +530,16 @@ export function normalizeSession(
         messages: data.session.messages.map((message) => {
           if (message.role === "user") cursorTurnIndex += 1;
           const turnId = `cursor-turn-${cursorTurnIndex}`;
+          if (message.role === "notice") {
+            return {
+              type: "system",
+              subtype: "cursor_task",
+              uuid: message.id,
+              cursorTurnIndex,
+              turnId,
+              content: message.text,
+            };
+          }
           if (message.role === "compaction") {
             return {
               type: "system",
@@ -858,9 +894,7 @@ function finishPiDerivation(
   const stopReason = accumulator.lastAssistant?.stopReason;
   // Only these stop reasons hand control back to the user. `toolUse` (and the
   // non-final `pending`/`deferred`) mean the agent was still mid-turn, so a
-  // persisted session ending there was cut short rather than completed — it
-  // used to be reported as "completed" because any last assistant message
-  // counted as one.
+  // persisted session ending there stops mid-turn rather than completed.
   const settledStopReason =
     stopReason === "stop" || stopReason === "length" || stopReason === "error";
   // An `error` turn whose message is a cancellation was interrupted, not
@@ -869,19 +903,26 @@ function finishPiDerivation(
   const abortedAsError =
     stopReason === "error" &&
     isPiAbortErrorMessage(accumulator.lastAssistant?.errorMessage);
-  const lastTurnStatus =
+  const endsMidTurn =
     accumulator.lastConversationRole === "user" ||
-    accumulator.lastConversationRole === "toolResult"
-      ? ("interrupted" as const)
-      : stopReason === "error"
-        ? abortedAsError
-          ? ("interrupted" as const)
-          : ("failed" as const)
-        : !accumulator.lastAssistant
-          ? undefined
-          : settledStopReason
-            ? ("completed" as const)
-            : ("interrupted" as const);
+    accumulator.lastConversationRole === "toolResult";
+  // `interrupted` needs an explicit stop on record (`aborted`, or an abort
+  // logged as an error). A history that merely stops mid-turn is
+  // `incomplete`: the same shape is written while the agent is still working,
+  // so only the caller, which knows whether a process is live, may present it.
+  const lastTurnStatus = endsMidTurn
+    ? ("incomplete" as const)
+    : stopReason === "error"
+      ? abortedAsError
+        ? ("interrupted" as const)
+        : ("failed" as const)
+      : !accumulator.lastAssistant
+        ? undefined
+        : settledStopReason
+          ? ("completed" as const)
+          : stopReason === "aborted"
+            ? ("interrupted" as const)
+            : ("incomplete" as const);
 
   return {
     model: accumulator.model,
@@ -1219,11 +1260,16 @@ export function convertPiSession(
           );
         }
         const content = piToolResultContent(message);
+        const structuredDetails =
+          isRecord(message.details) && Array.isArray(message.details.questions)
+            ? message.details
+            : undefined;
         messages.push({
           uuid: entry.id,
           parentUuid: entry.parentId,
           type: "user",
           tool_use_id: message.toolCallId,
+          ...(structuredDetails ? { toolUseResult: structuredDetails } : {}),
           message: {
             role: "user",
             content: [
@@ -1232,6 +1278,11 @@ export function convertPiSession(
                 tool_use_id: message.toolCallId,
                 content,
                 ...(message.isError ? { is_error: true } : {}),
+                ...(typeof message.durationMs === "number" &&
+                Number.isFinite(message.durationMs) &&
+                message.durationMs >= 0
+                  ? { durationMs: message.durationMs }
+                  : {}),
               },
             ],
           },

@@ -3,7 +3,7 @@ import { createHarnessUpdateRoutes } from "../../src/routes/harness-updates.js";
 import { HarnessUpdateService } from "../../src/services/HarnessUpdateService.js";
 
 describe("harness update routes", () => {
-  function setup(enabledProviders?: string[], dshEnabled = false) {
+  function setup(enabledProviders?: string[]) {
     const service = new HarnessUpdateService();
     const getInfo = vi
       .spyOn(service, "getInfo")
@@ -14,21 +14,43 @@ describe("harness update routes", () => {
         updateAvailable: false,
       }));
     const check = vi.spyOn(service, "check").mockImplementation(getInfo);
+    const checkAll = vi
+      .spyOn(service, "checkAll")
+      .mockImplementation(async (ids) =>
+        Promise.all(ids.map((id) => getInfo(id))),
+      );
     const start = vi.spyOn(service, "start").mockReturnValue({
       id: "job-1",
       status: "running",
       startedAt: "2026-10-08",
       log: "",
     });
+    const startBatch = vi
+      .spyOn(service, "startBatch")
+      .mockImplementation(async (ids) => ({
+        started: [...ids],
+        jobs: Object.fromEntries(
+          ids.map((id, index) => [
+            id,
+            {
+              id: `job-${index + 1}`,
+              status: index === 0 ? "running" : "queued",
+              startedAt: "2026-10-08",
+              log: "",
+            },
+          ]),
+        ),
+      }));
     return {
       routes: createHarnessUpdateRoutes({
         service,
         enabledProviders,
-        dshEnabled,
       }),
       getInfo,
       check,
+      checkAll,
       start,
+      startBatch,
     };
   }
 
@@ -76,8 +98,8 @@ describe("harness update routes", () => {
     ).toBe(409);
   });
 
-  it("lists DSH as a Web integration independently of provider allowlists", async () => {
-    const { routes, check } = setup(["pi"], true);
+  it("lists DSH when included in provider allowlists", async () => {
+    const { routes, check } = setup(["pi", "dsh"]);
     const response = await routes.request("/");
     expect(
       (await response.json()).harnesses.map((item: { id: string }) => item.id),
@@ -87,7 +109,54 @@ describe("harness update routes", () => {
     ).toBe(200);
     expect(check).toHaveBeenCalledWith("dsh");
     expect(
-      (await setup().routes.request("/dsh/update", { method: "POST" })).status,
+      (await setup(["pi"]).routes.request("/dsh/update", { method: "POST" }))
+        .status,
     ).toBe(404);
+  });
+
+  it("supports cursor, mcode, agy, and batch check-all/update-all endpoints", async () => {
+    const { routes, checkAll, startBatch } = setup([
+      "codex",
+      "pi",
+      "cursor",
+      "mcode",
+      "agy",
+    ]);
+    const list = await routes.request("/");
+    expect(
+      (await list.json()).harnesses.map((item: { id: string }) => item.id),
+    ).toEqual(["codex", "pi", "cursor", "mcode", "agy"]);
+
+    const checkRes = await routes.request("/check-all", { method: "POST" });
+    expect(checkRes.status).toBe(200);
+    expect(checkAll).toHaveBeenCalledWith([
+      "codex",
+      "pi",
+      "cursor",
+      "mcode",
+      "agy",
+    ]);
+
+    const updateRes = await routes.request("/update-all", { method: "POST" });
+    expect(updateRes.status).toBe(202);
+    expect(startBatch).toHaveBeenCalledWith([
+      "codex",
+      "pi",
+      "cursor",
+      "mcode",
+      "agy",
+    ]);
+    expect((await updateRes.json()).started).toEqual([
+      "codex",
+      "pi",
+      "cursor",
+      "mcode",
+      "agy",
+    ]);
+
+    startBatch.mockResolvedValueOnce(null);
+    expect(
+      (await routes.request("/update-all", { method: "POST" })).status,
+    ).toBe(409);
   });
 });

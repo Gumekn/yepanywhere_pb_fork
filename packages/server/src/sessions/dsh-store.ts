@@ -473,7 +473,7 @@ export interface DshLogActivity {
  * the renderer, or straight to Yep renderer names otherwise. dsh tool inputs
  * already use Claude-style fields (`file_path`, `old_string`, ...).
  */
-function adaptToolCall(
+export function adaptToolCall(
   nativeName: string,
   rawArguments: unknown,
 ): { name: string; arguments: Record<string, unknown> } {

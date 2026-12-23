@@ -77,8 +77,45 @@ export interface SessionLoadResult {
 }
 
 type SessionConfiguration = Partial<
+  Pick<Session, "provider" | "model" | "serviceTier">
+> & {
+  /** Pass `null` to clear a prior model's reasoning effort when switching models. */
+  reasoningEffort?: string | null;
+};
+
+type NormalizedSessionConfiguration = Partial<
   Pick<Session, "provider" | "model" | "reasoningEffort" | "serviceTier">
 >;
+
+function normalizeSessionConfiguration(
+  configuration: SessionConfiguration,
+): NormalizedSessionConfiguration {
+  const normalized: NormalizedSessionConfiguration = {};
+  if (
+    typeof configuration.provider === "string" &&
+    configuration.provider.trim()
+  ) {
+    normalized.provider = configuration.provider;
+  }
+  if (typeof configuration.model === "string" && configuration.model.trim()) {
+    normalized.model = configuration.model;
+  }
+  if (configuration.reasoningEffort === null) {
+    normalized.reasoningEffort = undefined;
+  } else if (
+    typeof configuration.reasoningEffort === "string" &&
+    configuration.reasoningEffort.trim()
+  ) {
+    normalized.reasoningEffort = configuration.reasoningEffort;
+  }
+  if (
+    typeof configuration.serviceTier === "string" &&
+    configuration.serviceTier.trim()
+  ) {
+    normalized.serviceTier = configuration.serviceTier;
+  }
+  return normalized;
+}
 
 /** Options for useSessionMessages */
 export interface UseSessionMessagesOptions {
@@ -620,7 +657,7 @@ export function useLegacySessionMessages(
   const pendingSessionConfigurationRef = useRef<{
     projectId: string;
     sessionId: string;
-    configuration: SessionConfiguration;
+    configuration: NormalizedSessionConfiguration;
   } | null>(null);
 
   // Buffering: queue stream messages until initial load completes
@@ -815,11 +852,7 @@ export function useLegacySessionMessages(
 
   const updateSessionConfiguration = useCallback(
     (configuration: SessionConfiguration) => {
-      const supplied = Object.fromEntries(
-        Object.entries(configuration).filter(
-          ([, value]) => typeof value === "string" && value.trim().length > 0,
-        ),
-      ) as SessionConfiguration;
+      const supplied = normalizeSessionConfiguration(configuration);
       if (Object.keys(supplied).length === 0) return;
       const pending = pendingSessionConfigurationRef.current;
       const nextPending = {
@@ -1262,6 +1295,7 @@ export function useLegacySessionMessages(
       if (
         data.session.provider === "pi" ||
         data.session.provider === "mcode" ||
+        data.session.provider === "agy" ||
         data.session.provider === "dsh"
       ) {
         // Pi and MiniMax Code cannot correlate their persisted entry ids with live
@@ -1286,6 +1320,7 @@ export function useLegacySessionMessages(
       if (
         data.session.provider !== "pi" &&
         data.session.provider !== "mcode" &&
+        data.session.provider !== "agy" &&
         data.session.provider !== "dsh"
       ) {
         applySessionMetadata(data.session);

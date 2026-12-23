@@ -1,7 +1,9 @@
 /**
  * Authentication middleware for API routes.
  *
- * Validates session cookies and returns 401 for unauthenticated requests.
+ * Validates the session credential (HttpOnly cookie, or the bearer/query
+ * token used by clients that cannot keep the cookie) and returns 401 for
+ * unauthenticated requests.
  * Skips auth for /api/auth/* paths (login, setup, etc).
  *
  * Auth is only enforced when:
@@ -17,9 +19,12 @@
 
 import * as crypto from "node:crypto";
 import type { MiddlewareHandler } from "hono";
-import { getCookie } from "hono/cookie";
 import type { AuthService } from "../auth/AuthService.js";
-import { SESSION_COOKIE_NAME } from "../auth/routes.js";
+import {
+  getClientRateLimitKey,
+  getRequestSessionCredential,
+  setSessionCookie,
+} from "../auth/routes.js";
 import { WS_INTERNAL_AUTHENTICATED } from "./internal-auth.js";
 
 export interface AuthMiddlewareOptions {
@@ -33,6 +38,8 @@ export interface AuthMiddlewareOptions {
    * keeps the prefix, so path exemptions are matched after stripping it.
    */
   basePath?: string;
+  /** Whether to trust reverse-proxy forwarding headers when refreshing cookies. */
+  trustProxy?: boolean;
 }
 
 /**
@@ -91,6 +98,7 @@ export function createAuthMiddleware(
     authDisabled = false,
     desktopAuthToken,
     basePath,
+    trustProxy = false,
   } = options;
 
   return async (c, next) => {
@@ -167,15 +175,39 @@ export function createAuthMiddleware(
       );
     }
 
-    // Validate session cookie
-    const sessionId = getCookie(c, SESSION_COOKIE_NAME);
-    if (!sessionId) {
+    // Validate session credential: the HttpOnly cookie for browsers, or the
+    // bearer/query token for clients embedded in a cross-site frame (Android
+    // shell) that never receive the cookie. Extend the sliding window when due.
+    const credential = getRequestSessionCredential(c);
+    if (!credential) {
       return c.json({ error: "Authentication required" }, 401);
     }
+    const { sessionId } = credential;
 
-    const valid = await authService.validateSession(sessionId);
-    if (!valid) {
+    const validation =
+      typeof authService.validateSessionWithRefresh === "function"
+        ? await authService.validateSessionWithRefresh(sessionId, {
+            ip: getClientRateLimitKey(c, trustProxy),
+          })
+        : {
+            valid: await authService.validateSession(sessionId),
+            shouldRefreshCookie: false,
+          };
+
+    if (!validation.valid) {
       return c.json({ error: "Session expired" }, 401);
+    }
+
+    if (
+      credential.source === "cookie" &&
+      validation.shouldRefreshCookie &&
+      validation.cookieMaxAgeSec
+    ) {
+      setSessionCookie(c, sessionId, {
+        basePath,
+        trustProxy,
+        maxAgeSec: validation.cookieMaxAgeSec,
+      });
     }
 
     // Mark request as authenticated (for downstream handlers if needed)

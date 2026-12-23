@@ -241,6 +241,78 @@ describe("HttpRuntimeController", () => {
     );
   });
 
+  it("fails a control request when the runtime stops answering", async () => {
+    const hangingFetch: RuntimeFetch = (_input, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () =>
+          reject(init.signal?.reason),
+        );
+      });
+    const controller = new HttpRuntimeController({
+      baseUrl: "http://runtime.test",
+      token: "runtime-test-token",
+      fetch: hangingFetch,
+      requestTimeoutMs: 20,
+      slowRequestTimeoutMs: 40,
+    });
+    await expect(controller.getStatus()).rejects.toThrow(
+      "Agent runtime did not answer GET /status within 20ms",
+    );
+    await expect(
+      controller.warmCursorAuth({ cwd: "/tmp/test", model: "auto" }),
+    ).rejects.toThrow(
+      "Agent runtime did not answer POST /cursor/warm within 40ms",
+    );
+  });
+
+  it("keeps heartbeating model-bound requests alive past the request timeout", async () => {
+    const encoder = new TextEncoder();
+    const controller = new HttpRuntimeController({
+      baseUrl: "http://runtime.test",
+      token: "runtime-test-token",
+      fetch: async () => {
+        const body = new ReadableStream<Uint8Array>({
+          async start(stream) {
+            stream.enqueue(encoder.encode(": accepted\n\n"));
+            for (let beat = 0; beat < 4; beat++) {
+              await new Promise((resolve) => setTimeout(resolve, 20));
+              stream.enqueue(encoder.encode(": heartbeat\n\n"));
+            }
+            stream.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify({ status: 200, body: { success: true } })}\n\n`,
+              ),
+            );
+            stream.close();
+          },
+        });
+        return new Response(body, {
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+      requestTimeoutMs: 20,
+      slowRequestTimeoutMs: 20,
+      streamIdleTimeoutMs: 50,
+    });
+    await expect(controller.compact("process-1")).resolves.toEqual({
+      success: true,
+    });
+  });
+
+  it("fails a model-bound request once the runtime stops heartbeating", async () => {
+    const controller = new HttpRuntimeController({
+      baseUrl: "http://runtime.test",
+      token: "runtime-test-token",
+      fetch: async () =>
+        new Response(new ReadableStream<Uint8Array>(), {
+          headers: { "content-type": "text/event-stream" },
+        }),
+      requestTimeoutMs: 20,
+      streamIdleTimeoutMs: 50,
+    });
+    await expect(controller.compact("process-1")).rejects.toThrow(/silent/);
+  });
+
   it("round-trips exact provider approval decisions across the runtime boundary", async () => {
     const respondToInput = vi.fn(async () => ({ accepted: true }));
     const app = createRuntimeControlApp({
@@ -368,7 +440,10 @@ describe("HttpRuntimeController", () => {
       cwd: "/tmp/cursor-prepare",
       model: "auto",
     });
-    await controller.warmCursorAuth("auto");
+    await controller.warmCursorAuth({
+      cwd: "/tmp/cursor-prepare",
+      model: "auto",
+    });
 
     expect(prepareCursorSession).toHaveBeenCalledWith({
       cwd: "/tmp/cursor-prepare",
@@ -379,7 +454,10 @@ describe("HttpRuntimeController", () => {
       cwd: "/tmp/cursor-prepare",
       model: "auto",
     });
-    expect(warmCursorAuth).toHaveBeenCalledWith("auto");
+    expect(warmCursorAuth).toHaveBeenCalledWith({
+      cwd: "/tmp/cursor-prepare",
+      model: "auto",
+    });
   });
 
   it("round-trips immediate admission without entering the external runtime queue", async () => {
@@ -539,6 +617,31 @@ describe("HttpRuntimeController", () => {
         (event) => event.processId,
       ),
     ).toEqual(["new"]);
+  });
+
+  it("carries the replay type filter across the HTTP runtime boundary", async () => {
+    const eventsDir = path.join(tmpdir(), `http-runtime-types-${randomUUID()}`);
+    eventDirs.push(eventsDir);
+    const eventStore = new RuntimeEventStore({ eventsDir });
+    await eventStore.append({
+      processId: "busy",
+      sessionId: "session",
+      type: "message",
+      data: { uuid: "m" },
+    });
+    await eventStore.append({
+      processId: "remap",
+      sessionId: "temp",
+      type: "session-id-changed",
+      data: { oldSessionId: "temp", newSessionId: "session" },
+    });
+    const { controller } = createHarness({ eventStore });
+    expect(
+      (await controller.replay({ types: ["session-id-changed"] })).map(
+        (event) => [event.processId, event.type],
+      ),
+    ).toEqual([["remap", "session-id-changed"]]);
+    await expect(controller.replay({})).rejects.toThrow();
   });
 
   it("matches embedded bounded replay for an offline result, error and completion", async () => {

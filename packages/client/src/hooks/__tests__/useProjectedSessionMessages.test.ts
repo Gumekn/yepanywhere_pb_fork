@@ -2,6 +2,7 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { SessionDisplaySnapshot } from "@yep-anywhere/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connectionManager } from "../../lib/connection";
+import { DisplaySchemaMismatchError } from "../../lib/displaySchemaMismatch";
 import {
   resetSessionPrefetchForTests,
   startSessionPrefetch,
@@ -259,6 +260,29 @@ describe("projected session messages", () => {
     expect(api.getSessionDisplayView).toHaveBeenCalledTimes(1);
   });
 
+  it("reports a display payload newer than the client schema as a mismatch", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const drifted = snapshot();
+    const question = drifted.nodes[0] as Extract<
+      (typeof drifted.nodes)[number],
+      { type: "question" }
+    >;
+    api.getSessionDisplayView.mockResolvedValue({
+      ...drifted,
+      nodes: [
+        { ...question, question: { ...question.question, futureField: 1 } },
+      ],
+    });
+    const onLoadError = vi.fn();
+    renderHook(() => useProjectedSessionMessages({ ...options, onLoadError }));
+    await waitFor(() => expect(onLoadError).toHaveBeenCalled());
+    const error = onLoadError.mock.calls[0]?.[0];
+    expect(error).toBeInstanceOf(DisplaySchemaMismatchError);
+    expect((error as DisplaySchemaMismatchError).detail).toBe(
+      "nodes.*.question: unrecognized_keys (futureField)",
+    );
+  });
+
   it("cancels a scheduled retry after switching sessions", async () => {
     vi.useFakeTimers();
     try {
@@ -482,6 +506,51 @@ describe("projected session messages", () => {
     });
     expect(api.getSessionDisplayView).toHaveBeenCalledTimes(2);
   });
+
+  it("keeps the refreshed Swarm card in the turn that owns its position across pages", async () => {
+    const latest = snapshot(4);
+    const swarm = (turnId: string, version: number) => ({
+      type: "segment" as const,
+      id: "swarm",
+      turnId,
+      segment: {
+        type: "swarm" as const,
+        id: "swarm",
+        title: `Board ${version}`,
+        version,
+      },
+    });
+    api.getSessionDisplayView.mockResolvedValue({
+      ...latest,
+      olderCursor: "older",
+      nodes: [...latest.nodes, swarm("turn:t1", 2)],
+    });
+    const { result } = renderHook(() => useProjectedSessionMessages(options));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    api.getSessionDisplayView.mockResolvedValue({
+      ...snapshot(1),
+      nodes: [
+        {
+          type: "question",
+          id: "old",
+          turnId: "turn:old",
+          question: { messageId: "old", content: "Earlier" },
+        },
+        swarm("turn:old", 1),
+      ],
+    });
+    await act(async () => {
+      await result.current.loadOlderMessages();
+    });
+    const turns = result.current.displayPage?.turns;
+    expect(turns?.map((turn) => turn.question?.messageId)).toEqual([
+      "old",
+      "u1",
+    ]);
+    expect(turns?.[0]?.segments).toEqual([
+      expect.objectContaining({ type: "swarm", title: "Board 2" }),
+    ]);
+  });
 });
 
 describe("projected session messages with a connected socket", () => {
@@ -561,6 +630,78 @@ describe("projected session messages with a connected socket", () => {
       await vi.runOnlyPendingTimersAsync();
     });
     expect(api.getSessionDisplayView).toHaveBeenCalledTimes(1);
+  });
+
+  it("replaces a stale cached snapshot when HTTP returns a newer server epoch", async () => {
+    vi.useFakeTimers();
+    // Seed the module cache with an earlier visit's epoch.
+    const first = renderHook(() => useProjectedSessionMessages(options));
+    act(() =>
+      first.result.current.handleDisplayEvent("display-snapshot", snapshot(5)),
+    );
+    first.unmount();
+    vi.mocked(api.getSessionDisplayView).mockClear();
+
+    const freshSnapshot: SessionDisplaySnapshot = {
+      ...snapshot(0),
+      view: { ...snapshot().view, epoch: "e2" },
+      nodes: [
+        ...snapshot().nodes,
+        {
+          type: "question",
+          id: "q2",
+          turnId: "turn:t2",
+          question: { messageId: "u2", content: "Later prompt" },
+        },
+      ],
+      activity: { state: "completed", tools: [], runningCount: 0 },
+    };
+    api.getSessionDisplayView.mockResolvedValue(freshSnapshot);
+
+    const { result } = renderHook(() => useProjectedSessionMessages(options));
+    // Shows the cached view immediately while waiting for WS.
+    expect(result.current.displayKnownView).toEqual({ epoch: "e1", seq: 5 });
+
+    // WS is slow or silent past the grace window; HTTP fallback returns e2.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(WS_SNAPSHOT_GRACE_MS);
+    });
+    expect(api.getSessionDisplayView).toHaveBeenCalledTimes(1);
+    expect(result.current.displayKnownView).toEqual({ epoch: "e2", seq: 0 });
+    expect(result.current.displayQuestions).toHaveLength(2);
+    expect(result.current.displayActivity?.state).toBe("completed");
+  });
+
+  it("retries a transient 409 conflict even when a stale cached snapshot is displayed", async () => {
+    vi.useFakeTimers();
+    const first = renderHook(() => useProjectedSessionMessages(options));
+    act(() =>
+      first.result.current.handleDisplayEvent("display-snapshot", snapshot(5)),
+    );
+    first.unmount();
+    vi.mocked(api.getSessionDisplayView).mockClear();
+
+    const freshSnapshot: SessionDisplaySnapshot = {
+      ...snapshot(1),
+      view: { ...snapshot().view, epoch: "e2" },
+      activity: { state: "completed", tools: [], runningCount: 0 },
+    };
+    api.getSessionDisplayView
+      .mockRejectedValueOnce(
+        Object.assign(new Error("Display changed"), {
+          status: 409,
+          code: "SESSION_DISPLAY_CHANGED",
+        }),
+      )
+      .mockResolvedValueOnce(freshSnapshot);
+
+    const { result } = renderHook(() => useProjectedSessionMessages(options));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(WS_SNAPSHOT_GRACE_MS + 300);
+    });
+    expect(api.getSessionDisplayView).toHaveBeenCalledTimes(2);
+    expect(result.current.displayKnownView).toEqual({ epoch: "e2", seq: 1 });
+    expect(result.current.displayActivity?.state).toBe("completed");
   });
 });
 

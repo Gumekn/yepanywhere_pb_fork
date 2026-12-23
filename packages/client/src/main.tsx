@@ -22,6 +22,7 @@ import { NavigationLayout } from "./layouts";
 import { startSessionPrefetch } from "./lib/sessionPrefetch";
 import { matchShareRoute } from "./lib/sessionShareLinks";
 import { armSplashSafety } from "./lib/splash";
+import "katex/dist/katex.min.css";
 import "./styles/index.css";
 
 const ActivityPage = lazy(() =>
@@ -41,6 +42,11 @@ const ArchivePage = lazy(() =>
 );
 const FilePage = lazy(() =>
   import("./pages/FilePage").then((module) => ({ default: module.FilePage })),
+);
+const UploadsPage = lazy(() =>
+  import("./pages/UploadsPage").then((module) => ({
+    default: module.UploadsPage,
+  })),
 );
 const GlobalSessionsPage = lazy(() =>
   import("./pages/GlobalSessionsPage").then((module) => ({
@@ -91,9 +97,6 @@ const TerminalPage = lazy(() =>
   import("./pages/TerminalPage").then((module) => ({
     default: module.TerminalPage,
   })),
-);
-const DshPage = lazy(() =>
-  import("./pages/DshPage").then((module) => ({ default: module.DshPage })),
 );
 const CurlPage = lazy(() =>
   import("./pages/CurlPage").then((module) => ({ default: module.CurlPage })),
@@ -178,6 +181,7 @@ const appRoot = (
                   <Route path="/projects" element={<ProjectsPage />} />
                   <Route path="/sessions" element={<GlobalSessionsPage />} />
                   <Route path="/archive" element={<ArchivePage />} />
+                  <Route path="/uploads" element={<UploadsPage />} />
                   <Route path="/search" element={<SearchPage />} />
                   <Route path="/reports" element={<ReportsPage />} />
                   <Route path="/curl" element={<CurlPage />} />
@@ -205,7 +209,6 @@ const appRoot = (
                     element={<LegacyDeviceRedirect />}
                   />
                   <Route path="/terminal" element={<TerminalPage />} />
-                  <Route path="/dsh" element={<DshPage />} />
                   <Route
                     path="/terminal/:terminalId"
                     element={<TerminalPage />}

@@ -20,6 +20,7 @@
 - 如果验证必须依赖浏览器自动化或重启/停止服务，先说明原因并等待确认。优先采用不干扰现有状态的检查方式。
 - 使用 `imagegen` 生成图片时，最终交付文件默认放到 `~/Downloads/`。如果项目代码需要引用该资产，可以额外复制一份到仓库内。
 - 工作树经常是 dirty 状态。只编辑当前任务需要的文件，不要回滚无关改动。
+- 排查时读取 provider 拥有的 SQLite 数据（如 `~/.cursor/acp-sessions/*/store.db`、`~/.minimax`、`~/.gemini/antigravity-cli`）必须只读打开：`sqlite3 -readonly <db>` 或 `sqlite3 'file:<db>?mode=ro'`，Node 侧用 `{ readOnly: true }`。普通 `sqlite3 <db>` 即使只执行 `select`，关闭时也会做 WAL checkpoint 改写 `store.db`/`-wal` 的 mtime；Yep 用这些 mtime 作为会话 `updatedAt`，会让大量旧会话突然排到列表顶部。也不要对这些文件 `touch`、`cp -p` 回写或批量遍历写入。
 
 ## 项目上下文
 
@@ -29,7 +30,7 @@ Yep Anywhere 是一个面向移动端优先的 coding agent 监督器。核心�
 - Hono 服务端管理 provider 进程，并暴露 REST/WebSocket API。
 - React 客户端通过 WebSocket 流式展示 session 状态。
 - session 数据以 provider JSONL/session 文件持久化，并在展示前做 normalize。
-- 支持多个 provider：Claude Code、Codex、Gemini、Pi、MiniMax Code、DeepSeek Harness（只读）以及相关 bridge 模式。ZCode 与 Kimi provider 已移除，旧数据中的 `zcode`、`kimi` 按 retired provider 处理。
+- 支持多个 provider：Claude Code、Codex、Gemini（旧 Gemini CLI）、Antigravity CLI（`agy`）、Pi、MiniMax Code、DeepSeek Harness（`dsh`）以及相关 bridge 模式。ZCode 与 Kimi provider 已移除，旧数据中的 `zcode`、`kimi` 按 retired provider 处理。
 
 从过去的 Codex session 看，本仓库高频工作主要集中在：
 - Codex bridge / remote app-server 行为（`4510`、`cf`、MCP profiles）。
@@ -44,7 +45,9 @@ Yep Anywhere 是一个面向移动端优先的 coding agent 监督器。核心�
 
 涉及 MiniMax Code（`mcode` provider、`mcode acp`、`~/.minimax` 会话目录/transcript、App 会话接管）改动时，协议事实以本机真实 CLI（`mcode`，npm 包 `@minimax/code`）和 `references/minimax/` 为准；ACP 服务端行为看 `references/minimax/pretty/run-acp-command.js`，存储/权限看 `references/minimax/app/mavis/`。CLI 与桌面 App 共用 `~/.minimax`，Yep 只读其数据库与 transcript，不要写入。实现入口：`packages/server/src/sdk/providers/mcode*.ts`、`packages/server/src/sessions/mcode-*.ts`、`packages/server/src/projects/mcode-scanner.ts`。真实联调脚本 `scripts/smoke-mcode-provider.ts` 会发起模型请求，需用户授权。说明见 `docs/project/mcode.md`。
 
-涉及 DeepSeek Harness（`dsh`）时：Yep 有两部分集成，一是内嵌 `dsh web` 页面（`packages/server/src/dsh/`、`packages/client/src/pages/DshPage.tsx`），二是只读 provider `dsh`，只解析 `~/.dsh/sessions` 下的 zstd 帧日志，不启动、不续接、不写入（`packages/server/src/sessions/dsh-*.ts`、`packages/server/src/projects/dsh-scanner.ts`）。存储格式、事件和 Web 行为以 `references/dsh/`（`deepseek-harness` 源码，按本机 dsh 版本对应的 tag 拉取）为准，不要凭印象实现。说明见 `docs/project/dsh-web.md`。
+涉及 Antigravity CLI（`agy` provider、`agy acp`、`~/.gemini/antigravity-cli` 会话目录与 transcript）改动时，`agy` 是闭源二进制，协议事实以本机真实 CLI 和 `references/antigravity/`（README、`probe/` 实测 trace、`community/` 第三方实现）为准，不要凭印象实现。Yep 只读其数据库与 transcript，不要写入。实现入口：`packages/server/src/sdk/providers/agy*.ts`、`packages/server/src/sessions/agy-*.ts`、`packages/server/src/projects/agy-scanner.ts`、`packages/server/src/side-conversations/agy*.ts`（旁路对话）。真实联调脚本 `scripts/smoke-agy-provider.ts`、`scripts/smoke-agy-side-conversation.ts` 会发起模型请求，需用户授权。说明见 `docs/project/antigravity.md`。
+
+涉及 DeepSeek Harness（`dsh`）时：Yep 通过 `dsh --profile sdk --patch` 挂载 `packages/server/resources/dsh-yep-bridge.mjs` 将 `dsh` 作为全功能原生 provider 接入（支持流式输出、steer、中断、审批、结构化提问与计划审查、动态模型/推理强度/权限与计划模式、压缩、目标、斜杠命令及编辑分支），同时继续由 `packages/server/src/sessions/dsh-*.ts` 与 `packages/server/src/projects/dsh-scanner.ts` 只读解析 `~/.dsh/sessions` 下的 zstd 帧日志。早期的内嵌 `dsh web` 代理页面与只读模式限制已移除。实现入口：`packages/server/resources/dsh-yep-bridge.mjs`、`packages/server/src/sdk/providers/dsh*.ts`、`packages/server/src/sessions/dsh-*.ts`。协议事实以本机安装的 `@deepseek-ai/dsh` 源码为准，不要凭印象实现。说明见 `docs/project/dsh-web.md`。
 
 设备桥接与 Android／ChromeOS 远程串流功能已移除；手机客户端、浏览器设备管理和通知仍保留。只有用户要求，或任务直接涉及 mobile-shell 行为时，才使用 adb、emulator 或 APK 安装流程。
 
@@ -70,7 +73,7 @@ PORT=4000 YEP_ANYWHERE_PROFILE=dev pnpm dev
 - `YEP_ANYWHERE_PROFILE`：创建 `~/.yep-anywhere-{profile}/`。
 - `YEP_ANYWHERE_DATA_DIR`：显式覆盖数据目录。
 - `CLAUDE_CONFIG_DIR`：Claude Code 配置/session 根目录，默认 `~/.claude`。
-- `ENABLED_PROVIDERS`：逗号分隔的 provider allowlist。有效值包括 `claude`、`claude-ollama`、`codex`、`codex-oss`、`gemini`、`gemini-acp`、`pi`、`mcode`、`dsh`（只读）。
+- `ENABLED_PROVIDERS`：逗号分隔的 provider allowlist。有效值包括 `claude`、`claude-ollama`、`codex`、`codex-oss`、`gemini`、`gemini-acp`、`agy`、`pi`、`mcode`、`dsh`。
 - `VOICE_INPUT=false`：在服务端禁用语音输入按钮。
 - `YEP_RUNTIME_EXTERNAL=true`：部署时把 agent runtime 拆成独立进程（见下面的热叠加章节）。
 - `YEP_RUNTIME_MODE`：`embedded`（默认）或 `external`，运行时形态。

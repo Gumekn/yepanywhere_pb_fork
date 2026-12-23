@@ -10,6 +10,19 @@ import { Hono } from "hono";
 import { canonicalizeProjectPath, decodeProjectId } from "../projects/paths.js";
 import { getCursorRuntimeAvailability } from "../runtime/cursor-availability.js";
 import type { RuntimeController } from "../runtime/types.js";
+import {
+  type AgyLoginService,
+  getAgyLoginService,
+} from "../sdk/providers/agy-login.js";
+import { closeAgyLanguageServerPool } from "../sdk/providers/agy-ls-pool.js";
+import {
+  closeAllAgyWarmClients,
+  warmAgyClient,
+} from "../sdk/providers/agy-prepare.js";
+import {
+  type AgyUsageService,
+  getAgyUsageService,
+} from "../sdk/providers/agy-usage.js";
 import type { ClaudeUsageResponse } from "../sdk/providers/claude-control.js";
 import { getCodexModelSourceRegistry } from "../sdk/providers/codex-model-sources.js";
 import { cursorAccountService } from "../sdk/providers/cursor-account.js";
@@ -20,6 +33,10 @@ import {
 } from "../sdk/providers/cursor-prepare.js";
 import { claudeProvider, getAllProviders } from "../sdk/providers/index.js";
 import {
+  type PiGoogleUltraLoginService,
+  getPiGoogleUltraLoginService,
+} from "../sdk/providers/pi-login.js";
+import {
   isProviderEnabled,
   isRetiredProviderName,
   retiredProviderMessage,
@@ -29,6 +46,13 @@ import type { ModelInfoService } from "../services/ModelInfoService.js";
 
 interface ProviderRouteDeps {
   runtimeController?: RuntimeController;
+  /** Test seam for Antigravity sign-in. */
+  agyLogin?: AgyLoginService;
+  /** Test seam for Pi Google AI Ultra sign-in. */
+  piGoogleUltraLogin?: PiGoogleUltraLoginService;
+  /** Test seam for Antigravity quota (embedded LS RPC / `agy -p /usage`). */
+  agyUsage?: Pick<AgyUsageService, "getUsage"> &
+    Partial<Pick<AgyUsageService, "invalidate">>;
   getCursorAccount?: (options: {
     fresh?: boolean;
   }) => Promise<CursorAccountResponse>;
@@ -97,6 +121,156 @@ export function createProvidersRoutes(deps: ProviderRouteDeps = {}): Hono {
     return c.json(await getAccount({ fresh: c.req.query("fresh") === "1" }));
   });
 
+  // Antigravity CLI sign-in on the Yep host (`agy acp --login`): the client
+  // opens the Google URL, then posts back the code or landing URL.
+  const agyLogin = () => deps.agyLogin ?? getAgyLoginService();
+  const agyDisabled = () => !isProviderEnabled("agy", deps.enabledProviders);
+
+  routes.get("/agy/account", async (c) => {
+    if (agyDisabled()) return c.json({ error: "Provider not found" }, 404);
+    const service = await agyLogin();
+    return c.json(
+      await service.getAccount({ fresh: c.req.query("fresh") === "1" }),
+    );
+  });
+
+  // GET /api/providers/agy/usage - per-group quota and AI credits from
+  // agy's read-only `/usage` and `/credits` print-mode answers.
+  routes.get("/agy/usage", async (c) => {
+    if (agyDisabled()) return c.json({ error: "Provider not found" }, 404);
+    const service = deps.agyUsage ?? getAgyUsageService();
+    return c.json(
+      await service.getUsage({ fresh: c.req.query("fresh") === "1" }),
+    );
+  });
+
+  routes.post("/agy/login", async (c) => {
+    if (agyDisabled()) return c.json({ error: "Provider not found" }, 404);
+    try {
+      const login = await (await agyLogin()).startLogin();
+      return c.json({ login, error: null });
+    } catch (error) {
+      return c.json({ login: null, error: errorText(error) }, 400);
+    }
+  });
+
+  routes.get("/agy/login", async (c) => {
+    if (agyDisabled()) return c.json({ error: "Provider not found" }, 404);
+    return c.json({ login: (await agyLogin()).getLoginState() });
+  });
+
+  const closeAgyWarm = async () => {
+    const usageService = deps.agyUsage ?? getAgyUsageService();
+    await Promise.all([
+      deps.runtimeController?.mode === "external"
+        ? deps.runtimeController.closeAgyWarm?.().catch(() => undefined)
+        : closeAllAgyWarmClients().catch(() => undefined),
+      usageService.invalidate?.().catch(() => undefined),
+      closeAgyLanguageServerPool().catch(() => undefined),
+    ]);
+  };
+
+  routes.post("/agy/login/code", async (c) => {
+    if (agyDisabled()) return c.json({ error: "Provider not found" }, 404);
+    const body = await readJsonObject(c);
+    try {
+      const login = await (await agyLogin()).submitCode(body.code);
+      if (login.status === "completed") await closeAgyWarm();
+      return c.json({ login, error: null });
+    } catch (error) {
+      return c.json({ login: null, error: errorText(error) }, 400);
+    }
+  });
+
+  routes.delete("/agy/login", async (c) => {
+    if (agyDisabled()) return c.json({ error: "Provider not found" }, 404);
+    (await agyLogin()).cancelLogin();
+    return c.json({ ok: true });
+  });
+
+  routes.post("/agy/logout", async (c) => {
+    if (agyDisabled()) return c.json({ error: "Provider not found" }, 404);
+    try {
+      await (await agyLogin()).logout();
+      await closeAgyWarm();
+      return c.json({ ok: true });
+    } catch (error) {
+      return c.json({ error: errorText(error) }, 400);
+    }
+  });
+
+  // Pi Google AI Ultra sign-in (`pi auth login google-ai-ultra`). The child
+  // is official Pi; Yep only relays the URL and an optional callback paste.
+  const piUltraLogin = () =>
+    deps.piGoogleUltraLogin ?? getPiGoogleUltraLoginService();
+  const piDisabled = () => !isProviderEnabled("pi", deps.enabledProviders);
+
+  routes.get("/pi/google-ultra/account", async (c) => {
+    if (piDisabled()) return c.json({ error: "Provider not found" }, 404);
+    return c.json(
+      await piUltraLogin().getAccount({
+        fresh: c.req.query("fresh") === "1",
+      }),
+    );
+  });
+
+  routes.post("/pi/google-ultra/login", async (c) => {
+    if (piDisabled()) return c.json({ error: "Provider not found" }, 404);
+    try {
+      const login = await piUltraLogin().startLogin();
+      return c.json({ login, error: null });
+    } catch (error) {
+      return c.json({ login: null, error: errorText(error) }, 400);
+    }
+  });
+
+  routes.get("/pi/google-ultra/login", (c) => {
+    if (piDisabled()) return c.json({ error: "Provider not found" }, 404);
+    return c.json({ login: piUltraLogin().getLoginState() });
+  });
+
+  routes.post("/pi/google-ultra/login/callback", async (c) => {
+    if (piDisabled()) return c.json({ error: "Provider not found" }, 404);
+    const body = await readJsonObject(c);
+    try {
+      const login = await piUltraLogin().submitCallback(
+        body.callback ?? body.code,
+      );
+      return c.json({ login, error: null });
+    } catch (error) {
+      return c.json({ login: null, error: errorText(error) }, 400);
+    }
+  });
+
+  routes.delete("/pi/google-ultra/login", (c) => {
+    if (piDisabled()) return c.json({ error: "Provider not found" }, 404);
+    piUltraLogin().cancelLogin();
+    return c.json({ ok: true });
+  });
+
+  routes.post("/pi/google-ultra/logout", async (c) => {
+    if (piDisabled()) return c.json({ error: "Provider not found" }, 404);
+    try {
+      await piUltraLogin().logout();
+      return c.json({ ok: true });
+    } catch (error) {
+      return c.json({ error: errorText(error) }, 400);
+    }
+  });
+
+  routes.post("/agy/warm", async (c) => {
+    if (agyDisabled()) return c.json({ error: "Provider not found" }, 404);
+    const body = await readJsonObject(c);
+    const cwd = cursorPrepareCwd(body);
+    if (!cwd) return c.json({ ok: true });
+    if (deps.runtimeController?.mode === "external") {
+      void deps.runtimeController.warmAgy?.({ cwd }).catch(() => undefined);
+    } else {
+      void warmAgyClient({ cwd }).catch(() => undefined);
+    }
+    return c.json({ ok: true });
+  });
+
   routes.post("/cursor/prepare", async (c) => {
     if (!isProviderEnabled("cursor", deps.enabledProviders))
       return c.json({ error: "Provider not found" }, 404);
@@ -140,11 +314,13 @@ export function createProvidersRoutes(deps: ProviderRouteDeps = {}): Hono {
     if (!isProviderEnabled("cursor", deps.enabledProviders))
       return c.json({ error: "Provider not found" }, 404);
     const body = await readJsonObject(c);
-    const model = stringField(body, "model");
+    const cwd = cursorPrepareCwd(body);
+    if (!cwd) return c.json({ ok: true });
+    const input = { cwd, model: stringField(body, "model") };
     if (deps.runtimeController?.mode === "external") {
-      void deps.runtimeController.warmCursorAuth(model).catch(() => undefined);
+      void deps.runtimeController.warmCursorAuth(input).catch(() => undefined);
     } else {
-      void warmCursorAuth(model).catch(() => undefined);
+      void warmCursorAuth(input).catch(() => undefined);
     }
     return c.json({ ok: true });
   });
@@ -254,4 +430,8 @@ function cursorPrepareCwd(body: Record<string, unknown>): string | null {
     return canonicalizeProjectPath(body.cwd);
   }
   return null;
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

@@ -26,7 +26,6 @@ import { getCodexHistoryClient } from "./codex-history/CodexHistoryClient.js";
 import { CodexSessionCatalog } from "./codex-history/CodexSessionCatalog.js";
 import type { SessionTitleGenerationConfig } from "./config.js";
 import { SessionDisplayService } from "./display/SessionDisplayService.js";
-import type { DshWebService } from "./dsh/web-service.js";
 import type { FrontendProxy } from "./frontend/index.js";
 import type {
   SessionContentIndexService,
@@ -49,6 +48,7 @@ import {
   requireCustomHeader,
 } from "./middleware/security.js";
 import type { NotificationService } from "./notifications/index.js";
+import { AgySessionScanner } from "./projects/agy-scanner.js";
 import {
   CODEX_SESSIONS_DIR,
   CodexSessionScanner,
@@ -125,6 +125,7 @@ import { createVersionRoutes } from "./routes/version.js";
 import { EmbeddedRuntimeController } from "./runtime/EmbeddedRuntimeController.js";
 import { RuntimeEventStore } from "./runtime/RuntimeEventStore.js";
 import type { RuntimeController } from "./runtime/types.js";
+import { agySpawnEnv } from "./sdk/providers/agy.js";
 import {
   configureClaudeRemoteExecutors,
   configureClaudeSessionFileObserver,
@@ -144,6 +145,11 @@ import { SessionTitleService } from "./services/SessionTitleService.js";
 import type { SharingService } from "./services/SharingService.js";
 import { SessionShareService } from "./session-shares/SessionShareService.js";
 import { createInProcessSessionPayloadLoader } from "./session-shares/session-payload-loader.js";
+import {
+  type AgyForkLineage,
+  AgySessionReader,
+} from "./sessions/agy-reader.js";
+import { AGY_BRAIN_DIR, AGY_DATA_DIR } from "./sessions/agy-store.js";
 import { CodexSessionReader } from "./sessions/codex-reader.js";
 import { resolveExistingCodexRolloutPath } from "./sessions/codex-rollout-file.js";
 import {
@@ -222,6 +228,8 @@ export interface AppOptions {
   authService?: AuthService;
   /** Whether auth is disabled by env var (--auth-disable). Bypasses all auth. */
   authDisabled?: boolean;
+  /** Whether to trust reverse-proxy forwarding headers (X-Forwarded-Proto, X-Real-IP). */
+  trustProxy?: boolean;
   /** Desktop auth token for Tauri app. Requests with matching X-Desktop-Token header bypass auth. */
   desktopAuthToken?: string;
   /** Server host (for server-info endpoint) */
@@ -232,7 +240,6 @@ export interface AppOptions {
   installId?: string;
   /** Data directory for persistent state (for onboarding state) */
   dataDir?: string;
-  dshWebService?: DshWebService;
   /** NetworkBindingService for runtime binding configuration */
   networkBindingService?: NetworkBindingService;
   /**
@@ -394,9 +401,12 @@ function emitArchiveFileChange(
 }
 
 export function shouldSkipAutoArchiveForPinnedSession(
-  session: Pick<SessionSummary, "isStarred">,
+  session: Pick<SessionSummary, "isStarred" | "isProviderPinned">,
   metadata: Pick<SessionMetadata, "isStarred"> | undefined,
 ): boolean {
+  // A pin in the provider's own app (e.g. Cursor App) is read-only to Yep and
+  // signals the same intent to keep the session around.
+  if (session.isProviderPinned) return true;
   // `isStarred` is the legacy persisted key now interpreted as the session's
   // pin. Keeping the same bit preserves existing favorites and their retention
   // protection without a second source of truth.
@@ -476,6 +486,7 @@ export function createApp(options: AppOptions): AppResult {
         authDisabled: options.authDisabled,
         desktopAuthToken: options.desktopAuthToken,
         basePath,
+        trustProxy: options.trustProxy,
       }),
     );
   }
@@ -489,6 +500,8 @@ export function createApp(options: AppOptions): AppResult {
         authService: options.authService,
         authDisabled: options.authDisabled,
         desktopAuthToken: options.desktopAuthToken,
+        basePath,
+        trustProxy: options.trustProxy,
       }),
     );
   }
@@ -510,6 +523,9 @@ export function createApp(options: AppOptions): AppResult {
   const mcodeScanner = providerEnabled("mcode")
     ? new McodeSessionScanner()
     : undefined;
+  const agyScanner = providerEnabled("agy")
+    ? new AgySessionScanner()
+    : undefined;
   // DeepSeek Harness is read-only: sessions are listed and displayed, while
   // the embedded dsh Web UI owns every mutation.
   const dshScanner = providerEnabled("dsh")
@@ -524,12 +540,14 @@ export function createApp(options: AppOptions): AppResult {
     piScanner,
     cursorScanner,
     mcodeScanner,
+    agyScanner,
     dshScanner,
     enableCodex: codexEnabled,
     enableGemini: geminiEnabled,
     enablePi: Boolean(piScanner),
     enableCursor: Boolean(cursorScanner),
     enableMcode: Boolean(mcodeScanner),
+    enableAgy: Boolean(agyScanner),
     enableDsh: Boolean(dshScanner),
     projectMetadataService: options.projectMetadataService,
     eventBus: options.eventBus,
@@ -590,6 +608,23 @@ export function createApp(options: AppOptions): AppResult {
    * Create a session reader appropriate for the project's provider.
    * Routes call this with the project to get the right reader.
    */
+  // agy keeps no fork lineage; Yep's metadata records its edit forks.
+  const agyForkLineage = (): AgyForkLineage[] => {
+    const lineage: AgyForkLineage[] = [];
+    for (const [sessionId, metadata] of Object.entries(
+      options.sessionMetadataService?.getAllMetadata() ?? {},
+    )) {
+      if (metadata.provider !== "agy" || !metadata.forkParentSessionId) {
+        continue;
+      }
+      lineage.push({
+        sessionId,
+        forkParentSessionId: metadata.forkParentSessionId,
+        forkTargetMessageId: metadata.forkTargetMessageId,
+      });
+    }
+    return lineage;
+  };
   const readerFactory = (project: Project): ISessionReader => {
     const mergedKey =
       project.mergedSessionDirs && project.mergedSessionDirs.length > 0
@@ -667,6 +702,21 @@ export function createApp(options: AppOptions): AppResult {
               projectPath: project.path,
             }),
         );
+      case "agy": {
+        const mis = options.modelInfoService;
+        return getOrCreateReader(
+          `agy::${AGY_DATA_DIR}::${project.path}`,
+          () =>
+            new AgySessionReader({
+              projectPath: project.path,
+              getForkLineage: agyForkLineage,
+              getContextWindow: mis
+                ? (model, provider, sessionId) =>
+                    mis.getCachedContextWindow(model, provider, sessionId)
+                : undefined,
+            }),
+        );
+      }
       case "mcode": {
         const mis = options.modelInfoService;
         return getOrCreateReader(
@@ -809,6 +859,18 @@ export function createApp(options: AppOptions): AppResult {
         });
       },
     );
+  const agyReaderFactory = (projectPath: string): AgySessionReader =>
+    getOrCreateReader(`agy-extra::${AGY_DATA_DIR}::${projectPath}`, () => {
+      const mis = options.modelInfoService;
+      return new AgySessionReader({
+        projectPath,
+        getForkLineage: agyForkLineage,
+        getContextWindow: mis
+          ? (model, provider, sessionId) =>
+              mis.getCachedContextWindow(model, provider, sessionId)
+          : undefined,
+      });
+    });
   const dshReaderFactory = dshScanner
     ? (projectPath: string): DshSessionReader =>
         getOrCreateReader(
@@ -838,6 +900,7 @@ export function createApp(options: AppOptions): AppResult {
         piSessionsDir: PI_SESSIONS_DIR,
         piReaderFactory,
         mcodeReaderFactory,
+        agyReaderFactory,
         dshReaderFactory,
         cursorSessionsDir: CURSOR_ACP_SESSIONS_DIR,
         cursorReaderFactory,
@@ -914,6 +977,7 @@ export function createApp(options: AppOptions): AppResult {
     piSessionsDir: PI_SESSIONS_DIR,
     piReaderFactory,
     mcodeReaderFactory,
+    agyReaderFactory,
     dshReaderFactory,
     enabledProviders: options.enabledProviders,
   });
@@ -944,6 +1008,7 @@ export function createApp(options: AppOptions): AppResult {
         getSessionSummary,
         getRuntimeProcess: (sessionId) =>
           runtimeController.getProcessForSession(sessionId),
+        listRuntimeProcesses: () => runtimeController.listProcesses(),
       })
     : undefined;
 
@@ -975,6 +1040,7 @@ export function createApp(options: AppOptions): AppResult {
             piSessionsDir: PI_SESSIONS_DIR,
             piReaderFactory,
             mcodeReaderFactory,
+            agyReaderFactory,
             dshReaderFactory,
           },
           options.sessionMetadataService?.getProvider(sessionId),
@@ -1036,6 +1102,7 @@ export function createApp(options: AppOptions): AppResult {
         piScanner,
         cursorScanner,
         mcodeScanner,
+        agyScanner,
         dshScanner,
       });
       const roots = {
@@ -1052,6 +1119,7 @@ export function createApp(options: AppOptions): AppResult {
         piSessionsDir: PI_SESSIONS_DIR,
         piReaderFactory,
         mcodeReaderFactory,
+        agyReaderFactory,
         dshReaderFactory,
         cursorSessionsDir: CURSOR_ACP_SESSIONS_DIR,
         cursorReaderFactory,
@@ -1185,7 +1253,8 @@ export function createApp(options: AppOptions): AppResult {
             } catch (error) {
               if (
                 error instanceof ArchiveError &&
-                error.code === "already_archived"
+                (error.code === "already_archived" ||
+                  error.code === "unsupported_provider")
               ) {
                 skippedCount++;
                 continue;
@@ -1393,10 +1462,12 @@ export function createApp(options: AppOptions): AppResult {
       piScanner,
       cursorScanner,
       mcodeScanner,
+      agyScanner,
       dshScanner,
       piSessionsDir: PI_SESSIONS_DIR,
       piReaderFactory,
       mcodeReaderFactory,
+      agyReaderFactory,
       dshReaderFactory,
       codexBridgeService: options.codexBridgeService,
     }),
@@ -1427,10 +1498,12 @@ export function createApp(options: AppOptions): AppResult {
       piScanner,
       cursorScanner,
       mcodeScanner,
+      agyScanner,
       dshScanner,
       piSessionsDir: PI_SESSIONS_DIR,
       piReaderFactory,
       mcodeReaderFactory,
+      agyReaderFactory,
       dshReaderFactory,
       serverSettingsService: options.serverSettingsService,
       modelInfoService: options.modelInfoService,
@@ -1484,6 +1557,21 @@ export function createApp(options: AppOptions): AppResult {
               reader: mcodeReaderFactory(project.path),
               sessionDir: MCODE_SESSIONS_DIR,
             };
+          case "agy":
+            return {
+              reader: agyReaderFactory(project.path),
+              sessionDir: AGY_BRAIN_DIR,
+            };
+          case "dsh":
+            return {
+              reader:
+                dshReaderFactory?.(project.path) ??
+                new DshSessionReader({
+                  sessionsDir: DSH_SESSIONS_DIR,
+                  projectPath: project.path,
+                }),
+              sessionDir: DSH_SESSIONS_DIR,
+            };
           default:
             return {
               reader: readerFactory(project),
@@ -1516,10 +1604,12 @@ export function createApp(options: AppOptions): AppResult {
       piScanner,
       cursorScanner,
       mcodeScanner,
+      agyScanner,
       dshScanner,
       piSessionsDir: PI_SESSIONS_DIR,
       piReaderFactory,
       mcodeReaderFactory,
+      agyReaderFactory,
       dshReaderFactory,
       codexBridgeService: options.codexBridgeService,
     }),
@@ -1547,10 +1637,12 @@ export function createApp(options: AppOptions): AppResult {
       piScanner,
       cursorScanner,
       mcodeScanner,
+      agyScanner,
       dshScanner,
       piSessionsDir: PI_SESSIONS_DIR,
       piReaderFactory,
       mcodeReaderFactory,
+      agyReaderFactory,
       dshReaderFactory,
       eventBus: options.eventBus,
       codexBridgeService: options.codexBridgeService,
@@ -1580,10 +1672,12 @@ export function createApp(options: AppOptions): AppResult {
         piScanner,
         cursorScanner,
         mcodeScanner,
+        agyScanner,
         dshScanner,
         piSessionsDir: PI_SESSIONS_DIR,
         piReaderFactory,
         mcodeReaderFactory,
+        agyReaderFactory,
         dshReaderFactory,
         cursorSessionsDir: CURSOR_ACP_SESSIONS_DIR,
         cursorReaderFactory,
@@ -1617,10 +1711,12 @@ export function createApp(options: AppOptions): AppResult {
         piScanner,
         cursorScanner,
         mcodeScanner,
+        agyScanner,
         dshScanner,
         piSessionsDir: PI_SESSIONS_DIR,
         piReaderFactory,
         mcodeReaderFactory,
+        agyReaderFactory,
         dshReaderFactory,
         cursorSessionsDir: CURSOR_ACP_SESSIONS_DIR,
         cursorReaderFactory,
@@ -1649,27 +1745,21 @@ export function createApp(options: AppOptions): AppResult {
     "/api/harness-updates",
     createHarnessUpdateRoutes({
       enabledProviders: options.enabledProviders,
-      dshEnabled: Boolean(options.dshWebService),
       service: new HarnessUpdateService({
         isBusy: async (id) =>
-          id === "dsh"
-            ? ((await options.dshWebService?.isRunning()) ?? true)
-            : (await runtimeController.listProcesses()).some(
-                (process) =>
-                  !process.executor &&
-                  (process.provider === id ||
-                    (id === "codex" && process.provider === "codex-oss")) &&
-                  (process.queueDepth > 0 ||
-                    ["in-turn", "waiting-input", "hold"].includes(
-                      process.state,
-                    )),
-              ),
-        withUpdateLock: async (id, update) => {
-          if (id === "dsh") {
-            if (!options.dshWebService)
-              throw new Error("DSH Web management is unavailable");
-            await options.dshWebService.withUpdateLock(update);
-          } else await update();
+          (await runtimeController.listProcesses()).some(
+            (process) =>
+              !process.executor &&
+              (process.provider === id ||
+                (id === "codex" && process.provider === "codex-oss")) &&
+              (process.queueDepth > 0 ||
+                ["in-turn", "waiting-input", "hold"].includes(process.state)),
+          ),
+        prepareEnv: async (id, executablePath) => {
+          if (id !== "agy") return undefined;
+          const { AGY_CLI_DISABLE_AUTO_UPDATE: _disabled, ...env } =
+            await agySpawnEnv(executablePath);
+          return env;
         },
       }),
     }),
@@ -1806,7 +1896,7 @@ export function createApp(options: AppOptions): AppResult {
   // Local media and document previews are available for any path the server
   // can read; access is gated by the normal API authentication only.
   app.route("/api/local-image", createLocalImageRoutes());
-  app.route("/api/local-file", createLocalFileRoutes());
+  app.route("/api/local-file", createLocalFileRoutes({ basePath }));
   // Unified file preview API; the routes above are thin wrappers over the
   // same core (packages/server/src/file-preview).
   app.route("/api/fs", createFsRoutes({ scanner }));

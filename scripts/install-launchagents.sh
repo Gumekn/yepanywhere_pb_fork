@@ -39,6 +39,12 @@ RUNTIME_LABEL="${YEP_LAUNCHD_RUNTIME_LABEL:-com.yueyuan.yepanywhere.runtime}"
 SERVER_PORT="${YEP_DEPLOY_PORT:-8022}"
 SERVER_BASE_PATH="${YEP_DEPLOY_BASE_PATH:-/yep}"
 SERVER_ALLOWED_HOSTS="${ALLOWED_HOSTS:-}"
+SERVER_TLS_PORT="${TLS_PORT:-}"
+SERVER_TLS_HOST="${TLS_HOST:-}"
+SERVER_TLS_CERT_PATH="${TLS_CERT_PATH:-}"
+SERVER_TLS_KEY_PATH="${TLS_KEY_PATH:-}"
+SERVER_TRUST_PROXY="${TRUST_PROXY:-}"
+SERVER_PROXY_PROTOCOL="${PROXY_PROTOCOL:-}"
 BRIDGE_PORT="${YEP_CODEX_BRIDGE_PORT:-${CODEX_BRIDGE_PORT:-4510}}"
 BRIDGE_URL="${YEP_CODEX_BRIDGE_CONTROL_URL:-${CODEX_BRIDGE_CONTROL_URL:-http://127.0.0.1:${BRIDGE_PORT}}}"
 # External runtime splits live agent processes out of the web/API shell so the
@@ -513,6 +519,8 @@ write_bridge_plist() {
 
   write_header "$plist" "$BRIDGE_LABEL" "$LOG_DIR/codex-bridge-launchd.out.log" "$LOG_DIR/codex-bridge-launchd.err.log"
   append_env "$plist" "${env_args[@]}"
+  # The sidecar's event-loop watchdog exits by SIGKILL; launchd must restart it.
+  append_server_recovery_policy "$plist"
   append_program_arguments "$plist" "$NODE_BIN" "$CLI_JS" "--codex-bridge-only"
   echo "$plist"
 }
@@ -580,6 +588,15 @@ build_provider_env_args() {
   if [[ -n "${SESSION_TITLE_TIMEOUT_MS:-}" ]]; then
     PROVIDER_ENV_ARGS+=("SESSION_TITLE_TIMEOUT_MS" "$SESSION_TITLE_TIMEOUT_MS")
   fi
+  # agy reaches Google; hosts that need a proxy for it (or want agy on a
+  # different route than the rest of the runtime) set YEP_AGY_PROXY. Only agy
+  # subprocesses see it, so other providers keep their own routing.
+  if [[ -n "${YEP_AGY_PROXY:-}" ]]; then
+    PROVIDER_ENV_ARGS+=("YEP_AGY_PROXY" "$YEP_AGY_PROXY")
+  fi
+  if [[ -n "${NO_PROXY:-}" ]]; then
+    PROVIDER_ENV_ARGS+=("NO_PROXY" "$NO_PROXY")
+  fi
 }
 
 # Control-plane wiring the shell needs to reach an external runtime worker.
@@ -623,6 +640,24 @@ write_server_plist() {
   )
   if [[ -n "$SERVER_ALLOWED_HOSTS" ]]; then
     env_args+=("ALLOWED_HOSTS" "$SERVER_ALLOWED_HOSTS")
+  fi
+  if [[ -n "$SERVER_TLS_PORT" ]]; then
+    env_args+=("TLS_PORT" "$SERVER_TLS_PORT")
+  fi
+  if [[ -n "$SERVER_TLS_HOST" ]]; then
+    env_args+=("TLS_HOST" "$SERVER_TLS_HOST")
+  fi
+  if [[ -n "$SERVER_TLS_CERT_PATH" ]]; then
+    env_args+=("TLS_CERT_PATH" "$SERVER_TLS_CERT_PATH")
+  fi
+  if [[ -n "$SERVER_TLS_KEY_PATH" ]]; then
+    env_args+=("TLS_KEY_PATH" "$SERVER_TLS_KEY_PATH")
+  fi
+  if [[ -n "$SERVER_TRUST_PROXY" ]]; then
+    env_args+=("TRUST_PROXY" "$SERVER_TRUST_PROXY")
+  fi
+  if [[ -n "$SERVER_PROXY_PROTOCOL" ]]; then
+    env_args+=("PROXY_PROTOCOL" "$SERVER_PROXY_PROTOCOL")
   fi
   if $RUNTIME_EXTERNAL; then
     env_args+=(

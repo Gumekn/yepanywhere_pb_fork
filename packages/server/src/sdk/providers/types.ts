@@ -1,5 +1,6 @@
 // Provider abstraction types for multi-provider support
 import type {
+  BackgroundWorkItem,
   CodexMcpMode,
   CodexServiceTier,
   ContextStatusSdkPayload,
@@ -54,8 +55,8 @@ export interface StartSessionOptions {
   allowMissingRolloutReplacement?: boolean;
   /**
    * Provider-native edit boundary used with resumeSessionId. Claude resumes
-   * through the supplied ancestor UUID; Pi forks before the supplied native
-   * user message ID. Maps to the provider's
+   * through the supplied ancestor UUID; Pi and Antigravity fork before the
+   * supplied native user message ID. Maps to the provider's
    * `resumeSessionAt` option.
    */
   resumeSessionAt?: string;
@@ -137,6 +138,16 @@ export interface AgentSession {
   abort: () => void;
   /** Check if the underlying CLI process is still alive (undefined = not available) */
   isProcessAlive?: () => boolean;
+  /**
+   * True while the agent has background work that will wake it later
+   * (agy background commands and timers). Such an idle process is kept:
+   * stopping it would kill that work and the turn it would start.
+   */
+  hasPendingBackgroundWork?: () => boolean;
+  /** Structured details for active background work items, when available. */
+  getPendingBackgroundWork?: () => BackgroundWorkItem[];
+  /** Optional listener invoked when background work changes while idle. */
+  onBackgroundWorkChange?: (listener: () => void) => () => void;
   /** OS PID of the spawned agent child process (undefined if not available) */
   pid?: number | (() => number | undefined);
   /** Session ID if available immediately (some providers provide later via messages) */
@@ -179,9 +190,12 @@ export interface AgentSession {
   setModel?: (model?: string) => Promise<void>;
   /**
    * Change the provider-native permission/session mode without restarting.
-   * Providers that do not expose a native mode API may omit this.
+   * Providers that do not expose a native mode API may omit this. May return
+   * the effective mode when the provider had to fall back (e.g. `auto` -> `default`).
    */
-  setPermissionMode?: (mode: PermissionMode) => Promise<void>;
+  setPermissionMode?:
+    | ((mode: PermissionMode) => Promise<PermissionMode>)
+    | ((mode: PermissionMode) => Promise<void>);
   /**
    * Trigger a provider-native context compaction for this session
    * (e.g. Pi `compact`). Providers without a compact capability

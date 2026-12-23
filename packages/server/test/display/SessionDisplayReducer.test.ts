@@ -622,6 +622,31 @@ describe("SessionDisplayReducer", () => {
     ).toEqual(["First complete", "Second complete"]);
   });
 
+  it("stops showing open tools as running once the session is incomplete", () => {
+    const model = new SessionDisplayReducer(view, "agy");
+    for (const event of [prompt, tool("a"), result("a"), tool("b")])
+      model.message(event, true);
+    model.setRuntime("incomplete");
+    const snapshot = model.snapshot();
+    expect(snapshot.activity).toMatchObject({
+      state: "incomplete",
+      runningCount: 0,
+    });
+    expect(groups(snapshot)[0]?.status).not.toBe("running");
+  });
+  it("keeps background tools running and the block open", () => {
+    const model = new SessionDisplayReducer(view, "agy");
+    for (const event of [prompt, tool("a"), result("a"), tool("b")])
+      model.message(event, true);
+    model.setRuntime("background");
+    const snapshot = model.snapshot();
+    expect(snapshot.activity).toMatchObject({
+      state: "background",
+      runningCount: 1,
+    });
+    expect(groups(snapshot)[0]?.status).toBe("running");
+    SessionDisplaySnapshotSchema.parse(snapshot);
+  });
   it("does not reopen a completed run for a repeated tool lifecycle update", () => {
     const model = new SessionDisplayReducer(view, "codex");
     for (const event of [prompt, tool("a"), result("a"), terminal])
@@ -936,6 +961,236 @@ describe("SessionDisplayReducer", () => {
     expect(
       required(required(replay.groupSteps(replayGroupId))[0]).timestamp,
     ).toBeUndefined();
+  });
+
+  it("keeps Cursor progress text that shares a message with its tool calls", () => {
+    const model = new SessionDisplayReducer(view, "cursor");
+    model.message({
+      uuid: "user",
+      type: "user",
+      turnId: "cursor-turn-1",
+      cursorTurnIndex: 1,
+      message: { role: "user", content: "下一问" },
+    });
+    model.message({
+      uuid: "step",
+      type: "assistant",
+      turnId: "cursor-turn-1",
+      cursorTurnIndex: 1,
+      message: {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "Check epoch first" },
+          { type: "text", text: "先确认 8090 自己会不会核对" },
+          {
+            type: "tool_use",
+            id: "read-a",
+            name: "Read",
+            input: { path: "a.ts" },
+          },
+          {
+            type: "tool_use",
+            id: "read-b",
+            name: "Read",
+            input: { path: "b.ts" },
+          },
+        ],
+      },
+    });
+    expect(
+      model
+        .snapshot()
+        .nodes.map((node) =>
+          node.type === "segment" ? node.segment.type : node.type,
+        ),
+    ).toEqual(["question", "thinking", "assistant_text", "tool_group"]);
+  });
+
+  it("does not turn equal Cursor start and end times into a group total", () => {
+    const model = new SessionDisplayReducer(view, "cursor");
+    model.message({
+      uuid: "user",
+      type: "user",
+      turnId: "cursor-turn-1",
+      message: { role: "user", content: "Run" },
+    });
+    model.message({
+      ...tool("same"),
+      turnId: "cursor-turn-1",
+      codexTurnId: undefined,
+      timestamp: "2026-01-01T00:00:01.000Z",
+    });
+    model.message({
+      ...result("same"),
+      turnId: "cursor-turn-1",
+      codexTurnId: undefined,
+      timestamp: "2026-01-01T00:00:01.000Z",
+    });
+    expect(groups(model.snapshot())[0]).toMatchObject({ count: 1 });
+    expect(groups(model.snapshot())[0]).not.toHaveProperty("durationMs");
+  });
+
+  it("places a short Cursor thought before the reply it names", () => {
+    const model = new SessionDisplayReducer(view, "cursor");
+    model.message({
+      uuid: "user",
+      type: "user",
+      turnId: "cursor-turn-1",
+      message: { role: "user", content: "问" },
+    });
+    model.message({
+      uuid: "answer",
+      type: "assistant",
+      turnId: "cursor-turn-1",
+      message: {
+        role: "assistant",
+        content: "先确认 8090 自己会不会核对两侧 epoch",
+      },
+    });
+    model.message({
+      uuid: "thought",
+      type: "assistant",
+      turnId: "cursor-turn-1",
+      cursorThinkingBefore: { text: "先确认 8090" },
+      message: {
+        role: "assistant",
+        content: [{ type: "thinking", thinking: "Look at the yellow note" }],
+      },
+    });
+    expect(
+      model
+        .snapshot()
+        .nodes.map((node) =>
+          node.type === "segment" ? node.segment.type : node.type,
+        ),
+    ).toEqual(["question", "thinking", "assistant_text"]);
+  });
+});
+
+describe("SessionDisplayReducer live tool starts", () => {
+  it("moves a persisted shared start to each call's live start", () => {
+    const model = new SessionDisplayReducer(view, "agy");
+    const planner = {
+      uuid: "planner",
+      type: "assistant",
+      timestamp: "2026-11-22T15:48:29.000Z",
+      message: {
+        role: "assistant",
+        content: ["a", "b", "c"].map((id) => ({
+          type: "tool_use",
+          id,
+          name: "Edit",
+          input: { file_path: `/w/${id}.py` },
+        })),
+      },
+    };
+    const done = {
+      ...result("a"),
+      timestamp: "2026-11-22T15:50:15.000Z",
+    };
+    model.restore([
+      { ...prompt, timestamp: "2026-11-22T15:48:00.000Z" },
+      planner,
+      done,
+    ] as Message[]);
+    model.adoptLiveToolStarts(
+      new Map([
+        ["a", "2026-11-22T15:50:30.000Z"],
+        ["b", "2026-11-22T15:48:54.000Z"],
+        ["c", "2026-11-22T15:48:01.000Z"],
+      ]),
+    );
+    const group = required(groups(model.snapshot())[0]);
+    const steps = required(model.groupSteps(group.id));
+    // A live start after the persisted end would break the call's span.
+    expect(steps[0]).toMatchObject({ timestamp: "2026-11-22T15:50:30.000Z" });
+    expect(steps[0]?.completedAt).toBeUndefined();
+    expect(steps[1]?.timestamp).toBe("2026-11-22T15:48:54.000Z");
+    // Never moves a start earlier than what history recorded.
+    expect(steps[2]?.timestamp).toBe("2026-11-22T15:48:29.000Z");
+  });
+
+  it("ignores tool_result for UpdatePlan and TodoWrite without spawning a phantom Tool group", () => {
+    const model = new SessionDisplayReducer(view, "agy", {
+      foldSettled: true,
+    });
+    model.message({ ...prompt, timestamp: "2026-12-06T09:24:00.000Z" }, true);
+    model.message(
+      {
+        uuid: "agy-step-165",
+        type: "assistant",
+        timestamp: "2026-12-06T09:24:53.000Z",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "Verification report confirms..." },
+            { type: "text", text: "已完成最终回读与结构核对。" },
+            {
+              type: "tool_use",
+              id: "call_plan_1",
+              name: "UpdatePlan",
+              input: {
+                plan: [{ step: "Verify Feishu blocks", status: "completed" }],
+              },
+            },
+          ],
+        },
+      },
+      true,
+    );
+    model.message(
+      {
+        uuid: "agy-step-166",
+        type: "user",
+        timestamp: "2026-12-06T09:25:01.000Z",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "call_plan_1",
+              content: "OK",
+              durationMs: 0,
+            },
+          ],
+        },
+      },
+      true,
+    );
+    model.message(
+      {
+        uuid: "agy-step-167",
+        type: "assistant",
+        timestamp: "2026-12-06T09:25:05.000Z",
+        codexMessagePhase: "final_answer",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "交付结果已完成。" }],
+        },
+      },
+      true,
+    );
+    model.setRuntime("completed");
+
+    const snap = model.snapshot();
+    expect(groups(snap)).toHaveLength(0);
+    const processNode = snap.nodes.find(
+      (node) => node.type === "segment" && node.segment.type === "process",
+    );
+    expect(processNode).toBeDefined();
+    if (
+      processNode?.type === "segment" &&
+      processNode.segment.type === "process"
+    ) {
+      expect(processNode.segment.toolCount).toBe(0);
+      const folded = model.processNodes(processNode.segment.id) ?? [];
+      expect(
+        folded.some(
+          (node) =>
+            node.type === "segment" && node.segment.type === "tool_group",
+        ),
+      ).toBe(false);
+    }
   });
 });
 

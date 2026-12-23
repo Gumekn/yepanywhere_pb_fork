@@ -14,9 +14,9 @@ vi.mock("../../api/client", () => ({
   api: {
     getHarnessUpdates: vi.fn(),
     checkHarnessUpdate: vi.fn(),
+    checkAllHarnessUpdates: vi.fn(),
     updateHarness: vi.fn(),
-    stopDshWeb: vi.fn(),
-    launchDshWeb: vi.fn(),
+    updateAllHarnesses: vi.fn(),
   },
 }));
 vi.mock("../../i18n", () => ({
@@ -48,8 +48,22 @@ describe("HarnessUpdates", () => {
       harnesses: [installed],
     });
     vi.mocked(api.checkHarnessUpdate).mockResolvedValue({ harness: available });
+    vi.mocked(api.checkAllHarnessUpdates).mockResolvedValue({
+      harnesses: [available],
+    });
     vi.mocked(api.updateHarness).mockResolvedValue({
       job: { id: "job-1", status: "running", startedAt: "2026-10-08", log: "" },
+    });
+    vi.mocked(api.updateAllHarnesses).mockResolvedValue({
+      started: ["codex"],
+      jobs: {
+        codex: {
+          id: "job-1",
+          status: "running",
+          startedAt: "2026-10-08",
+          log: "",
+        },
+      },
     });
   });
   afterEach(() => vi.useRealTimers());
@@ -177,83 +191,93 @@ describe("HarnessUpdates", () => {
     );
   });
 
-  it("requires confirmation to stop DSH, then permits updating without automatically restarting", async () => {
+  it("renders dsh channel hint and allows direct CLI updates when idle", async () => {
     const dsh: HarnessUpdateInfo = {
       ...available,
       id: "dsh",
       displayName: "dsh",
-      currentVersion: "0.2.1-rc.2",
-      latestVersion: "0.2.1-rc.3",
-      canUpdate: false,
-      blockedReason: "busy",
-      webRunning: true,
+      currentVersion: "0.2.2-rc.5",
+      latestVersion: "0.3.0-rc.1",
+      canUpdate: true,
+      blockedReason: undefined,
     };
     vi.mocked(api.getHarnessUpdates).mockResolvedValue({ harnesses: [dsh] });
-    vi.mocked(api.stopDshWeb).mockImplementation(async () => {
-      vi.mocked(api.getHarnessUpdates).mockResolvedValue({
-        harnesses: [
-          {
-            ...dsh,
-            webRunning: false,
-            canUpdate: true,
-            blockedReason: undefined,
-          },
-        ],
-      });
-      return { stopped: true };
-    });
     render(<HarnessUpdates />);
-    const stop = await screen.findByRole("button", {
-      name: "harnessUpdatesDshStop",
-    });
-    expect(
-      screen.getByRole("button", { name: "harnessUpdatesUpdateFor dsh" }),
-    ).toHaveProperty("disabled", true);
-    fireEvent.click(stop);
-    expect(api.stopDshWeb).not.toHaveBeenCalled();
-    fireEvent.click(
-      screen.getByRole("button", { name: "harnessUpdatesDshCancel" }),
-    );
-    expect(api.stopDshWeb).not.toHaveBeenCalled();
-    fireEvent.click(
-      screen.getByRole("button", { name: "harnessUpdatesDshStop" }),
-    );
-    fireEvent.click(
-      screen.getByRole("button", { name: "harnessUpdatesDshConfirmStop" }),
-    );
-    await screen.findByText("harnessUpdatesDshStopped");
-    expect(api.stopDshWeb).toHaveBeenCalledOnce();
+    await screen.findByText("harnessUpdatesDshChannels");
     const update = screen.getByRole("button", {
       name: "harnessUpdatesUpdateFor dsh",
     });
     expect(update).toHaveProperty("disabled", false);
     fireEvent.click(update);
     await waitFor(() => expect(api.updateHarness).toHaveBeenCalledWith("dsh"));
-    expect(api.launchDshWeb).not.toHaveBeenCalled();
   });
 
-  it("starts a stopped DSH process only on request", async () => {
-    const dsh: HarnessUpdateInfo = {
-      ...installed,
-      id: "dsh",
-      displayName: "dsh",
-      webRunning: false,
+  it("supports self-updating CLIs and one-click check-all / update-all actions", async () => {
+    const agy: HarnessUpdateInfo = {
+      id: "agy",
+      displayName: "Antigravity CLI",
+      path: "/local/bin/agy",
+      currentVersion: "1.5.15",
+      manager: "self",
+      supportsCheck: false,
+      canUpdate: true,
+      updateAvailable: false,
     };
-    vi.mocked(api.getHarnessUpdates).mockResolvedValue({ harnesses: [dsh] });
-    vi.mocked(api.launchDshWeb).mockImplementation(async () => {
-      vi.mocked(api.getHarnessUpdates).mockResolvedValue({
-        harnesses: [
-          { ...dsh, webRunning: true, canUpdate: false, blockedReason: "busy" },
-        ],
-      });
-      return { url: "/yep/apps/dsh/" };
+    const wrappedCodex: HarnessUpdateInfo = {
+      ...installed,
+      path: "/local/bin/yep-codex-proxy",
+      resolvedPath: "/nvm/bin/codex",
+    };
+    vi.mocked(api.getHarnessUpdates).mockResolvedValue({
+      harnesses: [wrappedCodex, agy],
     });
+    vi.mocked(api.checkAllHarnessUpdates).mockResolvedValue({
+      harnesses: [
+        { ...wrappedCodex, latestVersion: "0.2.0", updateAvailable: true },
+        agy,
+      ],
+    });
+    vi.mocked(api.updateAllHarnesses).mockResolvedValue({
+      started: ["codex", "agy"],
+      jobs: {
+        codex: {
+          id: "job-1",
+          status: "running",
+          startedAt: "2026-10-08",
+          log: "",
+        },
+        agy: {
+          id: "job-2",
+          status: "queued",
+          startedAt: "2026-10-08",
+          log: "",
+        },
+      },
+    });
+
     render(<HarnessUpdates />);
+    const agyUpdate = await screen.findByRole("button", {
+      name: "harnessUpdatesUpdateFor Antigravity CLI",
+    });
+    // Self-updating CLIs don't have a separate Check button and can update directly.
+    expect(
+      screen.queryByRole("button", {
+        name: "harnessUpdatesCheckFor Antigravity CLI",
+      }),
+    ).toBeNull();
+    expect(agyUpdate.hasAttribute("disabled")).toBe(false);
+    expect(screen.getByText("/nvm/bin/codex")).toBeTruthy();
+
     fireEvent.click(
-      await screen.findByRole("button", { name: "harnessUpdatesDshStart" }),
+      screen.getByRole("button", { name: "harnessUpdatesCheckAll" }),
     );
-    await screen.findByText("harnessUpdatesDshRunning");
-    expect(api.launchDshWeb).toHaveBeenCalledOnce();
-    expect(api.updateHarness).not.toHaveBeenCalled();
+    await screen.findByText("harnessUpdatesAvailable 0.2.0");
+    expect(api.checkAllHarnessUpdates).toHaveBeenCalledOnce();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "harnessUpdatesUpdateAll" }),
+    );
+    await screen.findByText("harnessUpdatesQueuedHint");
+    expect(api.updateAllHarnesses).toHaveBeenCalledOnce();
   });
 });

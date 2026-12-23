@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, Navigate, useParams } from "react-router-dom";
 import { type ApiError, api } from "../api/client";
+import { useHideSplashOnReady } from "../hooks/useHideSplashOnReady";
 import { useI18n } from "../i18n";
 
 type LocateState =
@@ -21,6 +22,10 @@ export function SessionLocatorPage() {
   const { t } = useI18n();
   const { sessionId } = useParams<{ sessionId: string }>();
   const [state, setState] = useState<LocateState>({ status: "resolving" });
+
+  useHideSplashOnReady(
+    state.status === "not-found" || state.status === "failed",
+  );
 
   useEffect(() => {
     if (!sessionId) {

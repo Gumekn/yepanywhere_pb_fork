@@ -3,6 +3,7 @@ import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
+  type BackgroundWorkItem,
   type PermissionMode,
   type ProjectGitFetchResponse,
   type ProjectGitFetchResult,
@@ -24,6 +25,7 @@ import type {
   SessionMetadataService,
 } from "../metadata/index.js";
 import type { NotificationService } from "../notifications/index.js";
+import type { AgySessionScanner } from "../projects/agy-scanner.js";
 import type { CodexSessionScanner } from "../projects/codex-scanner.js";
 import type { CursorSessionScanner } from "../projects/cursor-scanner.js";
 import type { DshSessionScanner } from "../projects/dsh-scanner.js";
@@ -33,6 +35,7 @@ import { canonicalizeProjectPath, isAbsolutePath } from "../projects/paths.js";
 import type { PiSessionScanner } from "../projects/pi-scanner.js";
 import type { ProjectScanner } from "../projects/scanner.js";
 import type { RuntimeController } from "../runtime/types.js";
+import type { AgySessionReader } from "../sessions/agy-reader.js";
 import type { CodexSessionReader } from "../sessions/codex-reader.js";
 import type { DshSessionReader } from "../sessions/dsh-reader.js";
 import type { GeminiSessionReader } from "../sessions/gemini-reader.js";
@@ -42,13 +45,18 @@ import {
   hydrateCodexSessionUsage,
   listSessionsAcrossProviders,
 } from "../sessions/provider-resolution.js";
-import { pendingInputTypeFromRequest } from "../sessions/session-runtime.js";
+import { resolveSessionLifecycle } from "../sessions/session-lifecycle.js";
+import {
+  isBusyActivity,
+  pendingInputTypeFromRequest,
+} from "../sessions/session-runtime.js";
 import type { ISessionReader } from "../sessions/types.js";
 import type { ExternalSessionTracker } from "../supervisor/ExternalSessionTracker.js";
 import type { Supervisor } from "../supervisor/Supervisor.js";
 import type {
   AgentActivity,
   PendingInputType,
+  ProcessTurnOutcome,
   Project,
   SessionSummary,
 } from "../supervisor/types.js";
@@ -100,8 +108,10 @@ export interface ProjectsDeps {
   piReaderFactory?: (projectPath: string) => PiSessionReader;
   cursorScanner?: CursorSessionScanner;
   mcodeScanner?: McodeSessionScanner;
+  agyScanner?: AgySessionScanner;
   dshScanner?: DshSessionScanner;
   mcodeReaderFactory?: (projectPath: string) => McodeSessionReader;
+  agyReaderFactory?: (projectPath: string) => AgySessionReader;
   dshReaderFactory?: (projectPath: string) => DshSessionReader;
   /** Codex bridge for externally launched `codex --remote` sessions. */
   codexBridgeService?: CodexBridgeController;
@@ -152,6 +162,9 @@ interface OwnedProcessView {
   provider: SessionSummary["provider"];
   state: AgentActivity;
   pendingInputType?: PendingInputType;
+  hasPendingBackgroundWork?: boolean;
+  backgroundWork?: BackgroundWorkItem[];
+  lastTurnOutcome?: ProcessTurnOutcome;
 }
 
 async function loadOwnedProcessViews(
@@ -171,12 +184,19 @@ async function loadOwnedProcessViews(
         provider: process.provider,
         state: process.state,
         pendingInputType: pendingInputTypeFromRequest(pendingRequest),
+        hasPendingBackgroundWork: process.hasPendingBackgroundWork,
+        ...(process.backgroundWork && process.backgroundWork.length > 0
+          ? { backgroundWork: process.backgroundWork }
+          : {}),
+        lastTurnOutcome: process.lastTurnOutcome,
       };
     });
   }
 
   return (deps.supervisor?.getAllProcesses() ?? []).map((process) => {
     const pendingRequest = process.getPendingInputRequest();
+    const backgroundWork =
+      process.state.type === "idle" ? process.backgroundWork : undefined;
     return {
       id: process.id,
       sessionId: process.sessionId,
@@ -187,6 +207,9 @@ async function loadOwnedProcessViews(
       provider: process.provider,
       state: process.state.type,
       pendingInputType: pendingInputTypeFromRequest(pendingRequest),
+      hasPendingBackgroundWork: process.hasPendingBackgroundWork,
+      ...(backgroundWork?.length ? { backgroundWork } : {}),
+      lastTurnOutcome: process.lastTurnOutcome,
     };
   });
 }
@@ -395,8 +418,11 @@ export function createProjectsRoutes(deps: ProjectsDeps): Hono {
     const ownedSessions = getOwnedSessionsForProject(projectId, ownedProcesses);
     if (ownedSessions.size === 0) return sessions;
 
-    // Check which owned sessions are already in the list
-    const existingIds = new Set(sessions.map((s) => s.id));
+    // Check which owned sessions are already in the list. A collapsed
+    // edit-fork family lists one member; its other members are present too.
+    const existingIds = new Set(
+      sessions.flatMap((s) => [s.id, ...(s.forkFamilySessionIds ?? [])]),
+    );
 
     // Add missing owned sessions at the beginning (they're new)
     const missingSessions: SessionSummary[] = [];
@@ -421,34 +447,35 @@ export function createProjectsRoutes(deps: ProjectsDeps): Hono {
       const process = processBySessionId.get(session.id);
       const isExternal = deps.externalTracker?.isExternal(session.id) ?? false;
 
-      // Enrich with ownership
-      const ownership = process
-        ? {
-            owner: "self" as const,
-            processId: process.id,
-            permissionMode: process.permissionMode,
-            modeVersion: process.modeVersion,
-          }
-        : isExternal
-          ? { owner: "external" as const }
-          : session.ownership;
-
-      // Enrich with notification data and agent activity
-      let pendingInputType: PendingInputType | undefined;
-      let activity: AgentActivity | undefined;
-      if (process) {
-        pendingInputType = process.pendingInputType;
-        // Get the current agent activity (in-turn/waiting-input/idle)
-        const state = process.state;
-        if (state === "in-turn" || state === "waiting-input") {
-          activity = state;
-        }
-      } else {
-        pendingInputType = session.pendingInputType;
-        activity = isExternal
+      // Same arbitration as the global list and the session detail.
+      const lifecycle = resolveSessionLifecycle({
+        process: process
+          ? {
+              ...process,
+              pendingInputRequest: process.pendingInputType
+                ? { type: process.pendingInputType }
+                : null,
+            }
+          : null,
+        externalActive: isExternal,
+        externalActivity: isExternal
           ? deps.externalTracker?.getExternalActivity?.(session.id)
+          : undefined,
+        fallbackOwnership: session.ownership,
+        persistedLastTurnStatus: session.lastTurnStatus,
+        persistedInterrupted: session.interrupted,
+      });
+      const ownership = lifecycle.runtime.ownership;
+      const pendingInputType = process
+        ? process.pendingInputType
+        : session.pendingInputType;
+      const activity = process
+        ? isBusyActivity(lifecycle.runtime.activity)
+          ? lifecycle.runtime.activity
+          : undefined
+        : isExternal
+          ? lifecycle.runtime.activity
           : session.activity;
-      }
 
       // Get last seen and unread status
       const lastSeenEntry = deps.notificationService?.getLastSeen(session.id);
@@ -469,6 +496,10 @@ export function createProjectsRoutes(deps: ProjectsDeps): Hono {
         ownership,
         pendingInputType,
         activity,
+        runtime: lifecycle.runtime,
+        lastTurnStatus: lifecycle.visibleLastTurnStatus,
+        interrupted:
+          ownership.owner === "none" ? session.interrupted : undefined,
         lastSeenAt,
         hasUnread,
         customTitle,
@@ -770,6 +801,7 @@ export function createProjectsRoutes(deps: ProjectsDeps): Hono {
         piScanner: deps.piScanner,
         cursorScanner: deps.cursorScanner,
         mcodeScanner: deps.mcodeScanner,
+        agyScanner: deps.agyScanner,
         dshScanner: deps.dshScanner,
         codexSessionCatalog: deps.codexSessionCatalog,
       }),
@@ -789,6 +821,7 @@ export function createProjectsRoutes(deps: ProjectsDeps): Hono {
           piSessionsDir: deps.piSessionsDir,
           piReaderFactory: deps.piReaderFactory,
           mcodeReaderFactory: deps.mcodeReaderFactory,
+          agyReaderFactory: deps.agyReaderFactory,
           dshReaderFactory: deps.dshReaderFactory,
         },
         providerCatalog,

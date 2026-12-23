@@ -14,6 +14,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/client";
 import { extractCodexTurnContextUsage } from "../lib/codexMessageContext";
 import { connectionManager } from "../lib/connection";
+import {
+  parseDisplaySnapshot,
+  reportDisplaySchemaMismatch,
+} from "../lib/displaySchemaMismatch";
 import { DisplaySnapshotCache } from "../lib/displaySnapshotCache";
 import { displayNodeContainsMessage } from "../lib/messageSearchTarget";
 import { sessionLoadTracer } from "../lib/sessionLoadTiming";
@@ -38,6 +42,22 @@ const snapshots = new DisplaySnapshotCache();
 export const WS_SNAPSHOT_GRACE_MS = 1_500;
 export function resetDisplaySnapshotCacheForTests(): void {
   snapshots.clear();
+}
+
+function mergeDisplayNodes(
+  older: SessionDisplayNode[],
+  newer: SessionDisplayNode[],
+): SessionDisplayNode[] {
+  const byId = new Map(older.map((node) => [node.id, node]));
+  for (const node of newer) {
+    const previous = byId.get(node.id);
+    // The session-wide Swarm card is anchored in the first loaded turn that
+    // contains it. Later pages update its contents without splitting that turn.
+    const keepTurn =
+      previous && node.type === "segment" && node.segment.type === "swarm";
+    byId.set(node.id, keepTurn ? { ...node, turnId: previous.turnId } : node);
+  }
+  return [...byId.values()];
 }
 
 function questionsIn(nodes: SessionDisplayNode[]): SessionQuestion[] {
@@ -123,6 +143,12 @@ export function useProjectedSessionMessages(
   const queuedPatches = useRef<unknown[]>([]);
   /** Skips the deferred initial HTTP read once WS has delivered the view. */
   const skipDeferredView = useRef<(() => void) | null>(null);
+  /**
+   * Generation that has received a fresh WS snapshot or `display-current`
+   * confirmation. Distinguishes a live WS view from a stale client cache hit
+   * so HTTP fallback can still install a newer server epoch.
+   */
+  const liveViewGeneration = useRef(-1);
 
   const install = useCallback(
     (next: SessionDisplaySnapshot) => {
@@ -235,7 +261,7 @@ export function useProjectedSessionMessages(
             reset: refreshOptions?.replaceMessages,
           }),
         ]);
-        const next = SessionDisplaySnapshotSchema.parse(display);
+        const next = parseDisplaySnapshot(display, "refresh view");
         if (keyRef.current !== expected) return null;
         if (
           snapshotRef.current?.view.epoch !== expectedEpoch &&
@@ -321,9 +347,12 @@ export function useProjectedSessionMessages(
         });
       } else if (type === "display-snapshot") {
         const parsed = SessionDisplaySnapshotSchema.safeParse(data);
-        if (parsed.success) {
+        if (!parsed.success)
+          reportDisplaySchemaMismatch(parsed.error, "ws snapshot");
+        else {
           install(parsed.data);
           if (snapshotRef.current === parsed.data) {
+            liveViewGeneration.current = generation.current;
             skipDeferredView.current?.();
             sessionLoadTracer.fresh(keyRef.current, "ws");
           }
@@ -350,6 +379,7 @@ export function useProjectedSessionMessages(
           held.seq >= current.seq
         ) {
           // The held (cached) projection is the server's current one.
+          liveViewGeneration.current = generation.current;
           setLoading(false);
           skipDeferredView.current?.();
           sessionLoadTracer.fresh(keyRef.current, "ws-current");
@@ -359,8 +389,11 @@ export function useProjectedSessionMessages(
         }
       } else if (type === "display-patch") {
         const parsed = SessionDisplayPatchSchema.safeParse(data);
+        if (!parsed.success) {
+          reportDisplaySchemaMismatch(parsed.error, "ws patch");
+          return;
+        }
         if (
-          !parsed.success ||
           parsed.data.view.sessionId !== sessionId ||
           parsed.data.view.branchScopeId !== (branchId ?? "active")
         )
@@ -439,7 +472,8 @@ export function useProjectedSessionMessages(
             },
           });
         } catch (error) {
-          if (cancelled || snapshotRef.current) return;
+          if (cancelled || liveViewGeneration.current === currentGeneration)
+            return;
           const { status, code } = error as { status?: number; code?: string };
           if (
             status !== 409 ||
@@ -453,7 +487,7 @@ export function useProjectedSessionMessages(
           await new Promise((resolve) =>
             setTimeout(resolve, 150 * (attempt + 1)),
           );
-          if (snapshotRef.current) return;
+          if (liveViewGeneration.current === currentGeneration) return;
         }
       }
     };
@@ -467,14 +501,20 @@ export function useProjectedSessionMessages(
       void loadSnapshot()
         .then((next) => {
           if (!cancelled) sessionLoadTracer.view(key, lastViewResponse);
+          // Only protect a fresh WS view from being replaced by a slower HTTP
+          // read of a different epoch. A stale client cache hit from an earlier
+          // visit must always yield to a fresh server epoch.
+          const hasFreshLiveView =
+            liveViewGeneration.current === currentGeneration;
           if (
             next &&
             !cancelled &&
             currentGeneration === generation.current &&
-            (!snapshotRef.current ||
+            (!hasFreshLiveView ||
+              !snapshotRef.current ||
               snapshotRef.current.view.epoch === next.view.epoch)
           ) {
-            install(SessionDisplaySnapshotSchema.parse(next));
+            install(parseDisplaySnapshot(next, "http view"));
             sessionLoadTracer.fresh(key, "http");
           }
         })
@@ -554,10 +594,7 @@ export function useProjectedSessionMessages(
         page.view.epoch !== snapshotRef.current?.view.epoch
       )
         return;
-      setOlderNodes((current) => {
-        const map = new Map([...page.nodes, ...current].map((n) => [n.id, n]));
-        return [...map.values()];
-      });
+      setOlderNodes((current) => mergeDisplayNodes(page.nodes, current));
       setOlderCursor(page.olderCursor ?? "");
     } catch {
       // Keep the readable page and rebase the live view; a retry uses its new
@@ -581,11 +618,7 @@ export function useProjectedSessionMessages(
       snapshot
         ? {
             ...snapshot,
-            nodes: [
-              ...new Map(
-                [...olderNodes, ...snapshot.nodes].map((n) => [n.id, n]),
-              ).values(),
-            ],
+            nodes: mergeDisplayNodes(olderNodes, snapshot.nodes),
             olderCursor: olderCursor ?? snapshot.olderCursor,
           }
         : null,
@@ -628,11 +661,27 @@ export function useProjectedSessionMessages(
   const updateSessionConfiguration = useCallback<
     UseSessionMessagesResult["updateSessionConfiguration"]
   >((value) => {
-    const supplied = Object.fromEntries(
-      Object.entries(value).filter(
-        ([, v]) => typeof v === "string" && v.trim(),
-      ),
-    );
+    const supplied: Partial<
+      Pick<Session, "provider" | "model" | "reasoningEffort" | "serviceTier">
+    > = {};
+    if (typeof value.provider === "string" && value.provider.trim()) {
+      supplied.provider = value.provider;
+    }
+    if (typeof value.model === "string" && value.model.trim()) {
+      supplied.model = value.model;
+    }
+    if (value.reasoningEffort === null) {
+      supplied.reasoningEffort = undefined;
+    } else if (
+      typeof value.reasoningEffort === "string" &&
+      value.reasoningEffort.trim()
+    ) {
+      supplied.reasoningEffort = value.reasoningEffort;
+    }
+    if (typeof value.serviceTier === "string" && value.serviceTier.trim()) {
+      supplied.serviceTier = value.serviceTier;
+    }
+    if (Object.keys(supplied).length === 0) return;
     configuration.current = { ...configuration.current, ...supplied };
     setSession((current) => (current ? { ...current, ...supplied } : current));
   }, []);

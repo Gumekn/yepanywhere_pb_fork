@@ -13,6 +13,7 @@ import {
 } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { PageHeader } from "../components/PageHeader";
+import { useHideSplashOnReady } from "../hooks/useHideSplashOnReady";
 import { useRemoteTerminal } from "../hooks/useRemoteTerminal";
 import { useNavigationLayout } from "../layouts";
 import { generateUUID } from "../lib/uuid";
@@ -266,6 +267,7 @@ export function TerminalPage() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const { openSidebar, isWideScreen } = useNavigationLayout();
+  useHideSplashOnReady(true);
 
   // Stable terminal id for the lifetime of this page mount. Either taken
   // from the URL (attach to existing) or freshly generated (new shell).

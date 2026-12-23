@@ -5,6 +5,7 @@ import {
   type FileType,
   useFileActivity,
 } from "../hooks/useFileActivity";
+import { useHideSplashOnReady } from "../hooks/useHideSplashOnReady";
 import { useI18n } from "../i18n";
 
 function formatTime(timestamp: string): string {
@@ -82,6 +83,7 @@ const FILE_TYPE_OPTIONS: FileType[] = [
 
 export function ActivityPage() {
   const { t } = useI18n();
+  useHideSplashOnReady(true);
   const [pathFilter, setPathFilter] = useState("");
   const [typeFilters, setTypeFilters] = useState<Set<FileType>>(new Set());
   const { events, connected, paused, clearEvents, togglePause } =

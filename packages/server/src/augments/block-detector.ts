@@ -7,6 +7,8 @@
  * completed blocks while the rest of the content is still streaming.
  */
 
+import { findUnescapedDelimiter } from "./math-markdown.js";
+
 export interface CompletedBlock {
   type:
     | "paragraph"
@@ -15,7 +17,8 @@ export interface CompletedBlock {
     | "list"
     | "blockquote"
     | "hr"
-    | "details";
+    | "details"
+    | "math";
   content: string;
   lang?: string; // for code blocks
   startOffset: number;
@@ -41,7 +44,8 @@ type BlockState =
   | { kind: "code"; startOffset: number; lang: string; fence: string }
   | { kind: "list"; startOffset: number; listType: "bullet" | "numbered" }
   | { kind: "blockquote"; startOffset: number }
-  | { kind: "details"; startOffset: number };
+  | { kind: "details"; startOffset: number }
+  | { kind: "math"; startOffset: number; delimiter: "$$" | "\\[" };
 
 export class BlockDetector {
   private buffer = "";
@@ -169,6 +173,10 @@ export class BlockDetector {
       return this.tryCompleteDetailsBlock();
     }
 
+    if (this.state.kind === "math") {
+      return this.tryCompleteMathBlock();
+    }
+
     // If we're in a block state, check for completion
     if (this.state.kind !== "none") {
       return this.tryCompleteCurrentBlock();
@@ -219,6 +227,22 @@ export class BlockDetector {
     if (/^\s*<details(?:\s[^>]*)?>/i.test(firstLine)) {
       this.state = { kind: "details", startOffset: this.offset };
       return this.tryCompleteDetailsBlock();
+    }
+
+    // Check for standalone display math block ($$...$$ or \[...\])
+    if (hasCompleteLine) {
+      const mathOpen = this.getMathBlockOpen(firstLine);
+      if (mathOpen) {
+        if (mathOpen.closedOnSameLine) {
+          return this.extractSingleLineMathBlock(firstNewline);
+        }
+        this.state = {
+          kind: "math",
+          startOffset: this.offset,
+          delimiter: mathOpen.delimiter,
+        };
+        return this.tryCompleteMathBlock();
+      }
     }
 
     // Check for heading
@@ -296,6 +320,11 @@ export class BlockDetector {
     // Could become a details disclosure block
     if (/^<details/i.test(line)) return true;
 
+    // Could become a standalone display math block ($$ ... $$ or \[ ... \])
+    const trimmedMath = line.trim();
+    if (trimmedMath === "$" || trimmedMath === "\\") return true;
+    if (this.getMathBlockOpen(line) !== null) return true;
+
     return false;
   }
 
@@ -311,6 +340,8 @@ export class BlockDetector {
         return this.tryCompleteBlockquote();
       case "details":
         return this.tryCompleteDetailsBlock();
+      case "math":
+        return this.tryCompleteMathBlock();
       default:
         return null;
     }
@@ -652,6 +683,118 @@ export class BlockDetector {
     return block;
   }
 
+  private extractSingleLineMathBlock(newlineIdx: number): CompletedBlock {
+    const content = this.buffer.slice(0, newlineIdx);
+    const block: CompletedBlock = {
+      type: "math",
+      content,
+      startOffset: this.offset,
+      endOffset: this.offset + newlineIdx,
+    };
+
+    this.consumeChars(newlineIdx + 1);
+    this.state = { kind: "none" };
+    return block;
+  }
+
+  private tryCompleteMathBlock(): CompletedBlock | null {
+    if (this.state.kind !== "math") return null;
+
+    const { startOffset, delimiter } = this.state;
+    const closingDelimiter = delimiter === "$$" ? "$$" : "\\]";
+    const lines = this.buffer.split("\n");
+    if (lines.length < 2) {
+      return null;
+    }
+
+    for (let i = 1; i < lines.length; i++) {
+      const line = lines[i];
+      if (line === undefined) continue;
+      const isCompleteLine = i < lines.length - 1 || this.buffer.endsWith("\n");
+
+      if (isCompleteLine && this.isClosingMathLine(line, closingDelimiter)) {
+        const endIdx = this.findLineStartIndex(i) + line.length;
+        const newlineAfter =
+          this.buffer.length > endIdx && this.buffer[endIdx] === "\n" ? 1 : 0;
+
+        const content = this.buffer.slice(0, endIdx);
+        const block: CompletedBlock = {
+          type: "math",
+          content,
+          startOffset,
+          endOffset: this.offset + endIdx,
+        };
+
+        this.consumeChars(endIdx + newlineAfter);
+        this.state = { kind: "none" };
+        return block;
+      }
+    }
+
+    return null;
+  }
+
+  private getMathBlockOpen(
+    line: string,
+  ): { delimiter: "$$" | "\\["; closedOnSameLine: boolean } | null {
+    const dollarMatch = /^ {0,3}\$\$(.*)$/.exec(line);
+    if (dollarMatch) {
+      const rest = dollarMatch[1] ?? "";
+      if (rest.trim() === "") {
+        return { delimiter: "$$", closedOnSameLine: false };
+      }
+      const closeIdx = findUnescapedDelimiter(rest, "$$", 0);
+      if (closeIdx === -1) {
+        return { delimiter: "$$", closedOnSameLine: false };
+      }
+      if (
+        rest.slice(closeIdx + 2).trim() === "" &&
+        rest.slice(0, closeIdx).trim() !== ""
+      ) {
+        return { delimiter: "$$", closedOnSameLine: true };
+      }
+      return null;
+    }
+
+    const bracketMatch = /^ {0,3}\\\[(.*)$/.exec(line);
+    if (bracketMatch) {
+      const rest = bracketMatch[1] ?? "";
+      if (rest.trim() === "") {
+        return { delimiter: "\\[", closedOnSameLine: false };
+      }
+      const closeIdx = findUnescapedDelimiter(rest, "\\]", 0);
+      if (closeIdx === -1) {
+        return { delimiter: "\\[", closedOnSameLine: false };
+      }
+      if (
+        rest.slice(closeIdx + 2).trim() === "" &&
+        rest.slice(0, closeIdx).trim() !== ""
+      ) {
+        return { delimiter: "\\[", closedOnSameLine: true };
+      }
+      return null;
+    }
+
+    return null;
+  }
+
+  private isClosingMathLine(
+    line: string,
+    closingDelimiter: "$$" | "\\]",
+  ): boolean {
+    let searchFrom = 0;
+    while (searchFrom < line.length) {
+      const idx = findUnescapedDelimiter(line, closingDelimiter, searchFrom);
+      if (idx === -1) return false;
+      const after = idx + closingDelimiter.length;
+      if (/^[ \t]*\r?$/.test(line.slice(after))) {
+        return true;
+      }
+      searchFrom = after;
+    }
+    return false;
+  }
+
   private isClosingFence(line: string, openingFence: string): boolean {
     const trimmed = line.trim();
     const fenceChar = openingFence.charAt(0);
@@ -705,6 +848,9 @@ export class BlockDetector {
     // Details disclosure
     if (/^\s*<details(?:\s[^>]*)?>/i.test(line)) return true;
 
+    // Standalone display math block
+    if (this.getMathBlockOpen(line) !== null) return true;
+
     // Bullet list
     if (/^[-*]\s/.test(line)) return true;
 
@@ -739,6 +885,7 @@ export class BlockDetector {
     if (/^[-*]\s/.test(line) || /^\d+\.\s/.test(line)) return "list";
     if (line.startsWith("> ") || line === ">") return "blockquote";
     if (/^\s*<details(?:\s[^>]*)?>/i.test(line)) return "details";
+    if (this.getMathBlockOpen(line) !== null) return "math";
     if (this.isHorizontalRule(line)) return "hr";
     return "paragraph";
   }
@@ -792,6 +939,13 @@ export class BlockDetector {
       case "details":
         return {
           type: "details",
+          content,
+          startOffset: this.state.startOffset,
+          endOffset: this.offset + this.buffer.length,
+        };
+      case "math":
+        return {
+          type: "math",
           content,
           startOffset: this.state.startOffset,
           endOffset: this.offset + this.buffer.length,

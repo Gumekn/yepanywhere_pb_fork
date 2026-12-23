@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { AppMessage } from "./app-types.js";
+import { BackgroundWorkItemSchema } from "./background-work.js";
 import { CodexAsyncMessageSchema } from "./codex-async-message.js";
 
 /** Product defaults confirmed for the first display-projection rollout. */
@@ -288,8 +289,17 @@ export const SessionDisplayProcessSegmentSchema = z
   .object({
     type: z.literal("process"),
     id: NonEmptyIdSchema,
-    /** Outcome of the work this fold ends; `unknown` renders a neutral label. */
-    status: z.enum(["completed", "interrupted", "failed", "unknown"]),
+    /**
+     * Outcome of the work this fold ends; `unknown` renders a neutral label.
+     * `incomplete`: the history stops mid-turn and nothing runs the session.
+     */
+    status: z.enum([
+      "completed",
+      "interrupted",
+      "failed",
+      "incomplete",
+      "unknown",
+    ]),
     stepCount: z.number().int().positive(),
     toolCount: z.number().int().nonnegative(),
     failedToolCount: z.number().int().nonnegative(),
@@ -314,6 +324,38 @@ export const SessionDisplayProcessSegmentSchema = z
   })
   .strict();
 
+export const SessionDisplayArtifactSegmentSchema = z
+  .object({
+    type: z.literal("artifact"),
+    id: NonEmptyIdSchema,
+    filePath: z.string().min(1).max(4_096),
+    title: z.string().min(1).max(512).optional(),
+    summary: z
+      .string()
+      .min(1)
+      .max(SESSION_DISPLAY_MAX_NOTICE_LENGTH)
+      .optional(),
+    updated: z.literal(true).optional(),
+    requestFeedback: z.boolean().optional(),
+    timestamp: TimestampSchema.optional(),
+  })
+  .strict();
+
+export const SessionDisplaySwarmSegmentSchema = z
+  .object({
+    type: z.literal("swarm"),
+    id: NonEmptyIdSchema,
+    title: z.string().max(512).optional(),
+    memberNames: z.array(z.string().min(1).max(128)).max(64).optional(),
+    active: z.boolean().optional(),
+    version: z.number().int().nonnegative().optional(),
+    timestamp: TimestampSchema.optional(),
+  })
+  .strict();
+export type SessionDisplaySwarmSegment = z.infer<
+  typeof SessionDisplaySwarmSegmentSchema
+>;
+
 export const SessionDisplaySegmentSchema = z.discriminatedUnion("type", [
   SessionDisplayAssistantTextSegmentSchema,
   SessionDisplayThinkingSegmentSchema,
@@ -322,6 +364,8 @@ export const SessionDisplaySegmentSchema = z.discriminatedUnion("type", [
   SessionDisplayErrorSegmentSchema,
   SessionDisplayNoticeSegmentSchema,
   SessionDisplayProcessSegmentSchema,
+  SessionDisplayArtifactSegmentSchema,
+  SessionDisplaySwarmSegmentSchema,
 ]);
 
 /** Provider-native lifecycle projected onto one semantic turn. */
@@ -438,14 +482,17 @@ export const SessionDisplayActivitySchema = z
       "waiting-input",
       "finishing",
       "hold",
+      "background",
       "completed",
       "interrupted",
       "failed",
+      "incomplete",
       "unknown",
     ]),
     tools: z.array(SessionDisplayToolStepSchema),
     runningCount: z.number().int().nonnegative(),
     isCompacting: z.boolean().optional(),
+    backgroundWork: z.array(BackgroundWorkItemSchema).optional(),
   })
   .strict();
 export const SessionDisplaySnapshotSchema = z

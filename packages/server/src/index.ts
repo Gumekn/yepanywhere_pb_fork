@@ -1,6 +1,10 @@
 import { execFile } from "node:child_process";
 import * as fs from "node:fs";
-import { createServer as createHttpsServer } from "node:https";
+import {
+  type Server as HttpsServer,
+  createServer as createHttpsServer,
+} from "node:https";
+import type { Server as NetServer } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,13 +27,16 @@ import {
   initCodexCorrelationDebugLogger,
 } from "./codex/correlationDebugLogger.js";
 import { loadConfig } from "./config.js";
-import { DshWebService } from "./dsh/web-service.js";
 import {
   attachUnifiedUpgradeHandler,
   createFrontendProxy,
   createStaticRoutes,
 } from "./frontend/index.js";
 import { ensureSelfSignedCertificate } from "./https/self-signed.js";
+import {
+  type HotReloadableTlsLoader,
+  createHotReloadableTlsLoader,
+} from "./https/tls-loader.js";
 import {
   SessionContentIndexService,
   SessionIndexService,
@@ -47,6 +54,7 @@ import {
   initLogger,
   interceptConsole,
 } from "./logging/index.js";
+import { startEventLoopWatchdog } from "./maintenance/event-loop-watchdog.js";
 import {
   setDebugContext,
   startMaintenanceServer,
@@ -56,6 +64,7 @@ import {
   SessionMetadataService,
 } from "./metadata/index.js";
 import { updateAllowedHosts } from "./middleware/allowed-hosts.js";
+import { installProxyProtocol } from "./network/proxy-protocol.js";
 import { NotificationService } from "./notifications/index.js";
 import { CodexSessionScanner } from "./projects/codex-scanner.js";
 import { GeminiSessionScanner } from "./projects/gemini-scanner.js";
@@ -67,13 +76,14 @@ import {
   getOrCreateVapidKeys,
 } from "./push/index.js";
 import { RecentsService } from "./recents/index.js";
-import { DSH_WEB_PATH, createDshRoutes } from "./routes/dsh.js";
 import { createUploadRoutes } from "./routes/upload.js";
 import { createWsRoutes } from "./routes/ws.js";
 import { HttpRuntimeController } from "./runtime/HttpRuntimeController.js";
+import { attachExternalRuntime } from "./runtime/external-runtime-attach.js";
 import type { RuntimeController } from "./runtime/types.js";
 import { detectCodexCli } from "./sdk/cli-detection.js";
 import { initMessageLogger } from "./sdk/messageLogger.js";
+import { closeAgyLanguageServerPool } from "./sdk/providers/agy-ls-pool.js";
 import { codexProvider } from "./sdk/providers/index.js";
 import { isProviderEnabled } from "./sdk/providers/policy.js";
 import {
@@ -86,7 +96,12 @@ import {
   ServerSettingsService,
   SharingService,
 } from "./services/index.js";
-import { CURSOR_ACP_SESSIONS_DIR } from "./sessions/cursor-reader.js";
+import { AGY_BRAIN_DIR } from "./sessions/agy-store.js";
+import {
+  CURSOR_ACP_SESSIONS_DIR,
+  CURSOR_CHATS_DIR,
+  resolveCursorHostSessionsDirs,
+} from "./sessions/cursor-reader.js";
 import { DSH_SESSIONS_DIR } from "./sessions/dsh-store.js";
 import { MCODE_SESSIONS_DIR } from "./sessions/mcode-store.js";
 import { PI_SESSIONS_DIR } from "./sessions/pi-files.js";
@@ -138,6 +153,21 @@ function applyKeepAliveTuning(server: ReturnType<typeof serve>): void {
   }
 }
 
+/**
+ * Let a local frpc (`transport.proxyProtocolVersion = "v2"`) tell us the real
+ * client address. Only loopback peers are trusted; see network/proxy-protocol.
+ */
+function enableProxyProtocol(server: ReturnType<typeof serve>): void {
+  if (config.proxyProtocol === "off") return;
+  installProxyProtocol(server as unknown as NetServer, {
+    onInvalid: (reason, peer) => {
+      console.warn(
+        `[ProxyProtocol] Dropped connection from ${peer ?? "unknown"}: ${reason}`,
+      );
+    },
+  });
+}
+
 function isRecoverablePipeError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const value = error as { code?: unknown; message?: unknown };
@@ -186,8 +216,11 @@ let sessionArchiveServiceForShutdown: SessionArchiveService | null = null;
 let sessionInteractionServiceForShutdown: SessionInteractionService | null =
   null;
 let interactionBrokerForShutdown: InteractionBroker | null = null;
+let tlsLoaderForShutdown: HotReloadableTlsLoader | null = null;
+let dedicatedTlsServerForShutdown: ReturnType<typeof serve> | null = null;
 let isShuttingDown = false;
 let disposeSessionDisplays: (() => void) | undefined;
+const externalRuntimeAttachAbort = new AbortController();
 
 /**
  * Graceful shutdown handler.
@@ -202,6 +235,7 @@ async function gracefulShutdown(signal: string, exitCode = 0): Promise<void> {
   isShuttingDown = true;
 
   console.log(`[Shutdown] Received ${signal}, cleaning up...`);
+  externalRuntimeAttachAbort.abort();
   disposeSessionDisplays?.();
 
   if (feishuChannelRuntimeForShutdown) {
@@ -264,6 +298,28 @@ async function gracefulShutdown(signal: string, exitCode = 0): Promise<void> {
     }
   }
 
+  if (tlsLoaderForShutdown) {
+    tlsLoaderForShutdown.close();
+    tlsLoaderForShutdown = null;
+  }
+  if (dedicatedTlsServerForShutdown) {
+    try {
+      dedicatedTlsServerForShutdown.close();
+    } catch {
+      // Ignore close errors during shutdown
+    }
+    dedicatedTlsServerForShutdown = null;
+  }
+
+  try {
+    await closeAgyLanguageServerPool();
+  } catch (error) {
+    console.error(
+      "[Shutdown] Error closing Antigravity Language Server pool:",
+      error,
+    );
+  }
+
   closeCodexCorrelationDebugLogger();
   console.log("[Shutdown] Cleanup complete, exiting");
   process.exit(exitCode);
@@ -272,6 +328,7 @@ async function gracefulShutdown(signal: string, exitCode = 0): Promise<void> {
 // Register shutdown handlers early
 process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
 process.on("SIGINT", () => gracefulShutdown("SIGINT"));
+startEventLoopWatchdog("server");
 process.on("uncaughtException", (error) => {
   if (isRecoverablePipeError(error)) {
     console.warn(
@@ -457,7 +514,15 @@ console.log(
 // Helper to create watcher if directory exists
 function createWatcherIfExists(
   watchDir: string,
-  provider: "claude" | "gemini" | "codex" | "pi" | "cursor" | "mcode" | "dsh",
+  provider:
+    | "claude"
+    | "gemini"
+    | "codex"
+    | "pi"
+    | "cursor"
+    | "mcode"
+    | "agy"
+    | "dsh",
   ensureDirectory = false,
   persistent = false,
   periodicRescanOverrideMs?: number,
@@ -538,15 +603,27 @@ createWatcherIfExists(config.claudeSessionsDir, "claude", true, true);
 createWatcherIfExists(config.geminiSessionsDir, "gemini", false, true);
 createWatcherIfExists(config.codexSessionsDir, "codex", false, true);
 createWatcherIfExists(PI_SESSIONS_DIR, "pi", true, true);
-createWatcherIfExists(
+const cursorWatchDebounceMs =
+  process.platform === "darwin" || process.platform === "win32" ? 5_000 : 0;
+for (const cursorWatchDir of [
   CURSOR_ACP_SESSIONS_DIR,
-  "cursor",
-  false,
-  true,
-  process.platform === "darwin" || process.platform === "win32" ? 5_000 : 0,
-);
+  CURSOR_CHATS_DIR,
+  ...resolveCursorHostSessionsDirs(),
+]) {
+  createWatcherIfExists(
+    cursorWatchDir,
+    "cursor",
+    false,
+    true,
+    cursorWatchDebounceMs,
+  );
+}
 if (isProviderEnabled("mcode", config.enabledProviders)) {
   createWatcherIfExists(MCODE_SESSIONS_DIR, "mcode", false, true);
+}
+if (isProviderEnabled("agy", config.enabledProviders)) {
+  // Antigravity CLI transcripts (brain/<id>/.system_generated/logs/...).
+  createWatcherIfExists(AGY_BRAIN_DIR, "agy", false, true);
 }
 if (isProviderEnabled("dsh", config.enabledProviders)) {
   // Read-only DeepSeek Harness logs; dsh Web and the dsh CLI append here.
@@ -597,6 +674,7 @@ const recentsService = new RecentsService({ dataDir: config.dataDir });
 const authService = new AuthService({
   dataDir: config.dataDir,
   sessionTtlMs: config.authSessionTtlMs,
+  maxSessionTtlMs: config.authSessionMaxTtlMs,
   cookieSecret: config.authCookieSecret,
 });
 const installService = new InstallService({
@@ -786,98 +864,48 @@ async function startServer() {
           tokenFile: config.runtimeTokenFile,
         })
       : undefined;
-  if (configuredRuntimeController) {
-    const applyRuntimeEvent = async (event: BusEvent): Promise<void> => {
-      if (event.type === "session-id-changed") {
-        await sessionMetadataService.remapSessionId(
-          event.oldSessionId,
-          event.newSessionId,
-        );
-        if (event.executor) {
-          await sessionMetadataService.setExecutor(
-            event.newSessionId,
-            event.executor,
-          );
-        }
-        eventBus.emit(event);
-        eventBus.emit({
-          type: "session-metadata-changed",
-          sessionId: event.newSessionId,
-          projectId: event.projectId,
-          timestamp: new Date().toISOString(),
-        });
-        return;
-      }
-
-      eventBus.emit(
-        event.type === "worker-activity-changed"
-          ? { ...event, runtimeMode: "external" }
-          : event,
+  const applyRuntimeEvent = async (event: BusEvent): Promise<void> => {
+    if (event.type === "session-id-changed") {
+      await sessionMetadataService.remapSessionId(
+        event.oldSessionId,
+        event.newSessionId,
       );
-    };
-    let runtimeEventChain = Promise.resolve();
-    const enqueueRuntimeEvent = (event: BusEvent): Promise<void> => {
-      const work = runtimeEventChain
-        .catch(() => {})
-        .then(() => applyRuntimeEvent(event));
-      runtimeEventChain = work;
-      return work;
-    };
-
-    await configuredRuntimeController.start();
-    await configuredRuntimeController.updateProviderSettings({
-      claudeRemoteExecutors:
-        serverSettingsService.getSetting("remoteExecutors") ?? [],
-    });
-    const activitySubscription =
-      await configuredRuntimeController.subscribeActivity((event) => {
-        void enqueueRuntimeEvent(event).catch((error) => {
-          console.error("[AgentRuntime] Failed to apply runtime event:", error);
-        });
-      });
-    if (!activitySubscription) {
-      throw new Error("External agent runtime activity stream is unavailable");
-    }
-
-    // Delayed provider IDs can arrive while the web shell is being replaced.
-    // Replay those idempotent remaps before serving requests so metadata has a
-    // single durable owner in this process.
-    const replay = await configuredRuntimeController.replay({});
-    for (const record of replay) {
-      if (record.type !== "session-id-changed") continue;
-      const data = record.data as {
-        oldSessionId?: unknown;
-        newSessionId?: unknown;
-        projectId?: unknown;
-        executor?: unknown;
-      };
-      if (
-        typeof data.oldSessionId !== "string" ||
-        typeof data.newSessionId !== "string" ||
-        typeof data.projectId !== "string"
-      ) {
-        continue;
+      if (event.executor) {
+        await sessionMetadataService.setExecutor(
+          event.newSessionId,
+          event.executor,
+        );
       }
-      await enqueueRuntimeEvent({
-        type: "session-id-changed",
-        oldSessionId: data.oldSessionId,
-        newSessionId: data.newSessionId,
-        projectId: data.projectId as Extract<
-          BusEvent,
-          { type: "session-id-changed" }
-        >["projectId"],
-        executor: typeof data.executor === "string" ? data.executor : undefined,
-        timestamp: record.timestamp,
+      eventBus.emit(event);
+      eventBus.emit({
+        type: "session-metadata-changed",
+        sessionId: event.newSessionId,
+        projectId: event.projectId,
+        timestamp: new Date().toISOString(),
       });
+      return;
     }
-    console.log(
-      `[AgentRuntime] mode=external control=${config.runtimeControlUrl}`,
-    );
-  } else {
-    console.log("[AgentRuntime] mode=embedded");
-  }
 
-  const dshWebService = new DshWebService(path.join(config.dataDir, "dsh-web"));
+    eventBus.emit(
+      event.type === "worker-activity-changed"
+        ? { ...event, runtimeMode: "external" }
+        : event,
+    );
+  };
+  let runtimeEventChain = Promise.resolve();
+  const enqueueRuntimeEvent = (event: BusEvent): Promise<void> => {
+    const work = runtimeEventChain
+      .catch(() => {})
+      .then(() => applyRuntimeEvent(event));
+    runtimeEventChain = work;
+    return work;
+  };
+  console.log(
+    configuredRuntimeController
+      ? `[AgentRuntime] mode=external control=${config.runtimeControlUrl}`
+      : "[AgentRuntime] mode=embedded",
+  );
+
   const {
     app,
     sessionDisplayService,
@@ -887,7 +915,6 @@ async function startServer() {
     sessionCommandService,
     scanner,
   } = createApp({
-    dshWebService,
     projectsDir: config.claudeProjectsDir,
     idleTimeoutMs: config.idleTimeoutMs,
     defaultPermissionMode: config.defaultPermissionMode,
@@ -908,6 +935,7 @@ async function startServer() {
     recentsService,
     authService,
     authDisabled: config.authDisabled,
+    trustProxy: config.trustProxy,
     desktopAuthToken: config.desktopAuthToken,
     // Note: frontendProxy not passed - will be added below
     serverHost: "127.0.0.1", // Always report localhost as main binding
@@ -941,40 +969,54 @@ async function startServer() {
   await feishuChannelRuntime.start({ eventBus, sessionCommandService });
 
   if (configuredRuntimeController) {
-    const [activity, processes] = await Promise.all([
-      runtimeController.getWorkerActivity(),
-      runtimeController.listProcessSnapshots(),
-    ]);
-    eventBus.emit({
-      type: "worker-activity-changed",
-      ...activity,
-      runtimeMode: "external",
-      timestamp: new Date().toISOString(),
+    const publishRuntimeSnapshot = async (): Promise<void> => {
+      const [activity, processes] = await Promise.all([
+        runtimeController.getWorkerActivity(),
+        runtimeController.listProcessSnapshots(),
+      ]);
+      eventBus.emit({
+        type: "worker-activity-changed",
+        ...activity,
+        runtimeMode: "external",
+        timestamp: new Date().toISOString(),
+      });
+      for (const process of processes) {
+        eventBus.emit({
+          type: "session-status-changed",
+          sessionId: process.sessionId,
+          projectId: process.projectId,
+          ownership: {
+            owner: "self",
+            processId: process.id,
+            permissionMode: process.permissionMode,
+            modeVersion: process.modeVersion,
+          },
+          timestamp: new Date().toISOString(),
+        });
+        eventBus.emit({
+          type: "process-state-changed",
+          sessionId: process.sessionId,
+          projectId: process.projectId,
+          activity: process.state,
+          pendingInputType: pendingInputTypeFromRequest(
+            process.pendingInputRequest,
+          ),
+          timestamp: new Date().toISOString(),
+        });
+      }
+    };
+    // Serving must not wait on the runtime: a wedged runtime would otherwise
+    // keep the whole web UI down until it recovers.
+    void attachExternalRuntime({
+      runtime: configuredRuntimeController,
+      providerSettings: () => ({
+        claudeRemoteExecutors:
+          serverSettingsService.getSetting("remoteExecutors") ?? [],
+      }),
+      applyEvent: enqueueRuntimeEvent,
+      onAttached: publishRuntimeSnapshot,
+      signal: externalRuntimeAttachAbort.signal,
     });
-    for (const process of processes) {
-      eventBus.emit({
-        type: "session-status-changed",
-        sessionId: process.sessionId,
-        projectId: process.projectId,
-        ownership: {
-          owner: "self",
-          processId: process.id,
-          permissionMode: process.permissionMode,
-          modeVersion: process.modeVersion,
-        },
-        timestamp: new Date().toISOString(),
-      });
-      eventBus.emit({
-        type: "process-state-changed",
-        sessionId: process.sessionId,
-        projectId: process.projectId,
-        activity: process.state,
-        pendingInputType: pendingInputTypeFromRequest(
-          process.pendingInputRequest,
-        ),
-        timestamp: new Date().toISOString(),
-      });
-    }
   }
 
   const focusedPiScanner = isProviderEnabled("pi", config.enabledProviders)
@@ -1044,21 +1086,6 @@ async function startServer() {
   // This must use the same app instance that has the routes
   // We get wss for the unified upgrade handler (instead of using injectWebSocket)
   const { wss, upgradeWebSocket } = createNodeWebSocket({ app });
-
-  app.route(
-    "/",
-    createDshRoutes({
-      service: dshWebService,
-      basePath: config.basePath,
-      upgradeWebSocket,
-      auth: {
-        authService,
-        authDisabled: config.authDisabled,
-        desktopAuthToken: config.desktopAuthToken,
-        basePath: config.basePath,
-      },
-    }),
-  );
 
   // Add upload routes with WebSocket support
   // These must be added BEFORE the frontend proxy catch-all
@@ -1177,6 +1204,7 @@ async function startServer() {
       : serve({ fetch: app.fetch, port, hostname }, onReady);
 
     applyKeepAliveTuning(server);
+    enableProxyProtocol(server);
 
     server.on("error", (error: unknown) => {
       const err = error as NodeJS.ErrnoException;
@@ -1199,9 +1227,7 @@ async function startServer() {
       // When BASE_PATH is set, the API routes live at `${basePath}/api/*`;
       // upgrade routing must match the same prefix or WS handshakes for
       // `/yep/api/ws` end up at the frontend proxy and 404.
-      isApiPath: (urlPath) =>
-        urlPath.startsWith(`${config.basePath}/api`) ||
-        urlPath.startsWith(`${config.basePath}${DSH_WEB_PATH}/`),
+      isApiPath: (urlPath) => urlPath.startsWith(`${config.basePath}/api`),
       app,
       wss,
     });
@@ -1529,6 +1555,66 @@ async function startServer() {
     if (!result.success) {
       throw new Error(result.error ?? "Failed to bind CLI network socket");
     }
+  }
+
+  // Start optional dedicated HTTPS listener (e.g. TLS_PORT=8443 for TCP frp
+  // end-to-end TLS while keeping the primary HTTP port untouched for local
+  // scripts, deploy/hot-apply, Feishu runtime, and reverse proxies).
+  if (config.tlsPort > 0) {
+    const defaultCertPath = path.join(config.dataDir, "tls", "server.crt");
+    const defaultKeyPath = path.join(config.dataDir, "tls", "server.key");
+    const certPath = config.tlsCertPath ?? defaultCertPath;
+    const keyPath = config.tlsKeyPath ?? defaultKeyPath;
+
+    if (!fs.existsSync(certPath) || !fs.existsSync(keyPath)) {
+      throw new Error(
+        `TLS_PORT=${config.tlsPort} is enabled, but TLS certificate files were not found (${certPath}, ${keyPath}). Run scripts/setup-private-tls.sh or set TLS_CERT_PATH and TLS_KEY_PATH.`,
+      );
+    }
+
+    const tlsLoader = createHotReloadableTlsLoader({ certPath, keyPath });
+    tlsLoaderForShutdown = tlsLoader;
+    const certInfo = tlsLoader.getCertificateInfo();
+    const dedicatedTlsServer = serve(
+      {
+        fetch: app.fetch,
+        port: config.tlsPort,
+        hostname: config.tlsHost,
+        createServer: createHttpsServer,
+        serverOptions: tlsLoader.initialOptions,
+      },
+      (info) => {
+        console.log(
+          `[HTTPS] Dedicated TLS listener running at https://${config.tlsHost}:${info.port}${config.basePath}`,
+        );
+        if (certInfo) {
+          console.log(
+            `[HTTPS] Loaded certificate subject="${certInfo.subject}" san="${certInfo.subjectAltName ?? "none"}" validTo="${certInfo.validTo}"`,
+          );
+        }
+      },
+    );
+    applyKeepAliveTuning(dedicatedTlsServer);
+    enableProxyProtocol(dedicatedTlsServer);
+    tlsLoader.attachServer(dedicatedTlsServer as unknown as HttpsServer);
+    dedicatedTlsServerForShutdown = dedicatedTlsServer;
+    dedicatedTlsServer.on("error", (error: unknown) => {
+      const err = error as NodeJS.ErrnoException;
+      console.error(
+        `[HTTPS] Failed to bind https://${config.tlsHost}:${config.tlsPort}: ${err.message ?? "Unknown error"}`,
+      );
+      process.exit(1);
+    });
+    attachUnifiedUpgradeHandler(dedicatedTlsServer, {
+      frontendProxy,
+      isApiPath: (urlPath) => urlPath.startsWith(`${config.basePath}/api`),
+      app,
+      wss,
+    });
+    await waitForServerListening(
+      dedicatedTlsServer,
+      `https://${config.tlsHost}:${config.tlsPort}`,
+    );
   }
 
   // Start maintenance server on separate port (for out-of-band diagnostics)

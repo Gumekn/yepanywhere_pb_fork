@@ -8,6 +8,9 @@
   var NATIVE_PUSH_REQUEST_MESSAGE = "yep-anywhere:native-push-request";
   var NATIVE_PUSH_RESPONSE_MESSAGE = "yep-anywhere:native-push-response";
   var NATIVE_PUSH_DEBUG_MESSAGE = "yep-anywhere:native-push-debug";
+  // The framed app cannot keep its auth cookie (cross-site iframe), so it holds
+  // a bearer token and hands it here for the native watcher / approval actions.
+  var SESSION_TOKEN_MESSAGE = "yep-anywhere:mobile-shell-session-token";
   var CHANNEL_STORAGE_KEY = "yep-anywhere-mobile-channel";
   var ACTIVE_NODE_STORAGE_KEY = "yep-anywhere-mobile-active-node";
   var NODE_HISTORY_STORAGE_KEY = "yep-anywhere-mobile-node-history";
@@ -16,7 +19,10 @@
   // provider in front of it. This Mac mini has moved providers several times
   // (43.226.60.75 -> 39.106.200.1 -> 39.106.189.88), so retired public
   // endpoints go into DEPRECATED_DEFAULT_TCP_ORIGINS instead of lingering as
-  // separate, permanently unreachable nodes.
+  // separate, permanently unreachable nodes. When a non-default node moves
+  // (home: 47.95.254.240 -> 39.104.66.49 -> 8.137.212.122),
+  // RELOCATED_TCP_ORIGINS carries saved values to the same machine's new
+  // endpoint instead of the default node.
   var TCP_NODES = [
     {
       alias: "mini",
@@ -25,8 +31,8 @@
     },
     {
       alias: "home",
-      label: "47.95.254.240:5750",
-      origin: "http://47.95.254.240:5750"
+      label: "8.137.212.122:5750",
+      origin: "http://8.137.212.122:5750"
     }
   ];
   var DEFAULT_TCP_ORIGIN = TCP_NODES[0].origin;
@@ -35,6 +41,8 @@
     for (var index = 0; index < TCP_NODES.length; index += 1) {
       origins.push(TCP_NODES[index].origin);
     }
+    origins.push("https://air.yueyuan.uk");
+    origins.push("https://39.106.189.88:12345");
     return origins;
   })();
   var DEPRECATED_DEFAULT_TCP_ORIGINS = [
@@ -43,6 +51,10 @@
     "http://43.226.60.75:46789",
     "http://39.106.200.1:18022"
   ];
+  var RELOCATED_TCP_ORIGINS = {
+    "http://47.95.254.240:5750": "http://8.137.212.122:5750",
+    "http://39.104.66.49:5750": "http://8.137.212.122:5750"
+  };
   var NODE_HISTORY_LIMIT = 8;
   var TARGET_CHANGE_PATH = "/yep/projects";
   var APP_READY_TIMEOUT_MS = 12000;
@@ -96,7 +108,7 @@
       connectionFailed: "Could not verify Yep Anywhere at {target}",
       connectionFailedHint:
         "The server may be offline or the address may have changed. Update the address or retry.",
-      invalidNode: "Enter a server as host:port or http(s)://host:port",
+      invalidNode: "Enter a server as host:port or https://host[:port]",
       ready: "Ready",
       connecting: "Connecting",
       failed: "Timed out",
@@ -141,7 +153,7 @@
       stillConnecting: "仍在连接 {target}",
       connectionFailed: "无法确认 {target} 上的 Yep Anywhere 已就绪",
       connectionFailedHint: "服务器可能已离线或地址已变化，请修改地址或重试。",
-      invalidNode: "请输入 host:端口 或 http(s)://host:端口",
+      invalidNode: "请输入 host:端口 或 https://域名[:端口]",
       ready: "已连接",
       connecting: "连接中",
       failed: "连接超时",
@@ -340,14 +352,18 @@
     var trimmed = value.trim().replace(/\s+/g, "");
     if (!trimmed) return null;
 
-    var candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)
-      ? trimmed
-      : "http://" + trimmed;
+    var hasExplicitProtocol = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
+    var candidate = hasExplicitProtocol ? trimmed : "http://" + trimmed;
 
     try {
       var url = new URL(candidate);
       if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-      if (!url.hostname || !url.port) return null;
+      if (!url.hostname) return null;
+      var allowsDefaultHttpsPort =
+        hasExplicitProtocol &&
+        url.protocol === "https:" &&
+        url.hostname.indexOf(".") !== -1;
+      if (!url.port && !allowsDefaultHttpsPort) return null;
 
       var origin = url.protocol + "//" + url.host;
       return {
@@ -382,7 +398,7 @@
   }
 
   function targetFromNodeInput(value) {
-    var node = normalizeNodeInput(value);
+    var node = relocateNode(normalizeNodeInput(value));
     if (!node) return null;
 
     var displayLabel = getNodeDisplayLabel(node);
@@ -396,12 +412,27 @@
     };
   }
 
+  function relocateNode(node) {
+    if (!node) return node;
+    var relocated = Object.prototype.hasOwnProperty.call(
+      RELOCATED_TCP_ORIGINS,
+      node.origin
+    )
+      ? RELOCATED_TCP_ORIGINS[node.origin]
+      : null;
+    return relocated ? normalizeNodeInput(relocated) : node;
+  }
+
   function getStoredActiveNode() {
     var value = readStorage(ACTIVE_NODE_STORAGE_KEY);
-    var node = value ? normalizeNodeInput(value) : null;
-    if (node && isDeprecatedDefaultNode(node.origin)) {
+    var stored = value ? normalizeNodeInput(value) : null;
+    if (stored && isDeprecatedDefaultNode(stored.origin)) {
       removeStorage(ACTIVE_NODE_STORAGE_KEY);
       return null;
+    }
+    var node = relocateNode(stored);
+    if (node && stored && node.origin !== stored.origin) {
+      writeStorage(ACTIVE_NODE_STORAGE_KEY, node.origin);
     }
     return node;
   }
@@ -417,7 +448,7 @@
     var seen = {};
 
     for (var index = 0; index < nodes.length; index += 1) {
-      var node = normalizeNodeInput(nodes[index]);
+      var node = relocateNode(normalizeNodeInput(nodes[index]));
       if (node && isDeprecatedDefaultNode(node.origin)) continue;
       if (!node || seen[node.origin]) continue;
       seen[node.origin] = true;
@@ -515,6 +546,27 @@
     } catch (error) {
       logNativePush(
         "configure session watcher failed: " +
+          (error && error.message ? error.message : "unknown")
+      );
+    }
+  }
+
+  function forwardSessionTokenToNative(origin, token) {
+    if (typeof origin !== "string" || !/^https?:\/\//.test(origin)) return;
+    var value = typeof token === "string" ? token : "";
+    try {
+      if (
+        window.YepNativePush &&
+        typeof window.YepNativePush.setSessionToken === "function"
+      ) {
+        window.YepNativePush.setSessionToken(origin, value);
+        logNativePush(
+          "session token " + (value ? "stored" : "cleared") + " origin=" + origin
+        );
+      }
+    } catch (error) {
+      logNativePush(
+        "session token forward failed: " +
           (error && error.message ? error.message : "unknown")
       );
     }
@@ -738,7 +790,11 @@
         var button = document.createElement("button");
         button.type = "button";
         button.className = "shell-loader__history-button";
-        if (activeTarget && activeTarget.nodeOrigin === node.origin) {
+        if (
+          activeTarget &&
+          (activeTarget.nodeOrigin === node.origin ||
+            activeTarget.origin === node.origin)
+        ) {
           button.className += " is-active";
         }
         button.textContent = getNodeDisplayLabel(node);
@@ -1189,6 +1245,11 @@
 
         if (event.data.type === THEME_MESSAGE) {
           applyAppTheme(event.data.theme, event.data.resolvedTheme);
+          return;
+        }
+
+        if (event.data.type === SESSION_TOKEN_MESSAGE) {
+          forwardSessionTokenToNative(event.origin, event.data.token);
           return;
         }
 
