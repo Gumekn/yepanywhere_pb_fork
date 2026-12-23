@@ -62,6 +62,7 @@ and this independent release line uses calendar versions in `YYYY.M.N` format.
 - 会话消息底部的时间戳不再只显示「时:分」：当天的消息仍显示 `21:50`，更早的消息带上日期，规则与侧栏会话列表一致（昨天 → `昨天 21:50`，一周内 → `周一 21:50`，今年内 → `5月20日 21:50`，跨年 → `2024-05-20 21:50`）。悬停仍显示完整时间。
 
 ### Fixed
+- 修复发布包构建时运行时依赖锁缺少 KaTeX 及其 commander 依赖、导致 `pnpm build:bundle` 失败的问题，确保发布的 bundle 可以正常渲染数学公式。
 - 修复新建会话与报告划词 AI 分析对话框在默认 provider 尚未加载完成时就能点击开始的问题：provider 信息就绪前开始按钮保持禁用，提交入口也会拒绝空 provider，避免会话以未指定的 provider 启动。
 - 修复直接通过 URL 冷启动或刷新打开新建会话（`/new-session`）、代理列表（`/agents`）、设置（`/settings`）、终端（`/terminal`）、文件查看（`/file`）、活动流（`/activity`）及无效会话定位（`/sessions/:sessionId`）页面时，因未调用 `useHideSplashOnReady` 导致 `#splash` 启动遮罩持续停留 6 秒安全兜底超时的问题。
 - 从源头修复 Antigravity（`agy`）子 Agent 工具调用倒挂在主会话最终答复下方及会话结束后误挂「后台运行」的问题：
