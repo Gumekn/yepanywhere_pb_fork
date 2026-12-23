@@ -60,6 +60,7 @@ and this independent release line uses calendar versions in `YYYY.M.N` format.
 - 会话消息底部的时间戳不再只显示「时:分」：当天的消息仍显示 `21:50`，更早的消息带上日期，规则与侧栏会话列表一致（昨天 → `昨天 21:50`，一周内 → `周一 21:50`，今年内 → `5月20日 21:50`，跨年 → `2024-05-20 21:50`）。悬停仍显示完整时间。
 
 ### Fixed
+- 修复新建会话与报告划词 AI 分析对话框在默认 provider 尚未加载完成时就能点击开始的问题：provider 信息就绪前开始按钮保持禁用，提交入口也会拒绝空 provider，避免会话以未指定的 provider 启动。
 - 修复直接通过 URL 冷启动或刷新打开新建会话（`/new-session`）、代理列表（`/agents`）、设置（`/settings`）、终端（`/terminal`）、文件查看（`/file`）、活动流（`/activity`）及无效会话定位（`/sessions/:sessionId`）页面时，因未调用 `useHideSplashOnReady` 导致 `#splash` 启动遮罩持续停留 6 秒安全兜底超时的问题。
 - 从源头修复 Antigravity（`agy`）子 Agent 工具调用倒挂在主会话最终答复下方及会话结束后误挂「后台运行」的问题：
   - **识别并隔离桥接子会话工具流**：`agy acp` 在父会话 `session/update` 通道转发子会话（`invoke_subagent` / Swarm Worker）工具事件时使用 `<childConversationId>:<callId>` 复合调用 ID；现已在 `AgyProvider` 与 `markSubagent` 源头拆分该前缀，还原局部 `callId` 并标注 `isSubagent: true` / `agentId`（历史 runtime 事件日志回放同步归一化），使其不再混入父会话 `overlay`、不截断父会话流式文本，空闲期间到达的后台 Worker 工具更新也不再误触发父会话自主轮次。

@@ -1753,6 +1753,7 @@ export function NewSessionForm({
       Boolean(rawTrimmedMessage) || pendingFiles.length > 0 || canSubmitEmpty;
     if (
       !projectId ||
+      !selectedProviderInfo ||
       !hasContent ||
       isStarting ||
       restoringFiles ||
@@ -2217,6 +2218,7 @@ export function NewSessionForm({
             disabled={
               isStarting ||
               restoringFiles ||
+              !selectedProviderInfo ||
               Boolean(startRetryBlockedMessage) ||
               Boolean(selectedProviderInfo?.unavailableReason) ||
               !hasContent ||
