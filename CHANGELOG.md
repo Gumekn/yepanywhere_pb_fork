@@ -8,6 +8,7 @@ and this independent release line uses calendar versions in `YYYY.M.N` format.
 ## [Unreleased]
 
 ### Added
+- Markdown 渲染接入 KaTeX 数学公式支持：服务端 `safe-markdown` 与流式分块器 `BlockDetector` 统一支持块级公式（`$$...$$`、`\[...\]`，含多行与段落/列表项内嵌写法）和行内公式（`$...$`、`\(...\)`），在 Markdown 解析前保护 LaTeX 反斜杠转义（如 `\!`、`\;`、`y_{i,<t}`）并通过安全占位符保留 `sanitize-html` 对非公式 HTML 的严格过滤，同时避开货币金额（如 `$5-$10`）、环境变量（如 `$HOME/$PATH`）与代码块误判；客户端引入 KaTeX 样式表与独立字体资源（兼容生产 CSP `font-src 'self'`），支持长公式横向滚动并随全局与报告字号缩放。
 - DeepSeek Harness（`dsh`）升级为全功能原生 provider，并移除早期的内嵌 `dsh web` 代理页面与只读会话限制：
   - 新增随包分发的 Cordis 桥接插件 `packages/server/resources/dsh-yep-bridge.mjs`（通过 `dsh --profile sdk --patch` 挂载）与服务端 `DshProvider`，完整支持逐 token 实时流式输出（思考 + 正文 + 工具调用与结果）、turn 内实时 `steer` 与优雅中断、工具审批与 `acceptEdits` 细粒度自动放行、结构化问答（`AskUserQuestion`）与计划审查（`ExitPlanMode`）、会话内动态切换模型与推理强度（`reasoningEffort`）、原生权限预设与计划模式、手动与离线上下文压缩（`/compact`）、目标控制（`/goal`）、斜杠命令与技能目录、图片/文件附件以及源保留式历史消息编辑分支（`session/fork`）。
   - 彻底移除内嵌 `dsh web` 进程管理、`/api/dsh/*` 与 `/apps/dsh/*` 代理路由、侧栏 `dsh` 页面入口及 `ReadOnlySessionBar`，并将 `dsh` 纳入 `activeProviders` 与常规 CLI 更新管理（支持静态识别固定 Node 24 版本的 `~/.local/bin/dsh` 包装脚本）。详情见 `docs/project/dsh-web.md`。

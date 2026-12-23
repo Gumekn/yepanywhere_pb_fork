@@ -17,6 +17,11 @@ import {
   type Tokens,
 } from "marked";
 import sanitizeHtml from "sanitize-html";
+import {
+  blockMathExtension,
+  inlineMathExtension,
+  withSafeMathPlaceholders,
+} from "./math-markdown.js";
 
 const ALLOWED_LINK_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
 const ALLOWED_IMAGE_PROTOCOLS = new Set(["http:", "https:"]);
@@ -640,6 +645,7 @@ function createMarkdownRenderer(options: SafeMarkdownOptions = {}): Marked {
     gfm: true,
   });
   instance.use({
+    extensions: [blockMathExtension, inlineMathExtension],
     renderer: createRenderer(options),
     tokenizer: {
       emStrong(src, maskedSrc, prevChar) {
@@ -728,11 +734,13 @@ export function renderSafeMarkdown(
   const renderer = rendererFor(options);
   const { markdown: markdownWithPlaceholders, replacements } =
     extractDetailsBlocks(markdown, 0, options);
-  const rendered = renderer.parse(markdownWithPlaceholders, {
-    async: false,
+  const sanitized = withSafeMathPlaceholders(markdownWithPlaceholders, () => {
+    const rendered = renderer.parse(markdownWithPlaceholders, {
+      async: false,
+    });
+    const html = typeof rendered === "string" ? rendered : "";
+    return sanitizeHtml(html, MARKDOWN_SANITIZE_OPTIONS);
   });
-  const html = typeof rendered === "string" ? rendered : "";
-  const sanitized = sanitizeHtml(html, MARKDOWN_SANITIZE_OPTIONS);
   return restoreDetailsBlocks(sanitized, replacements).trim();
 }
 
@@ -748,11 +756,13 @@ function renderSafeMarkdownNested(
   const renderer = rendererFor(options);
   const { markdown: markdownWithPlaceholders, replacements } =
     extractDetailsBlocks(markdown, depth, options);
-  const rendered = renderer.parse(markdownWithPlaceholders, {
-    async: false,
+  const sanitized = withSafeMathPlaceholders(markdownWithPlaceholders, () => {
+    const rendered = renderer.parse(markdownWithPlaceholders, {
+      async: false,
+    });
+    const html = typeof rendered === "string" ? rendered : "";
+    return sanitizeHtml(html, MARKDOWN_SANITIZE_OPTIONS);
   });
-  const html = typeof rendered === "string" ? rendered : "";
-  const sanitized = sanitizeHtml(html, MARKDOWN_SANITIZE_OPTIONS);
   return restoreDetailsBlocks(sanitized, replacements).trim();
 }
 
@@ -761,20 +771,24 @@ function renderSafeMarkdownWithoutDetails(
   options: SafeMarkdownOptions,
 ): string {
   const renderer = rendererFor(options);
-  const rendered = renderer.parse(markdown, { async: false });
-  const html = typeof rendered === "string" ? rendered : "";
-  return sanitizeHtml(html, MARKDOWN_SANITIZE_OPTIONS).trim();
+  return withSafeMathPlaceholders(markdown, () => {
+    const rendered = renderer.parse(markdown, { async: false });
+    const html = typeof rendered === "string" ? rendered : "";
+    return sanitizeHtml(html, MARKDOWN_SANITIZE_OPTIONS);
+  }).trim();
 }
 
 export function renderSafeInlineMarkdown(
   markdown: string,
   options: SafeMarkdownOptions = {},
 ): string {
-  const rendered = rendererFor(options).parseInline(markdown, {
-    async: false,
+  return withSafeMathPlaceholders(markdown, () => {
+    const rendered = rendererFor(options).parseInline(markdown, {
+      async: false,
+    });
+    const html = typeof rendered === "string" ? rendered : "";
+    return sanitizeHtml(html, MARKDOWN_SANITIZE_OPTIONS);
   });
-  const html = typeof rendered === "string" ? rendered : "";
-  return sanitizeHtml(html, MARKDOWN_SANITIZE_OPTIONS);
 }
 
 function extractDetailsBlocks(
@@ -887,9 +901,9 @@ function restoreDetailsBlocks(
     const escaped = escapeRegExp(placeholder);
     restored = restored.replace(
       new RegExp(`<p>\\s*${escaped}\\s*</p>`, "g"),
-      detailsHtml,
+      () => detailsHtml,
     );
-    restored = restored.replace(new RegExp(escaped, "g"), detailsHtml);
+    restored = restored.replace(new RegExp(escaped, "g"), () => detailsHtml);
   }
   return restored;
 }

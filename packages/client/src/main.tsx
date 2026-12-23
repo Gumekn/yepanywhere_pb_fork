@@ -22,6 +22,7 @@ import { NavigationLayout } from "./layouts";
 import { startSessionPrefetch } from "./lib/sessionPrefetch";
 import { matchShareRoute } from "./lib/sessionShareLinks";
 import { armSplashSafety } from "./lib/splash";
+import "katex/dist/katex.min.css";
 import "./styles/index.css";
 
 const ActivityPage = lazy(() =>

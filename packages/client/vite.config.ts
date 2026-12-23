@@ -60,6 +60,12 @@ export default defineConfig({
   clearScreen: false,
   base: basePath,
   build: {
+    // Keep font files (including small KaTeX .woff2 fonts like Size3) emitted
+    // as separate assets instead of data: URIs so CSP `font-src 'self'` allows them.
+    assetsInlineLimit(filePath) {
+      if (/\.(?:woff2?|ttf|otf|eot)$/i.test(filePath)) return false;
+      return undefined;
+    },
     rollupOptions: {
       output: {
         manualChunks(id) {

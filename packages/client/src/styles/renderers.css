@@ -522,6 +522,37 @@
   outline-offset: 2px;
 }
 
+/* KaTeX math blocks and inline formulas (server-rendered) */
+.markdown-math-block {
+  display: block;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  margin: var(--space-2) 0;
+  padding: var(--space-1) 0;
+}
+
+.markdown-math-block:focus-visible {
+  outline: 2px solid var(--link-color);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+.markdown-math-block .katex-display {
+  margin: 0;
+}
+
+.markdown-math-inline {
+  max-width: 100%;
+}
+
+.markdown-math-inline .katex,
+.markdown-math-block .katex {
+  color: inherit;
+}
+
 .text-block table {
   border-collapse: collapse;
   margin: var(--space-2) 0;
