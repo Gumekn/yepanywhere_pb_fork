@@ -118,6 +118,54 @@ import type { Message, Session, SessionNavigationState } from "../types";
 import { getSessionDisplayTitle } from "../utils";
 import { SessionComposer, SessionTranscript } from "./SessionStreamPanes";
 
+export interface EmbeddedSessionChange {
+  sessionId: string;
+  branchId?: string;
+  navigationState?: SessionNavigationState | null;
+  replace?: boolean;
+}
+
+export interface EmbeddedSessionViewProps {
+  projectId: string;
+  sessionId: string;
+  branchId?: string;
+  initialNavigationState?: SessionNavigationState | null;
+  onSessionChange?: (change: EmbeddedSessionChange) => void;
+  onClose?: () => void;
+  closeLabel?: string;
+  openFullSessionLabel?: string;
+}
+
+export function EmbeddedSessionView({
+  projectId,
+  sessionId,
+  branchId,
+  initialNavigationState,
+  onSessionChange,
+  onClose,
+  closeLabel,
+  openFullSessionLabel,
+}: EmbeddedSessionViewProps) {
+  return (
+    <StreamingMarkdownProvider>
+      <TranscriptRendererProvider>
+        <SessionPageContent
+          key={`${projectId}:${sessionId}`}
+          projectId={projectId}
+          sessionId={sessionId}
+          embedded
+          initialBranchId={branchId}
+          initialNavigationState={initialNavigationState}
+          onSessionChange={onSessionChange}
+          onClose={onClose}
+          closeLabel={closeLabel}
+          openFullSessionLabel={openFullSessionLabel}
+        />
+      </TranscriptRendererProvider>
+    </StreamingMarkdownProvider>
+  );
+}
+
 export function SessionPage() {
   const { projectId, sessionId } = useParams<{
     projectId: string;
@@ -257,9 +305,23 @@ const NO_PROVIDER_COMMANDS: SlashCommand[] = [];
 function SessionPageContent({
   projectId,
   sessionId,
+  embedded = false,
+  initialBranchId,
+  initialNavigationState,
+  onSessionChange,
+  onClose,
+  closeLabel,
+  openFullSessionLabel,
 }: {
   projectId: string;
   sessionId: string;
+  embedded?: boolean;
+  initialBranchId?: string;
+  initialNavigationState?: SessionNavigationState | null;
+  onSessionChange?: (change: EmbeddedSessionChange) => void;
+  onClose?: () => void;
+  closeLabel?: string;
+  openFullSessionLabel?: string;
 }) {
   const { t } = useI18n();
   const { openSidebar, isWideScreen } = useNavigationLayout();
@@ -268,18 +330,62 @@ function SessionPageContent({
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
-  const selectedBranchId = searchParams.get("branch") || undefined;
-  const displayHistoryEnabled = searchParams.get("history") !== "legacy";
+  const [embeddedBranchId, setEmbeddedBranchId] = useState<string | undefined>(
+    initialBranchId,
+  );
+  useEffect(() => {
+    setEmbeddedBranchId(initialBranchId);
+  }, [initialBranchId]);
+  const selectedBranchId = embedded
+    ? embeddedBranchId
+    : searchParams.get("branch") || undefined;
+  const displayHistoryEnabled = embedded
+    ? true
+    : searchParams.get("history") !== "legacy";
   // Get initial status and title from navigation state (passed by NewSessionPage)
   // This allows SSE to connect immediately and show optimistic title without waiting for getSession
   // Also get provider so provider-specific controls can render immediately
-  const navState = location.state as SessionNavigationState | null;
+  const navState = embedded
+    ? (initialNavigationState ?? null)
+    : (location.state as SessionNavigationState | null);
   const initialStatus = navState?.initialStatus;
   const initialTitle = navState?.initialTitle;
   const initialProvider = navState?.initialProvider;
   const initialBranchFocus = resolveBranchNavigationFocus(
     navState,
     selectedBranchId,
+  );
+
+  const navigateToSession = useCallback(
+    (
+      nextSessionId: string,
+      options?: {
+        branchId?: string;
+        replace?: boolean;
+        state?: SessionNavigationState | null;
+      },
+    ) => {
+      if (embedded && onSessionChange) {
+        onSessionChange({
+          sessionId: nextSessionId,
+          branchId: options?.branchId,
+          navigationState: options?.state,
+          replace: options?.replace,
+        });
+        return;
+      }
+      const query = options?.branchId
+        ? `?${new URLSearchParams({ branch: options.branchId }).toString()}`
+        : "";
+      navigate(
+        `${basePath}/projects/${projectId}/sessions/${nextSessionId}${query}`,
+        {
+          replace: options?.replace,
+          state: options?.state,
+        },
+      );
+    },
+    [basePath, embedded, navigate, onSessionChange, projectId],
   );
 
   // Get streaming markdown context for server-rendered markdown streaming
@@ -371,7 +477,7 @@ function SessionPageContent({
 
   // Dismiss cold-start splash once the session has loaded (covers deep-link
   // launches that land directly on a session URL).
-  useHideSplashOnReady(!loading || error !== null);
+  useHideSplashOnReady(!embedded && (!loading || error !== null));
   const preprocessCacheRef = useRef<PreprocessMessagesCache | null>(null);
 
   // Developer mode settings
@@ -462,9 +568,10 @@ function SessionPageContent({
   );
   const [sideVisible, setSideVisible] = useState(false);
   const hasSideConversation =
-    effectiveProvider === "codex" ||
-    effectiveProvider === "pi" ||
-    effectiveProvider === "agy";
+    !embedded &&
+    (effectiveProvider === "codex" ||
+      effectiveProvider === "pi" ||
+      effectiveProvider === "agy");
   const side = useSideConversation(
     actualSessionId,
     hasSideConversation,
@@ -567,21 +674,22 @@ function SessionPageContent({
         sessionBranchState,
       );
       if (target.crossesSession) {
-        const nextSearch = new URLSearchParams({ branch: target.branchId });
-        navigate(
-          `${basePath}/projects/${projectId}/sessions/${target.sessionId}?${nextSearch.toString()}`,
-          {
-            state: {
-              initialProvider: effectiveProvider,
-              targetBranchId: target.focusBranchId,
-              targetMessageId: target.focusMessageId,
-            },
+        navigateToSession(target.sessionId, {
+          branchId: target.branchId,
+          state: {
+            initialProvider: effectiveProvider,
+            targetBranchId: target.focusBranchId,
+            targetMessageId: target.focusMessageId,
           },
-        );
+        });
         return;
       }
 
       setPendingBranchFocusId(branchId);
+      if (embedded) {
+        setEmbeddedBranchId(branchId);
+        return;
+      }
       setSearchParams(
         (current) => {
           const next = new URLSearchParams(current);
@@ -592,10 +700,9 @@ function SessionPageContent({
       );
     },
     [
-      basePath,
       effectiveProvider,
-      navigate,
-      projectId,
+      embedded,
+      navigateToSession,
       sessionBranchState,
       sessionId,
       setSearchParams,
@@ -638,6 +745,10 @@ function SessionPageContent({
   const clearSelectedBranchAfterEdit = useCallback(() => {
     setPendingBranchFocusId(null);
     if (!selectedBranchId) return;
+    if (embedded) {
+      setEmbeddedBranchId(undefined);
+      return;
+    }
     setSearchParams(
       (current) => {
         const next = new URLSearchParams(current);
@@ -646,7 +757,7 @@ function SessionPageContent({
       },
       { replace: true },
     );
-  }, [selectedBranchId, setSearchParams]);
+  }, [embedded, selectedBranchId, setSearchParams]);
 
   useEffect(() => clearEditBranchRefreshTimer, [clearEditBranchRefreshTimer]);
 
@@ -861,22 +972,12 @@ function SessionPageContent({
   useEffect(() => {
     if (actualSessionId && actualSessionId !== sessionId) {
       // Use replace to avoid creating a history entry for the temp ID
-      navigate(
-        `${basePath}/projects/${projectId}/sessions/${actualSessionId}`,
-        {
-          replace: true,
-          state: location.state, // Preserve initial state for seamless transition
-        },
-      );
+      navigateToSession(actualSessionId, {
+        replace: true,
+        state: navState, // Preserve initial state for seamless transition
+      });
     }
-  }, [
-    actualSessionId,
-    sessionId,
-    projectId,
-    navigate,
-    location.state,
-    basePath,
-  ]);
+  }, [actualSessionId, sessionId, navigateToSession, navState]);
 
   // File attachment state. Persisted alongside the draft text so the inline
   // `@[name]` tokens keep working after navigating away and back.
@@ -1509,20 +1610,17 @@ function SessionPageContent({
           // This optimistic message belongs to the unchanged source page.
           // The fork receives its own provider echo/history after navigation.
           removePendingMessage(tempId);
-          navigate(
-            `${basePath}/projects/${projectId}/sessions/${result.sessionId}`,
-            {
-              state: {
-                initialStatus: {
-                  owner: "self",
-                  processId: result.processId,
-                },
-                initialProvider: effectiveProvider,
-                initialTitle: session?.title ?? undefined,
-                refreshBranchAfterNavigation: true,
+          navigateToSession(result.sessionId, {
+            state: {
+              initialStatus: {
+                owner: "self",
+                processId: result.processId,
               },
+              initialProvider: effectiveProvider,
+              initialTitle: session?.title ?? undefined,
+              refreshBranchAfterNavigation: true,
             },
-          );
+          });
         } else if (editSubmission.kind === "claude-resume") {
           historicalEditPostAttempted = true;
           const result = await requireStartedHistoricalEdit(
@@ -1545,9 +1643,7 @@ function SessionPageContent({
           clearSelectedBranchAfterEdit();
           queueEditBranchRefresh(text);
           if (result.sessionId !== sessionId) {
-            navigate(
-              `${basePath}/projects/${projectId}/sessions/${result.sessionId}`,
-            );
+            navigateToSession(result.sessionId);
           } else {
             reconnectStream();
           }
@@ -1576,21 +1672,18 @@ function SessionPageContent({
           // This pending bubble belongs to the old page. The new session gets
           // its own provider echo/history after navigation.
           removePendingMessage(tempId);
-          navigate(
-            `${basePath}/projects/${projectId}/sessions/${result.sessionId}`,
-            {
-              state: {
-                initialStatus: {
-                  owner: "self",
-                  processId: result.processId,
-                },
-                initialProvider: effectiveProvider,
-                // Metadata can load before the edited prompt reaches the
-                // fork's file; poll until its branch switcher is derivable.
-                refreshBranchAfterNavigation: true,
+          navigateToSession(result.sessionId, {
+            state: {
+              initialStatus: {
+                owner: "self",
+                processId: result.processId,
               },
+              initialProvider: effectiveProvider,
+              // Metadata can load before the edited prompt reaches the
+              // fork's file; poll until its branch switcher is derivable.
+              refreshBranchAfterNavigation: true,
             },
-          );
+          });
         } else if (editSubmission.kind === "start-new") {
           // Existing Claude behavior for its first prompt: no ancestor exists.
           historicalEditPostAttempted = true;
@@ -1607,9 +1700,7 @@ function SessionPageContent({
           setEditRewind(null);
           draftControlsRef.current?.clearDraft();
           removePendingMessage(tempId);
-          navigate(
-            `${basePath}/projects/${projectId}/sessions/${result.sessionId}`,
-          );
+          navigateToSession(result.sessionId);
         } else if (editSubmission.kind === "invalid-codex-boundary") {
           throw new Error("Could not determine Codex fork point");
         } else {
@@ -1668,9 +1759,7 @@ function SessionPageContent({
         // Update status to trigger SSE connection
         setStatus({ owner: "self", processId: result.processId });
         if (result.sessionId !== sessionId) {
-          navigate(
-            `${basePath}/projects/${projectId}/sessions/${result.sessionId}`,
-          );
+          navigateToSession(result.sessionId);
         }
       } else {
         // Queue to existing process with current permission mode and thinking setting
@@ -1757,9 +1846,7 @@ function SessionPageContent({
           }
           setStatus({ owner: "self", processId: result.processId });
           if (result.sessionId !== sessionId) {
-            navigate(
-              `${basePath}/projects/${projectId}/sessions/${result.sessionId}`,
-            );
+            navigateToSession(result.sessionId);
           }
           draftControlsRef.current?.clearDraft();
           return;
@@ -2316,7 +2403,7 @@ function SessionPageContent({
     getArchiveBlockReasonForState(status.owner, processState);
 
   // Update browser tab title
-  useDocumentTitle(project?.name, displayTitle);
+  useDocumentTitle(project?.name, displayTitle, !embedded);
 
   const handleStartEditingTitle = () => {
     setRenameValue(displayTitle);
@@ -2594,9 +2681,7 @@ function SessionPageContent({
         },
         onTitleGenerationStateChange: setIsGeneratingTitle,
         onClone: (newSessionId) => {
-          navigate(
-            `${basePath}/projects/${projectId}/sessions/${newSessionId}`,
-          );
+          navigateToSession(newSessionId);
         },
         onTerminate: handleTerminate,
         onCompact:
@@ -2623,27 +2708,33 @@ function SessionPageContent({
       }
     : undefined;
 
+  const fullSessionUrl = `${basePath}/projects/${projectId}/sessions/${actualSessionId}`;
+
   const content = (
     <div
       className={
-        isWideScreen
-          ? "main-content-wrapper session-main-wrapper"
-          : "main-content-mobile"
+        embedded
+          ? "embedded-session-view"
+          : isWideScreen
+            ? "main-content-wrapper session-main-wrapper"
+            : "main-content-mobile"
       }
     >
       <div
-        inert={sideVisible && !isWideScreen ? true : undefined}
+        inert={!embedded && sideVisible && !isWideScreen ? true : undefined}
         className={
-          isWideScreen
-            ? "main-content-constrained"
-            : "main-content-mobile-inner"
+          embedded
+            ? "embedded-session-view-inner"
+            : isWideScreen
+              ? "main-content-constrained"
+              : "main-content-mobile-inner"
         }
       >
         <header className="session-header">
           <div className="session-header-inner">
             <div className="session-header-left">
               {/* Desktop sidebar controls live in the sidebar itself. */}
-              {!isWideScreen && (
+              {!embedded && !isWideScreen && (
                 <button
                   type="button"
                   className="sidebar-toggle"
@@ -2655,7 +2746,7 @@ function SessionPageContent({
                 </button>
               )}
               {/* Project breadcrumb */}
-              {project?.name && (
+              {!embedded && project?.name && (
                 <Link
                   to={`${basePath}/sessions?project=${projectId}`}
                   className="project-breadcrumb"
@@ -2740,36 +2831,37 @@ function SessionPageContent({
               >
                 <SessionSearchIcon />
               </button>
-              {(!isWideScreen || !isInspectorExpanded || sideVisible) && (
-                <button
-                  type="button"
-                  className="session-inspector-toggle"
-                  onClick={() => {
-                    setSideVisible(false);
-                    if (isWideScreen) {
-                      setInspectorExpanded(true);
-                    } else {
-                      setInspectorDrawerOpen(true);
+              {!embedded &&
+                (!isWideScreen || !isInspectorExpanded || sideVisible) && (
+                  <button
+                    type="button"
+                    className="session-inspector-toggle"
+                    onClick={() => {
+                      setSideVisible(false);
+                      if (isWideScreen) {
+                        setInspectorExpanded(true);
+                      } else {
+                        setInspectorDrawerOpen(true);
+                      }
+                    }}
+                    title={
+                      isWideScreen
+                        ? t("sessionInspectorExpand")
+                        : t("sessionInspectorOpen")
                     }
-                  }}
-                  title={
-                    isWideScreen
-                      ? t("sessionInspectorExpand")
-                      : t("sessionInspectorOpen")
-                  }
-                  aria-label={
-                    isWideScreen
-                      ? t("sessionInspectorExpand")
-                      : t("sessionInspectorOpen")
-                  }
-                  aria-controls="session-inspector-panel"
-                  aria-expanded={
-                    isWideScreen ? isInspectorExpanded : isInspectorDrawerOpen
-                  }
-                >
-                  <SessionOutlineIcon />
-                </button>
-              )}
+                    aria-label={
+                      isWideScreen
+                        ? t("sessionInspectorExpand")
+                        : t("sessionInspectorOpen")
+                    }
+                    aria-controls="session-inspector-panel"
+                    aria-expanded={
+                      isWideScreen ? isInspectorExpanded : isInspectorDrawerOpen
+                    }
+                  >
+                    <SessionOutlineIcon />
+                  </button>
+                )}
               {!loading && session && (
                 <button
                   type="button"
@@ -2779,6 +2871,59 @@ function SessionPageContent({
                   aria-label={t("sessionViewInfo")}
                 >
                   <SessionInfoIcon />
+                </button>
+              )}
+              {embedded && (
+                <Link
+                  to={fullSessionUrl}
+                  state={navState}
+                  className="session-embedded-action"
+                  title={
+                    openFullSessionLabel ?? t("reportsAnalysisOpenFullSession")
+                  }
+                  aria-label={
+                    openFullSessionLabel ?? t("reportsAnalysisOpenFullSession")
+                  }
+                >
+                  <svg
+                    width="15"
+                    height="15"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M15 3h6v6" />
+                    <path d="M10 14 21 3" />
+                    <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                  </svg>
+                </Link>
+              )}
+              {embedded && onClose && (
+                <button
+                  type="button"
+                  className="session-embedded-action"
+                  onClick={onClose}
+                  title={closeLabel ?? t("reportsAnalysisClosePanel")}
+                  aria-label={closeLabel ?? t("reportsAnalysisClosePanel")}
+                >
+                  <svg
+                    width="16"
+                    height="16"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <line x1="18" y1="6" x2="6" y2="18" />
+                    <line x1="6" y1="6" x2="18" y2="18" />
+                  </svg>
                 </button>
               )}
             </div>
@@ -2793,6 +2938,7 @@ function SessionPageContent({
           onClose={handleCloseSessionSearch}
           onSelectMatch={handleSelectSearchMatch}
           onQueryChange={setSessionSearchQuery}
+          disableGlobalShortcut={embedded}
         />
 
         {session?.parentSessionId && (
@@ -2976,42 +3122,86 @@ function SessionPageContent({
           onDenyWithFeedback={handleDenyWithFeedback}
         />
       </div>
-      <SideConversationPanel
-        side={side}
-        projectId={projectId}
-        projectPath={project?.path ?? null}
-        sessionId={actualSessionId}
-        provider={effectiveProvider}
-        visible={sideVisible}
-        mobile={!isWideScreen}
-        parentStatus={t(
-          pendingInputRequest
-            ? "sideChatMainWaiting"
-            : processState === "in-turn"
-              ? "sideChatMainRunning"
-              : "sideChatMainIdle",
-        )}
-        onClose={() => setSideVisible(false)}
-        onBringBack={(text) => {
-          if (editRewind) {
-            showToast(t("sideChatHistoricalEdit"), "error");
-            return;
-          }
-          const existing = draftControlsRef.current?.getText?.() ?? "";
-          draftControlsRef.current?.setText(
-            [existing, t("sideChatHandoff", { content: text })]
-              .filter(Boolean)
-              .join("\n\n"),
-          );
-          setSideVisible(false);
-        }}
-      />
-      {isWideScreen ? (
-        isInspectorExpanded && !sideVisible ? (
+      {!embedded && (
+        <SideConversationPanel
+          side={side}
+          projectId={projectId}
+          projectPath={project?.path ?? null}
+          sessionId={actualSessionId}
+          provider={effectiveProvider}
+          visible={sideVisible}
+          mobile={!isWideScreen}
+          parentStatus={t(
+            pendingInputRequest
+              ? "sideChatMainWaiting"
+              : processState === "in-turn"
+                ? "sideChatMainRunning"
+                : "sideChatMainIdle",
+          )}
+          onClose={() => setSideVisible(false)}
+          onBringBack={(text) => {
+            if (editRewind) {
+              showToast(t("sideChatHistoricalEdit"), "error");
+              return;
+            }
+            const existing = draftControlsRef.current?.getText?.() ?? "";
+            draftControlsRef.current?.setText(
+              [existing, t("sideChatHandoff", { content: text })]
+                .filter(Boolean)
+                .join("\n\n"),
+            );
+            setSideVisible(false);
+          }}
+        />
+      )}
+      {!embedded &&
+        (isWideScreen ? (
+          isInspectorExpanded && !sideVisible ? (
+            <SessionInspector
+              branchId={selectedBranchId}
+              presentation="sidebar"
+              onClose={() => setInspectorExpanded(false)}
+              messages={inspectorMessages}
+              userQuestions={
+                displayPage ? displayQuestions : session?.userQuestions
+              }
+              questionCoverage={
+                displayPage ? displayQuestionCoverage : "complete"
+              }
+              hasLegacyDetails={
+                !displayPage || legacyInspectorMessages !== null
+              }
+              legacyDetailsLoading={legacyInspectorLoading}
+              legacyDetailsError={legacyInspectorError}
+              onLoadLegacyDetails={
+                legacyInspectorError
+                  ? () => loadLegacyInspectorHistory(true)
+                  : undefined
+              }
+              markdownAugments={markdownAugments}
+              activeToolApproval={activeToolApproval}
+              projectId={projectId}
+              sessionId={actualSessionId}
+              sessionTitle={displayTitle}
+              provider={effectiveProvider}
+              model={session?.model ?? navState?.initialModel}
+              reasoningEffort={
+                session?.reasoningEffort ?? navState?.initialReasoningEffort
+              }
+              serviceTier={session?.serviceTier ?? navState?.initialServiceTier}
+              basePath={basePath}
+              status={status}
+              processState={processState}
+              sessionMenuProps={sessionMenuProps}
+              onSelectMessage={handleSelectMessage}
+            />
+          ) : null
+        ) : (
           <SessionInspector
             branchId={selectedBranchId}
-            presentation="sidebar"
-            onClose={() => setInspectorExpanded(false)}
+            presentation="drawer"
+            isOpen={isInspectorDrawerOpen && !sideVisible}
+            onClose={() => setInspectorDrawerOpen(false)}
             messages={inspectorMessages}
             userQuestions={
               displayPage ? displayQuestions : session?.userQuestions
@@ -3044,44 +3234,7 @@ function SessionPageContent({
             sessionMenuProps={sessionMenuProps}
             onSelectMessage={handleSelectMessage}
           />
-        ) : null
-      ) : (
-        <SessionInspector
-          branchId={selectedBranchId}
-          presentation="drawer"
-          isOpen={isInspectorDrawerOpen && !sideVisible}
-          onClose={() => setInspectorDrawerOpen(false)}
-          messages={inspectorMessages}
-          userQuestions={
-            displayPage ? displayQuestions : session?.userQuestions
-          }
-          questionCoverage={displayPage ? displayQuestionCoverage : "complete"}
-          hasLegacyDetails={!displayPage || legacyInspectorMessages !== null}
-          legacyDetailsLoading={legacyInspectorLoading}
-          legacyDetailsError={legacyInspectorError}
-          onLoadLegacyDetails={
-            legacyInspectorError
-              ? () => loadLegacyInspectorHistory(true)
-              : undefined
-          }
-          markdownAugments={markdownAugments}
-          activeToolApproval={activeToolApproval}
-          projectId={projectId}
-          sessionId={actualSessionId}
-          sessionTitle={displayTitle}
-          provider={effectiveProvider}
-          model={session?.model ?? navState?.initialModel}
-          reasoningEffort={
-            session?.reasoningEffort ?? navState?.initialReasoningEffort
-          }
-          serviceTier={session?.serviceTier ?? navState?.initialServiceTier}
-          basePath={basePath}
-          status={status}
-          processState={processState}
-          sessionMenuProps={sessionMenuProps}
-          onSelectMessage={handleSelectMessage}
-        />
-      )}
+        ))}
     </div>
   );
   return (

@@ -40,6 +40,8 @@ interface SessionSearchBarProps {
   onSelectMatch: (match: SessionSearchOccurrence) => void;
   /** The query whose hits are listed, or null when nothing is searched. */
   onQueryChange?: (query: string | null) => void;
+  /** Skip hijacking Cmd/Ctrl+F when embedded alongside another primary page. */
+  disableGlobalShortcut?: boolean;
 }
 
 export function SessionSearchBar({
@@ -50,6 +52,7 @@ export function SessionSearchBar({
   onClose,
   onSelectMatch,
   onQueryChange,
+  disableGlobalShortcut = false,
 }: SessionSearchBarProps) {
   const { t } = useI18n();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -71,6 +74,7 @@ export function SessionSearchBar({
       }
 
       const isFindShortcut =
+        !disableGlobalShortcut &&
         (event.metaKey || event.ctrlKey) &&
         !event.altKey &&
         event.key.toLowerCase() === "f";
@@ -89,7 +93,7 @@ export function SessionSearchBar({
 
     document.addEventListener("keydown", handleKeyDown);
     return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, onClose, onOpen]);
+  }, [disableGlobalShortcut, isOpen, onClose, onOpen]);
 
   useEffect(() => {
     if (isOpen) inputRef.current?.focus();

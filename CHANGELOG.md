@@ -9,6 +9,9 @@ and this independent release line uses calendar versions in `YYYY.M.N` format.
 
 ### Added
 - Markdown 渲染接入 KaTeX 数学公式支持：服务端 `safe-markdown` 与流式分块器 `BlockDetector` 统一支持块级公式（`$$...$$`、`\[...\]`，含多行与段落/列表项内嵌写法）和行内公式（`$...$`、`\(...\)`），在 Markdown 解析前保护 LaTeX 反斜杠转义（如 `\!`、`\;`、`y_{i,<t}`）并通过安全占位符保留 `sanitize-html` 对非公式 HTML 的严格过滤，同时避开货币金额（如 `$5-$10`）、环境变量（如 `$HOME/$PATH`）与代码块误判；客户端引入 KaTeX 样式表与独立字体资源（兼容生产 CSP `font-src 'self'`），支持长公式横向滚动并随全局与报告字号缩放。
+- 报告文档阅读页（`ReportsPage`）新增右侧目录收起、阅读排版调节（正文字号与行间距）以及划词一键触发 AI 分析功能：
+  - **目录可收起与阅读排版调节**：桌面端右侧「目录」栏新增与左侧文档栏对称的收起/展开按钮并释放正文宽幅空间；阅读区头部新增 `Aa` 阅读排版设置浮层，提供 5 档正文字号（严格映射 `typography.css` 标准字号阶梯并联动标题与代码块）与 4 档行间距（紧凑 / 适中 / 舒适 / 宽松）实时预览、一键重置与本地持久化记忆。
+  - **划词触发 AI 分析与侧边栏伴读**：选中文档中的任意段落或词句时，浮动操作栏除「添加评论」外新增「AI 分析」入口；点击后弹出**可拖动浮窗**（桌面端拖动标题栏自由移动、双击居中，透明背景不遮挡且允许继续滚动查看报告正文，评论弹窗同步支持），支持在系统已启用的任意 Agent（`codex`、`pi`、`agy`、`dsh`、`claude`、`mcode` 等）及其模型与思考强度之间自由切换（默认自动继承新建会话偏好），可直接留空一键发起全文上下文深入分析，也可附加具体追问；发起后会以报告根目录为工作区创建独立会话，并直接嵌入报告页右侧可拖拽调整宽度的 AI 分析侧边栏展示（不跳离报告页，支持收起/重新展开与一键在完整页面打开），便于一边阅读报告一边对照与追问 AI 分析结果。
 - DeepSeek Harness（`dsh`）升级为全功能原生 provider，并移除早期的内嵌 `dsh web` 代理页面与只读会话限制：
   - 新增随包分发的 Cordis 桥接插件 `packages/server/resources/dsh-yep-bridge.mjs`（通过 `dsh --profile sdk --patch` 挂载）与服务端 `DshProvider`，完整支持逐 token 实时流式输出（思考 + 正文 + 工具调用与结果）、turn 内实时 `steer` 与优雅中断、工具审批与 `acceptEdits` 细粒度自动放行、结构化问答（`AskUserQuestion`）与计划审查（`ExitPlanMode`）、会话内动态切换模型与推理强度（`reasoningEffort`）、原生权限预设与计划模式、手动与离线上下文压缩（`/compact`）、目标控制（`/goal`）、斜杠命令与技能目录、图片/文件附件以及源保留式历史消息编辑分支（`session/fork`）。
   - 彻底移除内嵌 `dsh web` 进程管理、`/api/dsh/*` 与 `/apps/dsh/*` 代理路由、侧栏 `dsh` 页面入口及 `ReadOnlySessionBar`，并将 `dsh` 纳入 `activeProviders` 与常规 CLI 更新管理（支持静态识别固定 Node 24 版本的 `~/.local/bin/dsh` 包装脚本）。详情见 `docs/project/dsh-web.md`。

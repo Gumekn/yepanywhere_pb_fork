@@ -358,6 +358,13 @@ function sameLlmGatewayConfig(
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
+export interface NewSessionFormStartedInfo {
+  projectId: string;
+  sessionId: string;
+  url: string;
+  navigationState: SessionNavigationState;
+}
+
 export interface NewSessionFormProps {
   projectId: string;
   /** Whether to focus the textarea on mount (default: true) */
@@ -368,6 +375,16 @@ export interface NewSessionFormProps {
   placeholder?: string;
   /** Compact mode: no header, no mode selector (default: false) */
   compact?: boolean;
+  /** Layout variant (`dialog` keeps provider + model pickers without page/usage chrome). */
+  variant?: "full" | "compact" | "dialog";
+  /** Optional suffix to isolate text and attachment drafts from the main project form. */
+  draftKeySuffix?: string;
+  /** Allow submitting without typed text when `buildSubmitMessage` supplies the prompt. */
+  allowEmptyMessage?: boolean;
+  /** Transform typed text into the prompt sent to the session. */
+  buildSubmitMessage?: (typedMessage: string) => string;
+  /** Custom handler called after session start instead of default navigation. */
+  onSessionStarted?: (info: NewSessionFormStartedInfo) => void;
 }
 
 export function NewSessionForm({
@@ -376,13 +393,24 @@ export function NewSessionForm({
   rows = 6,
   placeholder,
   compact = false,
+  variant,
+  draftKeySuffix,
+  allowEmptyMessage = false,
+  buildSubmitMessage,
+  onSessionStarted,
 }: NewSessionFormProps) {
   const { t } = useI18n();
   const navigate = useNavigate();
   const basePath = useRemoteBasePath();
-  const [message, setMessage, draftControls] = useDraftPersistence(
-    `draft-new-session-${projectId}`,
-  );
+  const effectiveVariant = variant ?? (compact ? "compact" : "full");
+  const isCompactVariant = effectiveVariant === "compact";
+  const isDialogVariant = effectiveVariant === "dialog";
+  const canSubmitEmpty = Boolean(allowEmptyMessage && buildSubmitMessage);
+  const draftStorageKey = draftKeySuffix
+    ? `draft-new-session-${projectId}:${draftKeySuffix}`
+    : `draft-new-session-${projectId}`;
+  const [message, setMessage, draftControls] =
+    useDraftPersistence(draftStorageKey);
   const [mode, setMode] = useState<PermissionMode>(DEFAULT_PERMISSION_MODE);
   const [selectedProvider, setSelectedProvider] =
     useState<LiveProviderName | null>(null);
@@ -1234,7 +1262,9 @@ export function NewSessionForm({
   // Local files survive refreshes and navigation in IndexedDB, keyed like the
   // text draft. Until the restore finishes, starting is blocked so a draft
   // cannot be sent with `@[name]` tokens whose files are still loading.
-  const draftFilesKey = `${getCurrentInstallId() ?? location.host}:new-session:${projectId}`;
+  const draftFilesKey = draftKeySuffix
+    ? `${getCurrentInstallId() ?? location.host}:new-session:${projectId}:${draftKeySuffix}`
+    : `${getCurrentInstallId() ?? location.host}:new-session:${projectId}`;
   const [restoringFiles, setRestoringFiles] = useState(
     draftFileStore.available,
   );
@@ -1421,13 +1451,24 @@ export function NewSessionForm({
 
   // Focus the editor on mount if autoFocus is enabled
   useEffect(() => {
-    if (autoFocus) {
-      editorRef.current?.focus();
+    if (!autoFocus) return;
+    editorRef.current?.focus();
+    if (
+      !isDialogVariant ||
+      typeof window === "undefined" ||
+      typeof window.requestAnimationFrame !== "function"
+    ) {
+      return;
     }
-  }, [autoFocus, editorRef]);
+    const frame = window.requestAnimationFrame(() => {
+      editorRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [autoFocus, editorRef, isDialogVariant]);
 
   // Recover a pending draft handoff from clients with the retired floating composer.
   useEffect(() => {
+    if (draftKeySuffix) return;
     const prefill = getLegacySessionPrefill();
     if (prefill) {
       setMessage(prefill);
@@ -1438,7 +1479,7 @@ export function NewSessionForm({
         editorRef.current.setSelectionRange(prefill.length, prefill.length);
       }
     }
-  }, [setMessage, editorRef]);
+  }, [draftKeySuffix, setMessage, editorRef]);
 
   const handleModeSelect = (selectedMode: PermissionMode) => {
     setMode(selectedMode);
@@ -1716,7 +1757,9 @@ export function NewSessionForm({
     // Stop dictation and include any pending transcript.
     const finalMessage = composer.takeText();
 
-    const hasContent = finalMessage.trim() || pendingFiles.length > 0;
+    const rawTrimmedMessage = finalMessage.trim();
+    const hasContent =
+      Boolean(rawTrimmedMessage) || pendingFiles.length > 0 || canSubmitEmpty;
     if (
       !projectId ||
       !hasContent ||
@@ -1729,13 +1772,11 @@ export function NewSessionForm({
       return;
     }
 
-    const trimmedMessage = finalMessage.trim();
-
     if (
       selectedProvider === "codex" &&
       showCodexFastMode &&
       supportsCodexFastMode &&
-      leadingSlashCommandName(trimmedMessage) === "fast" &&
+      leadingSlashCommandName(rawTrimmedMessage) === "fast" &&
       pendingFiles.length === 0
     ) {
       toggleCodexFastFromCommand();
@@ -1743,7 +1784,7 @@ export function NewSessionForm({
       return;
     }
     const commandError = newSessionCommandError(
-      trimmedMessage,
+      rawTrimmedMessage,
       (commandListing?.commands ?? []).map((command) => command.name),
     );
     if (commandError) {
@@ -1756,7 +1797,7 @@ export function NewSessionForm({
     // not parse slash commands, so sending the text would only reach the model.
     const goalCommand =
       selectedProvider === "codex"
-        ? parseCodexSlashCommand(trimmedMessage)
+        ? parseCodexSlashCommand(rawTrimmedMessage)
         : null;
     const goalObjective =
       goalCommand?.kind === "goal" ? goalCommand.objective : undefined;
@@ -1770,6 +1811,14 @@ export function NewSessionForm({
         return;
       }
     }
+
+    const effectiveGoalObjective =
+      goalObjective && buildSubmitMessage
+        ? buildSubmitMessage(goalObjective)
+        : goalObjective;
+    const submittedMessage = buildSubmitMessage
+      ? buildSubmitMessage(rawTrimmedMessage)
+      : rawTrimmedMessage;
 
     setIsStarting(true);
     let sessionStartOutcomePending = false;
@@ -1811,12 +1860,12 @@ export function NewSessionForm({
             ? piGatewayKeyForRequest(selectedLlmGatewayKeyId)
             : undefined,
         llmGatewayConfig: llmGatewayConfigForRequest,
-        codexInputs: goalObjective
+        codexInputs: effectiveGoalObjective
           ? undefined
-          : codexInputsForMessage(trimmedMessage),
+          : codexInputsForMessage(rawTrimmedMessage),
       };
 
-      if (goalObjective) {
+      if (effectiveGoalObjective) {
         // Create the thread without a turn, then set an active goal; Codex
         // starts the first goal turn itself.
         sessionStartOutcomePending = true;
@@ -1833,7 +1882,7 @@ export function NewSessionForm({
         try {
           await api.processGoal(processId, {
             action: "set",
-            objective: goalObjective,
+            objective: effectiveGoalObjective,
           });
         } catch (goalErr) {
           // The session exists; open it so the goal can be retried there.
@@ -1896,7 +1945,7 @@ export function NewSessionForm({
         // Step 3: Send the first message with attachments
         await api.queueMessage(
           sessionId,
-          trimmedMessage,
+          submittedMessage,
           mode,
           uploadedFiles.length > 0 ? uploadedFiles : undefined,
           undefined, // tempId
@@ -1909,7 +1958,7 @@ export function NewSessionForm({
         // No files - use single-step flow for efficiency
         sessionStartOutcomePending = true;
         const result = await requireStartedHistoricalEdit(
-          await api.startSession(projectId, trimmedMessage, sessionOptions),
+          await api.startSession(projectId, submittedMessage, sessionOptions),
           api.cancelQueuedRequest,
           "session start",
         );
@@ -1940,15 +1989,25 @@ export function NewSessionForm({
           permissionMode: initialPermissionMode,
           modeVersion: initialModeVersion,
         },
-        initialTitle: goalObjective ?? trimmedMessage,
+        initialTitle: goalObjective ?? (rawTrimmedMessage || submittedMessage),
         initialProvider: selectedProvider ?? undefined,
         initialModel: sessionOptions.model,
         initialReasoningEffort: sessionOptions.reasoningEffort,
         initialServiceTier: sessionOptions.serviceTier,
       };
-      navigate(`${basePath}/projects/${projectId}/sessions/${sessionId}`, {
-        state: navigationState,
-      });
+      const targetUrl = `${basePath}/projects/${projectId}/sessions/${sessionId}`;
+      if (onSessionStarted) {
+        onSessionStarted({
+          projectId,
+          sessionId,
+          url: targetUrl,
+          navigationState,
+        });
+      } else {
+        navigate(targetUrl, {
+          state: navigationState,
+        });
+      }
     } catch (err) {
       console.error("Failed to start session:", err);
       const restoreForm = shouldRestoreHistoricalEditAfterFailure(
@@ -2000,7 +2059,8 @@ export function NewSessionForm({
     }
   };
 
-  const hasContent = message.trim() || pendingFiles.length > 0;
+  const hasTypedContent = Boolean(message.trim() || pendingFiles.length > 0);
+  const hasContent = hasTypedContent || canSubmitEmpty;
   const savedDefaults = settings?.newSessionDefaults;
   const savedProviderDefaults = selectedProvider
     ? getNewSessionProviderDefaults(savedDefaults, selectedProvider)
@@ -2134,10 +2194,10 @@ export function NewSessionForm({
         }}
         copy={{
           onCopy: composer.document.copyAll,
-          disabled: isStarting || !hasContent,
+          disabled: isStarting || !hasTypedContent,
         }}
         thinking={
-          supportsThinkingToggle && compact ? (
+          supportsThinkingToggle && isCompactVariant ? (
             <ThinkingToggleButton
               mode={thinkingMode}
               levelLabel={getEffortLabel(
@@ -2188,7 +2248,7 @@ export function NewSessionForm({
           {startRetryBlockedMessage}
         </p>
       )}
-      {supportsThinkingToggle && compact && (
+      {supportsThinkingToggle && isCompactVariant && (
         <div className="new-session-effort-control">
           <span className="new-session-effort-label">
             {t("newSessionEffortTitle")}
@@ -2216,7 +2276,7 @@ export function NewSessionForm({
           </div>
         </div>
       )}
-      {showNamedReasoningSelector && compact && (
+      {showNamedReasoningSelector && isCompactVariant && (
         <div className="new-session-effort-control">
           <span className="new-session-effort-label">
             {t("newSessionThinkingControlTitle")}
@@ -2245,7 +2305,7 @@ export function NewSessionForm({
   );
 
   // Compact mode: just the input area, no header or mode selector
-  if (compact) {
+  if (isCompactVariant) {
     return (
       <div
         className={`new-session-form new-session-form-compact ${composer.isDictating ? "voice-recording" : ""}`}
@@ -2265,99 +2325,36 @@ export function NewSessionForm({
     );
   }
 
-  // Full mode: form with header, input area, and mode selector
-  return (
-    <div
-      className={`new-session-form new-session-container ${composer.isDictating ? "voice-recording" : ""}`}
-      data-provider={selectedProvider ?? undefined}
-      style={newSessionThemeStyle}
-    >
-      <div className="new-session-header">
-        <h1>{t("newSessionHeaderTitle")}</h1>
-        <p className="new-session-subtitle">{t("newSessionHeaderSubtitle")}</p>
-      </div>
-
-      {!selectedProvider && (providersLoading || settingsLoading) && (
-        <NewSessionSetupSkeleton
-          provider={settings?.newSessionDefaults?.provider}
-        />
-      )}
-      {selectedProvider === "codex" && (
-        <CodexAccountSelect
-          value={selectedCodexAccountId}
-          onChange={setSelectedCodexAccountId}
-          disabled={isStarting}
-        />
-      )}
-      {selectedProvider === "codex" && <CodexUsageCard />}
-      {selectedProvider === "agy" && (
-        <AgyAccountCard onRefresh={refetchProviders} />
-      )}
-      {selectedProvider === "cursor" && (
-        <CursorAccountCard
-          providerInfo={selectedProviderInfo}
-          unavailableReason={selectedProviderInfo?.unavailableReason}
-          onRefresh={refetchProviders}
-        />
-      )}
-      {selectedProvider === "pi" && (
-        <PiGoogleUltraCard onRefresh={refetchProviders} />
-      )}
-      {selectedProvider === "pi" && (
-        <PiGatewayKeySelect
-          googleAiUltra={availableModels.some((model) =>
-            isPiGoogleAiUltraModelId(model.id),
+  const providerSelectionSection = !providersLoading &&
+    availableProviders.length > 1 && (
+      <div className="new-session-provider-section">
+        <h3>{t("newSessionProviderTitle")}</h3>
+        <div className="provider-options">
+          {availableProviderList.map(renderProviderButton)}
+          {showUnavailableProviders &&
+            unavailableProviderList.map(renderProviderButton)}
+          {unavailableProviderList.length > 0 && (
+            <button
+              type="button"
+              className="provider-option provider-option-toggle"
+              onClick={() => setShowUnavailableProviders((v) => !v)}
+              aria-expanded={showUnavailableProviders}
+            >
+              <span className="provider-option-label">
+                {showUnavailableProviders
+                  ? t("newSessionProviderShowLess")
+                  : t("newSessionProviderShowMore", {
+                      count: unavailableProviderList.length,
+                    })}
+              </span>
+            </button>
           )}
-          value={selectedLlmGatewayKeyId}
-          onChange={setSelectedLlmGatewayKeyId}
-          channels={llmGatewayKeys.channels}
-          loading={llmGatewayKeys.loading}
-          busy={llmGatewayKeys.busy}
-          error={llmGatewayKeys.error}
-          onAdd={llmGatewayKeys.addKey}
-          onRemove={llmGatewayKeys.removeKey}
-          onRefresh={llmGatewayKeys.refresh}
-          modelId={
-            // Pi's managed gateway models travel in `llmGatewayConfig`, not in
-            // `model`, and only that id carries the channel prefix that says
-            // which gateway's keys are selectable.
-            llmGatewayConfigForRequest?.model ?? modelForRequest
-          }
-          disabled={isStarting}
-        />
-      )}
-
-      <div className="new-session-input-area">{inputArea}</div>
-
-      {/* Provider Selection */}
-      {!providersLoading && availableProviders.length > 1 && (
-        <div className="new-session-provider-section">
-          <h3>{t("newSessionProviderTitle")}</h3>
-          <div className="provider-options">
-            {availableProviderList.map(renderProviderButton)}
-            {showUnavailableProviders &&
-              unavailableProviderList.map(renderProviderButton)}
-            {unavailableProviderList.length > 0 && (
-              <button
-                type="button"
-                className="provider-option provider-option-toggle"
-                onClick={() => setShowUnavailableProviders((v) => !v)}
-                aria-expanded={showUnavailableProviders}
-              >
-                <span className="provider-option-label">
-                  {showUnavailableProviders
-                    ? t("newSessionProviderShowLess")
-                    : t("newSessionProviderShowMore", {
-                        count: unavailableProviderList.length,
-                      })}
-                </span>
-              </button>
-            )}
-          </div>
         </div>
-      )}
+      </div>
+    );
 
-      {/* Model / Thinking Selection */}
+  const modelSelectionSection = (
+    <>
       {selectedProvider === "cursor" && availableModels.length > 0 && (
         <CursorModelSelect
           models={availableModels}
@@ -2501,6 +2498,130 @@ export function NewSessionForm({
             </div>
           </div>
         )}
+    </>
+  );
+
+  if (isDialogVariant) {
+    return (
+      <div
+        className={`new-session-form new-session-form-dialog ${composer.isDictating ? "voice-recording" : ""}`}
+        data-provider={selectedProvider ?? undefined}
+        style={newSessionThemeStyle}
+      >
+        {!selectedProvider && (providersLoading || settingsLoading) && (
+          <NewSessionSetupSkeleton
+            provider={settings?.newSessionDefaults?.provider}
+          />
+        )}
+        {selectedProviderInfo?.unavailableReason && (
+          <p role="status" className="cursor-account-notice">
+            {selectedProviderInfo.unavailableReason ===
+            "runtime-update-required"
+              ? t("cursorRuntimeUpdateRequired")
+              : t("cursorRuntimeUnavailable")}
+          </p>
+        )}
+        {providerSelectionSection}
+        {selectedProvider === "codex" && (
+          <CodexAccountSelect
+            value={selectedCodexAccountId}
+            onChange={setSelectedCodexAccountId}
+            disabled={isStarting}
+          />
+        )}
+        {selectedProvider === "pi" && (
+          <PiGatewayKeySelect
+            googleAiUltra={availableModels.some((model) =>
+              isPiGoogleAiUltraModelId(model.id),
+            )}
+            value={selectedLlmGatewayKeyId}
+            onChange={setSelectedLlmGatewayKeyId}
+            channels={llmGatewayKeys.channels}
+            loading={llmGatewayKeys.loading}
+            busy={llmGatewayKeys.busy}
+            error={llmGatewayKeys.error}
+            onAdd={llmGatewayKeys.addKey}
+            onRemove={llmGatewayKeys.removeKey}
+            onRefresh={llmGatewayKeys.refresh}
+            modelId={llmGatewayConfigForRequest?.model ?? modelForRequest}
+            disabled={isStarting}
+          />
+        )}
+        {modelSelectionSection}
+        <div className="new-session-input-area">{inputArea}</div>
+      </div>
+    );
+  }
+
+  // Full mode: form with header, input area, and mode selector
+  return (
+    <div
+      className={`new-session-form new-session-container ${composer.isDictating ? "voice-recording" : ""}`}
+      data-provider={selectedProvider ?? undefined}
+      style={newSessionThemeStyle}
+    >
+      <div className="new-session-header">
+        <h1>{t("newSessionHeaderTitle")}</h1>
+        <p className="new-session-subtitle">{t("newSessionHeaderSubtitle")}</p>
+      </div>
+
+      {!selectedProvider && (providersLoading || settingsLoading) && (
+        <NewSessionSetupSkeleton
+          provider={settings?.newSessionDefaults?.provider}
+        />
+      )}
+      {selectedProvider === "codex" && (
+        <CodexAccountSelect
+          value={selectedCodexAccountId}
+          onChange={setSelectedCodexAccountId}
+          disabled={isStarting}
+        />
+      )}
+      {selectedProvider === "codex" && <CodexUsageCard />}
+      {selectedProvider === "agy" && (
+        <AgyAccountCard onRefresh={refetchProviders} />
+      )}
+      {selectedProvider === "cursor" && (
+        <CursorAccountCard
+          providerInfo={selectedProviderInfo}
+          unavailableReason={selectedProviderInfo?.unavailableReason}
+          onRefresh={refetchProviders}
+        />
+      )}
+      {selectedProvider === "pi" && (
+        <PiGoogleUltraCard onRefresh={refetchProviders} />
+      )}
+      {selectedProvider === "pi" && (
+        <PiGatewayKeySelect
+          googleAiUltra={availableModels.some((model) =>
+            isPiGoogleAiUltraModelId(model.id),
+          )}
+          value={selectedLlmGatewayKeyId}
+          onChange={setSelectedLlmGatewayKeyId}
+          channels={llmGatewayKeys.channels}
+          loading={llmGatewayKeys.loading}
+          busy={llmGatewayKeys.busy}
+          error={llmGatewayKeys.error}
+          onAdd={llmGatewayKeys.addKey}
+          onRemove={llmGatewayKeys.removeKey}
+          onRefresh={llmGatewayKeys.refresh}
+          modelId={
+            // Pi's managed gateway models travel in `llmGatewayConfig`, not in
+            // `model`, and only that id carries the channel prefix that says
+            // which gateway's keys are selectable.
+            llmGatewayConfigForRequest?.model ?? modelForRequest
+          }
+          disabled={isStarting}
+        />
+      )}
+
+      <div className="new-session-input-area">{inputArea}</div>
+
+      {/* Provider Selection */}
+      {providerSelectionSection}
+
+      {/* Model / Thinking Selection */}
+      {modelSelectionSection}
 
       {/* Codex MCP Profile - matches cf / cf -mcp launch modes */}
       {selectedProvider === "codex" && (
