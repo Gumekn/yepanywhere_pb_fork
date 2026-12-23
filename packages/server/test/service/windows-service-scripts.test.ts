@@ -454,6 +454,17 @@ function Get-ScheduledTask {
 $global:taskState = 'Ready'
 $global:realTestPath = Get-Command Test-Path -CommandType Cmdlet
 $global:realGetContent = Get-Command Get-Content -CommandType Cmdlet
+$global:realGetCommand = Get-Command -CommandType Cmdlet
+function Get-Command {
+  param($Name, $CommandType)
+  if ([string]$Name -eq 'powershell.exe') { return [pscustomobject]@{ Source = 'powershell.exe' } }
+  return & $global:realGetCommand @PSBoundParameters
+}
+function powershell.exe {
+  param([Parameter(ValueFromRemainingArguments = $true)]$Arguments)
+  Write-Output "__UNEXPECTED_TASK_INSTALL__$($Arguments -join ' ')"
+  & cmd.exe /c exit 1
+}
 function Test-Path {
   param($Path, $LiteralPath)
   $candidate = if ($PSBoundParameters.ContainsKey('LiteralPath')) { $LiteralPath } else { $Path }
