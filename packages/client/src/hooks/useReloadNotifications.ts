@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchJSON } from "../api/client";
 import {
   type SourceChangeEvent,
@@ -15,12 +15,27 @@ export type {
 export interface PendingReloads {
   backend: boolean;
   frontend: boolean;
+  runtime: boolean;
 }
 
 interface DevStatus {
   noBackendReload: boolean;
   noFrontendReload: boolean;
   backendDirty?: boolean;
+  runtimeMode?: "embedded" | "external";
+  runtimeDirty?: boolean;
+  runtimeDirtyFiles?: string[];
+  runtimeDirtyGeneration?: string;
+}
+
+/**
+ * Production servers do not expose /dev/status and answer 404. Remember that
+ * for this page instead of asking again on every reconnect.
+ */
+let devStatusUnavailable = false;
+
+export function resetDevStatusAvailabilityForTests(): void {
+  devStatusUnavailable = false;
 }
 
 /**
@@ -31,6 +46,7 @@ export function useReloadNotifications() {
   const [pendingReloads, setPendingReloads] = useState<PendingReloads>({
     backend: false,
     frontend: false,
+    runtime: false,
   });
   const [devStatus, setDevStatus] = useState<DevStatus | null>(null);
   const [connected, setConnected] = useState(activityBus.connected);
@@ -41,6 +57,32 @@ export function useReloadNotifications() {
     hasActiveWork: false,
     timestamp: "",
   });
+  const runtimeDirtyGenerationRef = useRef<string | null>(null);
+  const dismissedRuntimeGenerationRef = useRef<string | null>(null);
+
+  const applyWorkerActivity = useCallback((data: WorkerActivityEvent) => {
+    setWorkerActivity((prev) => ({
+      ...data,
+      // Count-only events must not hide the production runtime selector.
+      runtimeMode: data.runtimeMode ?? prev.runtimeMode,
+    }));
+  }, []);
+
+  const applyRuntimeDirtyStatus = useCallback((data: DevStatus) => {
+    const generation =
+      data.runtimeDirtyGeneration ??
+      (data.runtimeDirty ? JSON.stringify(data.runtimeDirtyFiles ?? []) : null);
+    runtimeDirtyGenerationRef.current = generation;
+    if (!data.runtimeDirty) {
+      dismissedRuntimeGenerationRef.current = null;
+    }
+    setPendingReloads((prev) => ({
+      ...prev,
+      runtime:
+        data.runtimeDirty === true &&
+        generation !== dismissedRuntimeGenerationRef.current,
+    }));
+  }, []);
 
   // Sync dev status and worker activity from server
   const syncFromServer = useCallback(() => {
@@ -49,43 +91,35 @@ export function useReloadNotifications() {
     }
 
     // Sync dev status
-    fetchJSON<DevStatus>("/dev/status")
-      .then((data) => {
-        if (data && !data.backendDirty) {
-          setPendingReloads((prev) => ({ ...prev, backend: false }));
-        }
-      })
-      .catch(() => {
-        // Ignore errors
-      });
+    if (!devStatusUnavailable)
+      fetchJSON<DevStatus>("/dev/status")
+        .then((data) => {
+          setDevStatus(data);
+          setPendingReloads((prev) => ({
+            ...prev,
+            backend: data.backendDirty === true,
+          }));
+          applyRuntimeDirtyStatus(data);
+        })
+        .catch((error: { status?: number }) => {
+          if (error?.status === 404) devStatusUnavailable = true;
+        });
 
     // Sync worker activity
     fetchJSON<WorkerActivityEvent>("/status/workers")
       .then((data) => {
-        if (data) setWorkerActivity(data);
+        if (data) applyWorkerActivity(data);
       })
       .catch(() => {
         // Ignore errors
       });
-  }, []);
+  }, [applyRuntimeDirtyStatus, applyWorkerActivity]);
 
-  // Check if server is in dev mode and get persisted dirty state
+  // Production does not expose /dev/status. Always load /status/workers too,
+  // even when the shared activity connection was established before mounting.
   useEffect(() => {
-    if (window.location.pathname === "/login") {
-      return;
-    }
-
-    fetchJSON<DevStatus>("/dev/status")
-      .then((data) => {
-        setDevStatus(data);
-        if (data.backendDirty) {
-          setPendingReloads((prev) => ({ ...prev, backend: true }));
-        }
-      })
-      .catch(() => {
-        setDevStatus(null);
-      });
-  }, []);
+    syncFromServer();
+  }, [syncFromServer]);
 
   // Subscribe to events from the bus
   useEffect(() => {
@@ -107,9 +141,7 @@ export function useReloadNotifications() {
     );
 
     unsubscribers.push(
-      activityBus.on("worker-activity-changed", (data: WorkerActivityEvent) => {
-        setWorkerActivity(data);
-      }),
+      activityBus.on("worker-activity-changed", applyWorkerActivity),
     );
 
     // On reconnect, sync state from server
@@ -132,7 +164,7 @@ export function useReloadNotifications() {
         unsub();
       }
     };
-  }, [syncFromServer]);
+  }, [syncFromServer, applyWorkerActivity]);
 
   // Sync connected state with bus
   useEffect(() => {
@@ -143,12 +175,15 @@ export function useReloadNotifications() {
     return () => clearInterval(interval);
   }, []);
 
-  // Initial sync when dev mode is detected
   useEffect(() => {
-    if (devStatus?.noBackendReload || devStatus?.noFrontendReload) {
+    if (devStatus?.runtimeMode !== "external") return;
+    const interval = setInterval(() => {
+      // Visibility restore triggers a refresh through the activity bus.
+      if (typeof document !== "undefined" && document.hidden) return;
       syncFromServer();
-    }
-  }, [devStatus, syncFromServer]);
+    }, 2_000);
+    return () => clearInterval(interval);
+  }, [devStatus?.runtimeMode, syncFromServer]);
 
   // Reload the backend (triggers server restart)
   const reloadBackend = useCallback(async () => {
@@ -167,17 +202,40 @@ export function useReloadNotifications() {
     window.location.reload();
   }, []);
 
+  const reloadRuntime = useCallback(async (force = false) => {
+    console.log("[ReloadNotifications] Requesting agent runtime reload...");
+    try {
+      await fetchJSON<{ ok: boolean }>("/server/runtime/restart", {
+        method: "POST",
+        body: JSON.stringify({ force }),
+      });
+      setPendingReloads((prev) => ({ ...prev, runtime: false }));
+    } catch (error) {
+      console.error(
+        "[ReloadNotifications] Agent runtime reload failed:",
+        error,
+      );
+    }
+  }, []);
+
   // Reload whichever needs it (backend first if both)
   const reload = useCallback(() => {
     if (pendingReloads.backend) {
       reloadBackend();
+    } else if (pendingReloads.runtime) {
+      // The keyboard shortcut must never imply permission to interrupt work.
+      // The warning banner's explicit "Reload Anyway" action supplies force.
+      void reloadRuntime(false);
     } else if (pendingReloads.frontend) {
       reloadFrontend();
     }
-  }, [pendingReloads, reloadBackend, reloadFrontend]);
+  }, [pendingReloads, reloadBackend, reloadFrontend, reloadRuntime]);
 
   // Dismiss a pending reload notification
-  const dismiss = useCallback((target: "backend" | "frontend") => {
+  const dismiss = useCallback((target: "backend" | "frontend" | "runtime") => {
+    if (target === "runtime") {
+      dismissedRuntimeGenerationRef.current = runtimeDirtyGenerationRef.current;
+    }
     setPendingReloads((prev) => ({
       ...prev,
       [target]: false,
@@ -186,7 +244,8 @@ export function useReloadNotifications() {
 
   // Dismiss all
   const dismissAll = useCallback(() => {
-    setPendingReloads({ backend: false, frontend: false });
+    dismissedRuntimeGenerationRef.current = runtimeDirtyGenerationRef.current;
+    setPendingReloads({ backend: false, frontend: false, runtime: false });
   }, []);
 
   // Keyboard shortcut: Ctrl+Shift+R
@@ -204,7 +263,12 @@ export function useReloadNotifications() {
 
   // Check if manual reload mode is active at all
   const isManualReloadMode =
-    devStatus?.noBackendReload || devStatus?.noFrontendReload;
+    devStatus?.noBackendReload ||
+    devStatus?.noFrontendReload ||
+    devStatus?.runtimeMode === "external";
+
+  // The worker endpoint is available in production; dev status is a fallback.
+  const runtimeMode = workerActivity.runtimeMode ?? devStatus?.runtimeMode;
 
   return {
     isManualReloadMode,
@@ -212,10 +276,13 @@ export function useReloadNotifications() {
     connected,
     reloadBackend,
     reloadFrontend,
+    reloadRuntime,
     reload,
     dismiss,
     dismissAll,
     workerActivity,
-    unsafeToRestart: workerActivity.hasActiveWork,
+    runtimeMode,
+    unsafeToRestart: workerActivity.hasActiveWork && runtimeMode !== "external",
+    unsafeToReloadRuntime: workerActivity.hasActiveWork,
   };
 }

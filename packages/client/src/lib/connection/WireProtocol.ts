@@ -1,6 +1,6 @@
+import type { SessionDisplaySubscriptionOptions } from "@yep-anywhere/shared";
 import type {
   ClientPing,
-  DeviceServerMessage,
   RemoteClientMessage,
   ServerPong,
   TerminalServerMessage,
@@ -33,7 +33,6 @@ export interface WireTransport {
   isConnected(): boolean;
 }
 
-export type EmulatorMessageHandler = (msg: DeviceServerMessage) => void;
 export type TerminalMessageHandler = (msg: TerminalServerMessage) => void;
 
 export interface WireProtocolOptions {
@@ -88,8 +87,6 @@ export class WireProtocol {
   readonly subscriptions = new Map<string, StreamHandlers>();
   /** Recently-closed subscription IDs — suppresses warnings for in-flight events */
   private recentlyClosed = new Set<string>();
-  /** Registered handlers for emulator signaling messages */
-  private emulatorHandlers = new Set<EmulatorMessageHandler>();
   /** Registered handlers for terminal output / lifecycle messages */
   private terminalHandlers = new Set<TerminalMessageHandler>();
 
@@ -148,13 +145,6 @@ export class WireProtocol {
       case "pong":
         this.options.onPong?.(msg.id);
         break;
-      // Emulator signaling messages (server → client push)
-      case "device_webrtc_offer":
-      case "device_ice_candidate_event":
-      case "device_session_state":
-      case "device_stream_profile_event":
-        this.handleEmulatorMessage(msg as DeviceServerMessage);
-        break;
       // Remote terminal messages (server → client push)
       case "terminal_opened":
       case "terminal_output":
@@ -168,23 +158,6 @@ export class WireProtocol {
           (msg as { type?: string }).type,
         );
     }
-  }
-
-  private handleEmulatorMessage(msg: DeviceServerMessage): void {
-    for (const handler of this.emulatorHandlers) {
-      handler(msg);
-    }
-  }
-
-  /**
-   * Register a handler for emulator signaling messages.
-   * Returns an unsubscribe function.
-   */
-  onDeviceMessage(handler: EmulatorMessageHandler): () => void {
-    this.emulatorHandlers.add(handler);
-    return () => {
-      this.emulatorHandlers.delete(handler);
-    };
   }
 
   private handleTerminalMessage(msg: TerminalServerMessage): void {
@@ -486,6 +459,7 @@ export class WireProtocol {
     handlers: StreamHandlers,
     lastEventId?: string,
     lastMessageId?: string,
+    display?: SessionDisplaySubscriptionOptions,
   ): Subscription {
     const subscriptionId = generateId();
 
@@ -501,6 +475,7 @@ export class WireProtocol {
           sessionId,
           lastEventId,
           lastMessageId,
+          ...(display ? { display } : {}),
         };
         this.transport.sendMessage(msg);
       })
@@ -623,53 +598,6 @@ export class WireProtocol {
           sessionId,
           projectId: options?.projectId,
           provider: options?.provider,
-        };
-        this.transport.sendMessage(msg);
-      })
-      .catch((err) => {
-        handlers.onError?.(err);
-        this.subscriptions.delete(subscriptionId);
-      });
-
-    return {
-      close: () => {
-        this.subscriptions.delete(subscriptionId);
-        this.trackRecentlyClosed(subscriptionId);
-        if (this.transport.isConnected()) {
-          const msg: WireUnsubscribe = {
-            type: "unsubscribe",
-            subscriptionId,
-          };
-          try {
-            this.transport.sendMessage(msg);
-          } catch {
-            // Ignore send errors on close
-          }
-        }
-        handlers.onClose?.();
-      },
-    };
-  }
-
-  /**
-   * Subscribe to recursive file-change events for a project's working dir.
-   */
-  subscribeProjectFiles(
-    projectId: string,
-    handlers: StreamHandlers,
-  ): Subscription {
-    const subscriptionId = generateId();
-
-    this.subscriptions.set(subscriptionId, handlers);
-
-    this.transport
-      .ensureConnected()
-      .then(() => {
-        const msg: WireSubscribe = {
-          type: "subscribe",
-          subscriptionId,
-          channel: "project-files",
-          projectId,
         };
         this.transport.sendMessage(msg);
       })

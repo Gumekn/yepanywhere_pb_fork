@@ -1,3 +1,10 @@
+export { collapseEditForkFamilies } from "./edit-fork-families.js";
+export type { CollapsibleForkFamilyMember } from "./edit-fork-families.js";
+export {
+  CodexAsyncMessageSchema,
+  readCodexAsyncMessage,
+} from "./codex-async-message.js";
+export type { CodexAsyncMessage } from "./codex-async-message.js";
 export {
   isIdeMetadata,
   stripIdeMetadata,
@@ -6,6 +13,110 @@ export {
   parseOpenedFiles,
   getFilename,
 } from "./ideMetadata.js";
+export { nonEmptyMessageId, stringMessageId } from "./message-id.js";
+export type { MessageIdentitySource } from "./message-id.js";
+export {
+  SHARED_RENDERER_TOOL_ALIASES,
+  lookupToolAlias,
+} from "./tool-name-aliases.js";
+
+export {
+  FeishuAccountConfigSchema,
+  FeishuAccountsFileSchema,
+  FeishuBindingsFileSchema,
+  FeishuConnectionStateSchema,
+  FeishuDomainSchema,
+  FeishuGroupSessionModeSchema,
+  FeishuPermissionModeSchema,
+  FeishuReplyModeSchema,
+  FeishuSecretRefSchema,
+  FeishuSessionBindingSchema,
+} from "./feishu-channel.js";
+export type {
+  FeishuAccountConfig,
+  FeishuAccountMetrics,
+  FeishuAccountPublicView,
+  FeishuAccountStatus,
+  FeishuAccountsFile,
+  FeishuBindingsFile,
+  FeishuConnectionState,
+  FeishuDomain,
+  FeishuGroupSessionMode,
+  FeishuPermissionMode,
+  FeishuProxyMode,
+  FeishuReplyMode,
+  FeishuSecretRef,
+  FeishuSecretSource,
+  FeishuSecretStatus,
+  FeishuSessionBinding,
+} from "./feishu-channel.js";
+
+export {
+  CODEX_THREAD_ITEM_RENDER_POLICY,
+  CODEX_THREAD_ITEM_TYPES,
+  NATIVE_RENDER_ITEM_TYPES,
+  isNativeRenderItemType,
+} from "./render-items.js";
+export type {
+  GeneratedArtifactBlockReason,
+  GeneratedArtifactKind,
+  GeneratedArtifactManifest,
+  GeneratedArtifactRetention,
+  GeneratedArtifactSource,
+  GeneratedArtifactSourceType,
+  GeneratedArtifactWarning,
+} from "./generated-artifact.js";
+export {
+  generatedArtifactDownloadUrl,
+  isGeneratedArtifactDownloadUrl,
+  isGeneratedArtifactRetention,
+  isSafeGeneratedArtifactFileName,
+} from "./generated-artifact.js";
+export type {
+  CodexThreadItemRenderPolicy,
+  CodexThreadItemType,
+  CodexRetryStatus,
+  CommandRenderItem,
+  CompactionRenderItem,
+  DynamicToolContentItem,
+  DynamicToolRenderItem,
+  FileChangeRenderEntry,
+  FileChangeRenderItem,
+  HookRenderItem,
+  ImageRenderItem,
+  InteractionActorPolicy,
+  InteractionOperation,
+  InteractionOperationKind,
+  InteractionOperationState,
+  InteractionRenderItem,
+  LegacyRenderItem,
+  McpToolRenderItem,
+  NativeDecisionDescriptor,
+  NativeRenderItem,
+  NativeRenderItemType,
+  PlanRenderItem,
+  PlanStep,
+  ReasoningRenderItem,
+  RenderItem,
+  RenderItemBase,
+  RenderItemLifecycleStatus,
+  RenderItemRedaction,
+  ReviewRenderItem,
+  SafeInteractionPayload,
+  SafeInteractionQuestion,
+  SessionSetupItem,
+  SleepRenderItem,
+  SubAgentRenderItem,
+  SystemItem,
+  TextItem,
+  ThinkingItem,
+  ToolCallItem,
+  ToolResultData,
+  UnknownRenderItem,
+  UserPromptItem,
+  WarningRenderItem,
+  WebSearchRenderItem,
+} from "./render-items.js";
 
 // File path detection (shared between server and client)
 export type { DetectedFilePath, TextSegment } from "./filePathDetection.js";
@@ -17,14 +128,50 @@ export {
   transformFilePathsToHtml,
 } from "./filePathDetection.js";
 
+// Canonical `file_path` for provider file tools
+export { withCanonicalFilePath } from "./file-tool-input.js";
+
+// File type classification for previews (single source of truth)
+export type { FileTypeInfo, PreviewKind } from "./file-types.js";
+export {
+  classifyPreview,
+  getFileExtension,
+  getFileMimeType,
+  getFileTypeInfo,
+  getKnownFileExtensions,
+  getMediaPreviewKind,
+  getPathBasename,
+  isMarkdownFilePath,
+  isPreviewLinkablePath,
+  isTextFilePath,
+} from "./file-types.js";
+
 export type {
   ProviderName,
+  LiveProviderName,
+  PersistedProviderName,
   ProviderInfo,
+  CodexModelSourceInfo,
+  RemoteExecutorConfig,
+  RemoteSessionStorageConfig,
+  RemoteSessionStorageMode,
+  ReasoningEffortInfo,
   ModelInfo,
+  LlmGatewayRequestProtocol,
+  LlmGatewayModelLimits,
+  LlmGatewayJsonValue,
+  LlmGatewayJsonObject,
+  LlmGatewayModelCapabilities,
+  LlmGatewaySessionConfig,
   SlashCommand,
+  SlashCommandSource,
+  AgentSkill,
+  AgentCommandListing,
   PermissionMode,
   CodexMcpMode,
+  CodexServiceTier,
   NewSessionDefaults,
+  NewSessionProviderDefaults,
   ModelOption,
   ThinkingMode,
   ThinkingOption,
@@ -32,26 +179,57 @@ export type {
   EffortLevel,
   FileMetadata,
   FileContentResponse,
+  FilePreviewResponse,
+  FileLocateCandidate,
+  FileLocateResponse,
+  OfficeDocumentPreview,
+  OfficeSheetPreview,
+  OfficeSlidePreview,
   ReportDocument,
   ReportDocumentKind,
+  ReportComment,
+  ReportCommentAnchor,
+  ReportCommentMutationResponse,
   ReportsListResponse,
   ReportDocumentResponse,
+  ReportImageUploadResponse,
   ReportUploadResponse,
   PatchHunk,
   EditAugment,
   MarkdownAugment,
   PermissionRules,
+  UserQuestionAnswer,
+  UserQuestionAnswers,
+  ProviderGoalAction,
+  ProviderGoalState,
 } from "./types.js";
+export { ALL_LLM_GATEWAY_REQUEST_PROTOCOLS } from "./types.js";
+export type {
+  ToolApprovalPersistence,
+  ToolApprovalPersistenceKind,
+} from "./tool-approval.js";
+export {
+  getToolApprovalPersistence,
+  supportsToolApprovalFeedback,
+} from "./tool-approval.js";
 export {
   ALL_PROVIDERS,
+  READ_ONLY_PROVIDERS,
+  isReadOnlyProvider,
   DEFAULT_PERMISSION_MODE,
   ALL_PERMISSION_MODES,
   ALL_CODEX_MCP_MODES,
+  getNewSessionProviderDefaults,
+  mergeNewSessionDefaults,
+  normalizeNewSessionDefaults,
   thinkingOptionToConfig,
   resolveModel,
   DEFAULT_MODEL,
   DEFAULT_PROVIDER,
 } from "./types.js";
+
+// Pi coding-agent native JSONL session format.
+export * from "./pi-schema/index.js";
 
 export type { SessionKind } from "./session-kind.js";
 export {
@@ -63,7 +241,39 @@ export {
   sessionMatchesKind,
 } from "./session-kind.js";
 
-export type { GitStatusInfo, GitFileChange } from "./git-status.js";
+export type {
+  GitStatusInfo,
+  GitFileChange,
+  ProjectGitBaseComparison,
+  ProjectGitFetchResponse,
+  ProjectGitFetchResult,
+  ProjectGitFetchStatus,
+  ProjectGitStatusSummary,
+} from "./git-status.js";
+
+export type {
+  SessionFileActivity,
+  SessionFileActivityConfidence,
+  SessionFileActivityIndex,
+  SessionFileActivityKind,
+  SessionFileActivitySource,
+  SessionFileCoverageReason,
+  SessionFileDiff,
+  SessionSavedFileVersion,
+  SessionSavedFileContent,
+  NormalizedSessionFilePath,
+} from "./session-files.js";
+export {
+  SESSION_FILE_ACTIVITY_MAX_PATHS,
+  classifyFileActivityKind,
+  extractShellWritePaths,
+  extractToolCommand,
+  extractToolFilePaths,
+  looksLikeShellCommand,
+  normalizeSessionFilePath,
+  normalizeToolName,
+  prioritizeFileActivityKind,
+} from "./session-files.js";
 
 export {
   orderByParentChain,
@@ -84,6 +294,15 @@ export {
 
 export type {
   UploadedFile,
+  StoredUpload,
+  ManagedUploadLocation,
+  UploadCatalogEntry,
+  UploadListResponse,
+  UploadSessionListResponse,
+  UploadSessionRef,
+  UploadSessionSummary,
+  UploadSource,
+  UploadTotals,
   UploadStartMessage,
   UploadEndMessage,
   UploadCancelMessage,
@@ -92,6 +311,14 @@ export type {
   UploadErrorMessage,
   UploadClientMessage,
   UploadServerMessage,
+} from "./upload.js";
+export {
+  isManagedUploadDownloadUrl,
+  isSafeManagedUploadFileName,
+  isSafeUploadSessionId,
+  managedUploadRef,
+  managedUploadRefFromLegacyPath,
+  parseManagedUploadRef,
 } from "./upload.js";
 
 // SDK schema types (type-only, no Zod runtime)
@@ -139,6 +366,7 @@ export type {
   AppContentBlock,
   // Message extensions
   AppMessageExtensions,
+  CodexPersistedInteraction,
   AppUserMessage,
   AppAssistantMessage,
   AppSystemMessage,
@@ -153,18 +381,27 @@ export type {
   ContextUsage,
   SessionQuestion,
   SessionCreatedBy,
+  SessionOriginChannel,
   SessionOwnership,
   SessionSandboxPolicy,
+  LlmGatewayModelDefaultLimits,
   SessionBranchOption,
   SessionBranchState,
   SessionBranchMetadata,
   CodexBranchOption,
   CodexBranchState,
+  SessionLastTurnStatus,
+  SessionRetryStatus,
   AppSessionSummary,
   AppSession,
   // Agent session types
   AgentStatus,
   AgentSession,
+  AgentMapping,
+  SubagentStatus,
+  SubagentUsage,
+  SubagentMetrics,
+  SubagentDescriptor,
   // Input request types
   InputRequest,
   // Recents types
@@ -186,8 +423,13 @@ export {
   // Context window utilities
   DEFAULT_CONTEXT_WINDOW,
   CODEX_DEFAULT_CONTEXT_WINDOW,
+  AGY_DEFAULT_CONTEXT_WINDOW,
   escalateContextWindow,
+  getAgyContextWindow,
   getModelContextWindow,
+  getLlmGatewayModelDefaultLimits,
+  resolveModelDisplayLabel,
+  resolveClaudeModelLabel,
 } from "./app-types.js";
 
 // Session utilities
@@ -201,7 +443,56 @@ export type {
   UnifiedSession,
   ClaudeSessionFile,
   CodexSessionContent,
+  CursorSessionContent,
+  CursorTranscriptMessage,
+  SessionLocation,
+  SessionLocationSource,
+  SessionLocateResponse,
+  SessionSourceFileResponse,
 } from "./session/index.js";
+
+// Lightweight, read-only session display projection.
+export {
+  SESSION_DISPLAY_INITIAL_TURN_LIMIT,
+  SESSION_DISPLAY_MAX_NOTICE_LENGTH,
+  SESSION_DISPLAY_MAX_TOOL_NAMES,
+  SESSION_DISPLAY_QUESTION_PREVIEW_MAX_LENGTH,
+  SESSION_DISPLAY_THINKING_PREVIEW_MAX_LENGTH,
+  SESSION_DISPLAY_TOOL_DETAIL_PAGE_LIMIT,
+  SessionDisplayActionRequiredSegmentSchema,
+  SessionDisplayArtifactSegmentSchema,
+  SessionDisplayAssistantTextSegmentSchema,
+  SessionDisplayBranchRefSchema,
+  SessionDisplayErrorSegmentSchema,
+  SessionDisplayNoticeSegmentSchema,
+  SessionDisplayPageSchema,
+  SessionDisplayProcessSegmentSchema,
+  SessionDisplayQuestionSchema,
+  SessionDisplaySegmentSchema,
+  SessionDisplaySwarmSegmentSchema,
+  SessionDisplayThinkingSegmentSchema,
+  SessionDisplayToolGroupSegmentSchema,
+  SessionDisplayTurnSchema,
+  SessionDisplayTurnStatusSchema,
+  SessionDisplayUserContentSchema,
+  SessionDisplayUserMediaBlockSchema,
+  SessionDisplayUserTextBlockSchema,
+  SessionQuestionPageItemSchema,
+  SessionQuestionPageSchema,
+} from "./session-display.js";
+export type {
+  SessionDisplayPage,
+  SessionDisplayQuestion,
+  SessionDisplaySegment,
+  SessionDisplaySwarmSegment,
+  SessionDisplayTurn,
+  SessionDisplayTurnStatus,
+  SessionDisplayUserContent,
+  SessionQuestionPage,
+  SessionQuestionPageItem,
+  SessionThinkingDetail,
+  SessionToolGroupDetailPage,
+} from "./session-display.js";
 
 // Context status (full SDK breakdown + fallback estimate)
 export type {
@@ -210,6 +501,7 @@ export type {
   ContextStatusEstimatePayload,
   ContextCategoryEntry,
   ContextCumulativeUsage,
+  ContextCompactEvent,
   ContextMcpToolEntry,
   ContextMemoryFileEntry,
   ContextSkillFrontmatterEntry,
@@ -254,6 +546,7 @@ export type {
   CodexSessionMetaEntry,
   CodexMessagePhase,
   CodexMessagePayload,
+  CodexInterAgentMessagePayload,
   CodexReasoningPayload,
   CodexFunctionCallPayload,
   CodexFunctionCallOutputPayload,
@@ -265,6 +558,11 @@ export type {
   CodexResponseItemPayload,
   CodexResponseItemEntry,
   CodexEventMsgPayload,
+  CodexFileChange,
+  CodexPatchApplyStatus,
+  CodexPatchApplyBeginEvent,
+  CodexPatchApplyUpdatedEvent,
+  CodexPatchApplyEndEvent,
   CodexTurnAbortedEvent,
   CodexThreadRolledBackEvent,
   CodexEventMsgEntry,
@@ -305,52 +603,6 @@ export {
   getGeminiUserMessageText,
   parseGeminiSessionFile,
 } from "./gemini-schema/session.js";
-
-// OpenCode SDK schema types (for opencode serve SSE events and session storage)
-export type {
-  // SSE event types
-  OpenCodeSessionStatus,
-  OpenCodeTokens,
-  OpenCodeTime,
-  OpenCodePart,
-  OpenCodeMessageInfo,
-  OpenCodeSessionInfo,
-  OpenCodeServerConnectedEvent,
-  OpenCodeSessionStatusEvent,
-  OpenCodeSessionUpdatedEvent,
-  OpenCodeSessionIdleEvent,
-  OpenCodeSessionDiffEvent,
-  OpenCodeMessageUpdatedEvent,
-  OpenCodeMessagePartUpdatedEvent,
-  OpenCodeSSEEvent,
-  // Session storage types
-  OpenCodeProject,
-  OpenCodeSession,
-  OpenCodeMessage,
-  OpenCodeStoredPart,
-  OpenCodeSessionEntry,
-  OpenCodeSessionContent,
-} from "./opencode-schema/types.js";
-export { parseOpenCodeSSEEvent } from "./opencode-schema/events.js";
-
-// Device bridge streaming types (for device bridge remote control)
-export type {
-  DeviceAction,
-  DeviceInfo,
-  DeviceState,
-  DeviceType,
-  DeviceStreamStart,
-  DeviceStreamStop,
-  DeviceWebRTCAnswer,
-  DeviceICECandidate,
-  DeviceClientMessage,
-  DeviceWebRTCOffer,
-  DeviceICECandidateEvent,
-  DeviceSessionState,
-  DeviceStreamProfileEvent,
-  DeviceServerMessage,
-  RTCIceCandidateInit,
-} from "./devices.js";
 
 // Remote terminal types (for remote shell sessions)
 export type {
@@ -451,3 +703,138 @@ export {
   decompressBytes,
   compressJsonIfBeneficial,
 } from "./compression.js";
+
+export {
+  BackgroundWorkKindSchema,
+  BackgroundWorkTargetSchema,
+  BackgroundWorkItemSchema,
+  isSideConversationOnlyBackgroundWork,
+  backgroundWorkSignature,
+} from "./background-work.js";
+export type {
+  BackgroundWorkKind,
+  BackgroundWorkTarget,
+  BackgroundWorkItem,
+} from "./background-work.js";
+export {
+  SessionDisplayToolStepSchema,
+  SessionDisplaySnapshotSchema,
+  SessionDisplayPatchSchema,
+  SessionDisplayNodeSchema,
+  SessionDisplayViewSchema,
+  SessionDisplayActivitySchema,
+  SESSION_DISPLAY_LIVE_STEP_LIMIT,
+  SESSION_DISPLAY_STEP_PREVIEW_LIMIT,
+  SESSION_DISPLAY_PROCESS_MAX_MESSAGE_IDS,
+  applySessionDisplayPatch,
+  sameSessionDisplayView,
+  sessionDisplaySnapshotPage,
+} from "./session-display.js";
+export type {
+  SessionDisplayToolStep,
+  SessionDisplayNode,
+  SessionDisplayView,
+  SessionDisplayActivity,
+  SessionDisplaySnapshot,
+  SessionDisplayPatch,
+  SessionDisplaySubscriptionOptions,
+  SessionDisplayKnownView,
+  SessionDisplayCurrent,
+  SessionDisplayGroupPage,
+  SessionDisplayProcessPage,
+  SessionDisplayToolDetail,
+  SessionDisplayToolOutput,
+} from "./session-display.js";
+export * from "./feishu-user-auth.js";
+export type {
+  HarnessId,
+  HarnessUpdateBlockReason,
+  HarnessUpdateInfo,
+  HarnessUpdateJob,
+  HarnessUpdateManager,
+} from "./harness-updates.js";
+export {
+  extractBashCommandFromInput,
+  getShellLauncherPrefixLength,
+  isShellLauncherWrappedCommand,
+  tokenizeShellCommand,
+  unwrapShellLauncherCommand,
+} from "./shell-command.js";
+
+export { getSessionArchiveBlock } from "./session-archive.js";
+
+export {
+  SessionFileOperationSchema,
+  SessionFileOperationChangeSchema,
+  SessionFileOperationIdentitySchema,
+  SessionFileOperationScopeSchema,
+  SessionFileContentRefSchema,
+  type SessionFileOperation,
+  type SessionFileOperationChange,
+  type SessionFileOperationIdentity,
+  type SessionFileOperationScope,
+  type SessionFileContentRef,
+  type SessionFileOperationStats,
+} from "./session-file-operation.js";
+
+export * from "./side-conversations.js";
+export type {
+  CursorAccountResponse,
+  CursorModelConfigOption,
+  CursorUsage,
+} from "./cursor.js";
+export type {
+  PiGoogleUltraAccountResponse,
+  PiGoogleUltraLoginState,
+  PiGoogleUltraLoginStatus,
+} from "./pi-google-ultra.js";
+export {
+  PI_GOOGLE_AI_ULTRA_CREDENTIAL_ID,
+  PI_GOOGLE_AI_ULTRA_DEFAULT_MODEL_ID,
+  PI_GOOGLE_AI_ULTRA_MODEL_PREFIX,
+  PI_GOOGLE_AI_ULTRA_PROVIDER_ID,
+  isPiGoogleAiUltraModelId,
+  piGoogleAiUltraBareModelId,
+} from "./pi-google-ultra.js";
+export type {
+  AgyAccountResponse,
+  AgyCredits,
+  AgyLoginState,
+  AgyLoginStatus,
+  AgySwarmBoardControl,
+  AgySwarmBoardMessage,
+  AgySwarmChannelInfo,
+  AgySwarmMemberState,
+  AgySwarmMemberSummary,
+  AgySwarmOverview,
+  AgySwarmSnapshotResponse,
+  AgyUsageBucket,
+  AgyUsageGroup,
+  AgyUsageResponse,
+  AgyUsageState,
+} from "./agy.js";
+export {
+  AgySwarmBoardControlSchema,
+  AgySwarmBoardMessageSchema,
+  AgySwarmChannelInfoSchema,
+  AgySwarmMemberStateSchema,
+  AgySwarmMemberSummarySchema,
+  AgySwarmOverviewSchema,
+  AgySwarmSnapshotResponseSchema,
+  formatAgyModelLabel,
+} from "./agy.js";
+export * from "./curl.js";
+export type {
+  PublicSessionShareResponse,
+  SessionShareExpiry,
+  SessionShareRecord,
+  SessionShareSnapshot,
+  SessionShareSnapshotSession,
+} from "./session-share.js";
+export {
+  DEFAULT_SESSION_SHARE_EXPIRY,
+  SESSION_SHARE_EXPIRY_OPTIONS,
+  isSessionShareExpiry,
+  isSessionShareToken,
+  resolveSessionShareExpiresAt,
+} from "./session-share.js";

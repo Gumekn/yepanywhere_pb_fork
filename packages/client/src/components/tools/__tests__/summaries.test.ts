@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { getToolSummary } from "../summaries";
+import { toolRegistry } from "../../renderers/tools";
+import { getToolSummary as summarize } from "../summaries";
+
+function getToolSummary(...args: Parameters<typeof summarize>) {
+  return summarize(args[0], args[1], args[2], args[3], {
+    ...args[4],
+    summaries: toolRegistry.get(args[0]),
+  });
+}
 
 describe("getToolSummary", () => {
   it("prefers linked file name for write_stdin summaries", () => {
@@ -68,5 +76,20 @@ describe("getToolSummary", () => {
     expect(summary).toBe(
       "sed -n '1,140p' packages/client/src/layouts/NavigationLayout.tsx → No output",
     );
+  });
+
+  it("keeps the Codex code-mode exec command overview after completion", () => {
+    const summary = getToolSummary(
+      "CodexExec",
+      {
+        script:
+          'const result = await tools.exec_command({"cmd": "pnpm lint"});',
+      },
+      { content: "Script completed", isError: false },
+      "complete",
+      { provider: "codex" },
+    );
+
+    expect(summary).toBe("pnpm lint");
   });
 });

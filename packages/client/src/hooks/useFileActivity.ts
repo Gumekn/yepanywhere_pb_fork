@@ -4,6 +4,7 @@ import {
   type FileType,
   type ProcessStateEvent,
   type SessionCreatedEvent,
+  type SessionIdChangedEvent,
   type SessionMetadataChangedEvent,
   type SessionSeenEvent,
   type SessionStatusEvent,
@@ -19,6 +20,7 @@ export type {
   FileType,
   ProcessStateEvent,
   SessionCreatedEvent,
+  SessionIdChangedEvent,
   SessionMetadataChangedEvent,
   SessionSeenEvent,
   SessionStatusEvent,
@@ -28,6 +30,12 @@ export type {
 interface UseFileActivityOptions {
   /** Whether to subscribe to activity events and connection polling. */
   enabled?: boolean;
+  /**
+   * Retain file events and poll connection state for the Activity inspector.
+   * Callback-only consumers should leave this off to avoid duplicate buffers
+   * and one-second timers.
+   */
+  collectEvents?: boolean;
   /** Maximum number of events to keep in buffer (default: 500) */
   maxEvents?: number;
   /** Whether to connect on mount (default: true) - ignored, bus is always connected */
@@ -38,11 +46,13 @@ interface UseFileActivityOptions {
   onSessionStatusChange?: (event: SessionStatusEvent) => void;
   /** Callback when a new session is created */
   onSessionCreated?: (event: SessionCreatedEvent) => void;
+  /** Callback when a temporary session ID is replaced by its durable ID */
+  onSessionIdChanged?: (event: SessionIdChangedEvent) => void;
   /** Callback when a session is marked as seen (from another tab/device) */
   onSessionSeen?: (event: SessionSeenEvent) => void;
   /** Callback when a process state changes (running/waiting-input) */
   onProcessStateChange?: (event: ProcessStateEvent) => void;
-  /** Callback when session metadata changes (title, archived, starred) */
+  /** Callback when session metadata changes (title, archived, pinned) */
   onSessionMetadataChange?: (event: SessionMetadataChangedEvent) => void;
   /** Callback when session content changes (auto-generated title, messageCount) */
   onSessionUpdated?: (event: SessionUpdatedEvent) => void;
@@ -59,10 +69,12 @@ const DEFAULT_MAX_EVENTS = 500;
 export function useFileActivity(options: UseFileActivityOptions = {}) {
   const {
     enabled = true,
+    collectEvents = false,
     maxEvents = DEFAULT_MAX_EVENTS,
     onFileChange,
     onSessionStatusChange,
     onSessionCreated,
+    onSessionIdChanged,
     onSessionSeen,
     onProcessStateChange,
     onSessionMetadataChange,
@@ -82,6 +94,8 @@ export function useFileActivity(options: UseFileActivityOptions = {}) {
   onSessionStatusChangeRef.current = onSessionStatusChange;
   const onSessionCreatedRef = useRef(onSessionCreated);
   onSessionCreatedRef.current = onSessionCreated;
+  const onSessionIdChangedRef = useRef(onSessionIdChanged);
+  onSessionIdChangedRef.current = onSessionIdChanged;
   const onSessionSeenRef = useRef(onSessionSeen);
   onSessionSeenRef.current = onSessionSeen;
   const onProcessStateChangeRef = useRef(onProcessStateChange);
@@ -94,6 +108,8 @@ export function useFileActivity(options: UseFileActivityOptions = {}) {
   onReconnectRef.current = onReconnect;
   const maxEventsRef = useRef(maxEvents);
   maxEventsRef.current = maxEvents;
+  const collectEventsRef = useRef(collectEvents);
+  collectEventsRef.current = collectEvents;
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
 
@@ -109,7 +125,7 @@ export function useFileActivity(options: UseFileActivityOptions = {}) {
         onFileChangeRef.current?.(data);
 
         // Add to events buffer (unless paused)
-        if (!pausedRef.current) {
+        if (collectEventsRef.current && !pausedRef.current) {
           setEvents((prev) => {
             const next = [data, ...prev];
             return next.slice(0, maxEventsRef.current);
@@ -128,6 +144,12 @@ export function useFileActivity(options: UseFileActivityOptions = {}) {
     unsubscribers.push(
       activityBus.on("session-created", (data) => {
         onSessionCreatedRef.current?.(data);
+      }),
+    );
+
+    unsubscribers.push(
+      activityBus.on("session-id-changed", (data) => {
+        onSessionIdChangedRef.current?.(data);
       }),
     );
 
@@ -179,7 +201,7 @@ export function useFileActivity(options: UseFileActivityOptions = {}) {
 
   // Sync connected state with bus (for initial render and disconnects)
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || !collectEvents) return;
 
     const checkConnection = () => {
       setConnected(activityBus.connected);
@@ -188,7 +210,7 @@ export function useFileActivity(options: UseFileActivityOptions = {}) {
     // Check periodically since we don't have a disconnect event
     const interval = setInterval(checkConnection, 1000);
     return () => clearInterval(interval);
-  }, [enabled]);
+  }, [enabled, collectEvents]);
 
   const clearEvents = useCallback(() => {
     setEvents([]);

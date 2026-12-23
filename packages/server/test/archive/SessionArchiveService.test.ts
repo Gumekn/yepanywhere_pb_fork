@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { UrlProjectId } from "@yep-anywhere/shared";
@@ -8,6 +8,7 @@ import {
   SessionArchiveService,
   getDelayUntilNextBeijingHour,
 } from "../../src/archive/index.js";
+import { readCursorSessionDir } from "../../src/sessions/cursor-store.js";
 import type { Project, SessionSummary } from "../../src/supervisor/types.js";
 
 describe("SessionArchiveService", () => {
@@ -99,34 +100,143 @@ describe("SessionArchiveService", () => {
     expect(service.getArchivedSession(sessionId)).toBeUndefined();
   });
 
-  it("archives and restores a Codex rollout file", async () => {
-    const sessionId = "codex-1";
-    const codexDir = join(testDir, "codex", "sessions", "2026", "06", "01");
-    const sessionPath = join(codexDir, "rollout-test.jsonl");
-    await mkdir(codexDir, { recursive: true });
-    await writeFile(sessionPath, '{"type":"session_meta","payload":{}}\n');
+  it.each(["codex", "codex-oss"])(
+    "refuses physical archive for %s",
+    async (provider) => {
+      const sessionPath = join(sessionDir, "rollout.jsonl");
+      const content = '{"type":"session_meta","payload":{}}\n';
+      await writeFile(sessionPath, content);
+      for (const reason of ["manual", "auto"] as const) {
+        await expect(
+          service.archiveSession({
+            sessionId: "codex-1",
+            provider,
+            project: createProject(),
+            sessionFilePath: sessionPath,
+            reason,
+          }),
+        ).rejects.toMatchObject({ code: "unsupported_provider" });
+        expect(await readFile(sessionPath, "utf8")).toBe(content);
+        expect(service.listArchivedSessions()).toEqual([]);
+      }
+    },
+  );
 
-    const project: Project = {
-      ...createProject(),
-      provider: "codex",
-      sessionDir: join(testDir, "codex", "sessions"),
-    };
-    const summary = { ...createSummary(sessionId), provider: "codex" as const };
-
-    const record = await service.archiveSession({
-      sessionId,
-      provider: "codex",
-      project,
-      summary,
-      sessionFilePath: sessionPath,
-      reason: "auto",
+  it("clears a restored legacy Codex archive without touching either copy", async () => {
+    const source = join(sessionDir, "rollout.jsonl");
+    const archived = join(dataDir, "archive", "legacy.jsonl");
+    const content = '{"type":"session_meta","payload":{}}\n';
+    await writeFile(source, content);
+    await writeFile(archived, content);
+    await writeFile(
+      join(dataDir, "archive", "manifest.json"),
+      JSON.stringify({
+        version: 1,
+        sessions: {
+          "codex-1": {
+            sessionId: "codex-1",
+            provider: "codex",
+            projectId: "proj-1",
+            projectPath: "/tmp/project",
+            archivedAt: "2026-11-01",
+            reason: "auto",
+            files: [
+              {
+                kind: "session",
+                originalPath: source,
+                archivePath: archived,
+                size: content.length,
+                mtimeMs: 0,
+              },
+            ],
+          },
+        },
+      }),
+    );
+    await service.initialize();
+    await writeFile(source, "conflicting contents");
+    await expect(service.restoreSession("codex-1")).rejects.toMatchObject({
+      code: "restore_conflict",
     });
+    expect(service.isArchived("codex-1")).toBe(true);
+    await rm(source);
+    await expect(service.restoreSession("codex-1")).rejects.toMatchObject({
+      code: "restore_conflict",
+    });
+    await writeFile(source, `${content}new message\n`);
+    await service.restoreSession("codex-1");
+    expect(await readFile(source, "utf8")).toBe(`${content}new message\n`);
+    expect(await readFile(archived, "utf8")).toBe(content);
+    expect(service.isArchived("codex-1")).toBe(false);
+  });
 
-    await expect(stat(sessionPath)).rejects.toThrow();
-    expect(record.files).toHaveLength(1);
-
-    await service.restoreSession(sessionId);
-    expect(await readFile(sessionPath, "utf-8")).toContain("session_meta");
+  it("archives and restores the whole Cursor directory including committed WAL data and nested assets", async () => {
+    const sqlite = process.getBuiltinModule?.("node:sqlite") as
+      | typeof import("node:sqlite")
+      | undefined;
+    if (!sqlite) throw new Error("node:sqlite unavailable");
+    const staging = join(testDir, "staging");
+    const directory = join(testDir, "cursor", "acp-sessions", "cursor-1");
+    await mkdir(staging, { recursive: true });
+    const db = new sqlite.DatabaseSync(join(staging, "store.db"));
+    try {
+      db.exec(
+        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB); CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)",
+      );
+      const id = "a".repeat(64);
+      db.prepare("INSERT INTO blobs VALUES (?, ?)").run(
+        id,
+        Buffer.from(
+          JSON.stringify({
+            role: "user",
+            content: "<user_query>Keep my history</user_query>",
+          }),
+        ),
+      );
+      db.prepare("INSERT INTO meta VALUES ('0', ?)").run(
+        Buffer.from(
+          JSON.stringify({ latestRootBlobId: id, createdAt: 1700000000000 }),
+        ).toString("hex"),
+      );
+      await cp(staging, directory, { recursive: true });
+    } finally {
+      db.close();
+    }
+    await writeFile(
+      join(directory, "meta.json"),
+      JSON.stringify({ cwd: "/tmp/project", title: "Cursor archive" }),
+    );
+    await mkdir(join(directory, "assets"));
+    await writeFile(
+      join(directory, "assets", "attachment.txt"),
+      "retain attachment",
+    );
+    expect((await readCursorSessionDir(directory))?.messages[0]?.text).toBe(
+      "Keep my history",
+    );
+    const record = await service.archiveSession({
+      sessionId: "cursor-1",
+      provider: "cursor",
+      project: createProject(),
+      sessionFilePath: join(directory, "store.db"),
+      reason: "manual",
+    });
+    expect(record.files[0]?.directory).toBe(true);
+    await expect(stat(directory)).rejects.toThrow();
+    const archivedDirectory = record.files[0]?.archivePath;
+    if (!archivedDirectory) throw new Error("Missing archive directory");
+    expect(
+      (await readCursorSessionDir(archivedDirectory))?.messages[0]?.text,
+    ).toBe("Keep my history");
+    const reloaded = new SessionArchiveService({ dataDir });
+    await reloaded.initialize();
+    await reloaded.restoreSession("cursor-1");
+    expect((await readCursorSessionDir(directory))?.messages[0]?.text).toBe(
+      "Keep my history",
+    );
+    expect(
+      await readFile(join(directory, "assets", "attachment.txt"), "utf8"),
+    ).toBe("retain attachment");
   });
 
   it("schedules the next run for 04:00 Beijing time", () => {

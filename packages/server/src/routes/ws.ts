@@ -2,27 +2,22 @@ import type { HttpBindings } from "@hono/node-server";
 import type { Context, Hono } from "hono";
 import type { WSEvents } from "hono/ws";
 import type { WebSocket as RawWebSocket } from "ws";
-import type { DeviceBridgeService } from "../device/DeviceBridgeService.js";
+import type { SessionDisplayService } from "../display/SessionDisplayService.js";
 import { isAllowedOrigin } from "../middleware/allowed-hosts.js";
+import type { RuntimeController } from "../runtime/types.js";
 import type {
   BrowserProfileService,
   ConnectedBrowsersService,
 } from "../services/index.js";
-import type { Supervisor } from "../supervisor/Supervisor.js";
 import type { TerminalService } from "../terminal/TerminalService.js";
 import type { UploadManager } from "../uploads/manager.js";
-import type {
-  EventBus,
-  FocusedSessionWatchManager,
-  ProjectFileWatchManager,
-} from "../watcher/index.js";
+import type { EventBus, FocusedSessionWatchManager } from "../watcher/index.js";
 import {
   type ConnectionState,
   type WSAdapter,
   type WsHandlerDeps,
   type WsUploadState,
   cleanupConnectionState,
-  cleanupDeviceSessions,
   cleanupSubscriptions,
   cleanupTerminalAttachments,
   cleanupUploads,
@@ -35,6 +30,7 @@ import {
 type UpgradeWebSocketFn = (createEvents: (c: Context) => WSEvents) => any;
 
 export interface WsRoutesDeps {
+  sessionDisplayService?: SessionDisplayService;
   upgradeWebSocket: UpgradeWebSocketFn;
   /** The main Hono app to route requests through */
   app: Hono<{ Bindings: HttpBindings }>;
@@ -45,8 +41,8 @@ export interface WsRoutesDeps {
    * before they reach the Hono router. See WsHandlerDeps.basePath.
    */
   basePath?: string;
-  /** Supervisor for subscribing to session events */
-  supervisor: Supervisor;
+  /** Runtime facade for subscribing to session events */
+  runtimeController: RuntimeController;
   /** Event bus for subscribing to activity events */
   eventBus: EventBus;
   /** Upload manager for handling file uploads */
@@ -57,10 +53,6 @@ export interface WsRoutesDeps {
   browserProfileService?: BrowserProfileService;
   /** Focused session watch manager for per-session targeted file watching (optional) */
   focusedSessionWatchManager?: FocusedSessionWatchManager;
-  /** Per-project repository file watcher for real-time repo tree updates (optional) */
-  projectFileWatchManager?: ProjectFileWatchManager;
-  /** Emulator bridge service for Android emulator streaming (optional) */
-  deviceBridgeService?: DeviceBridgeService;
   /** Terminal service for remote shell sessions (optional) */
   terminalService?: TerminalService;
 }
@@ -83,30 +75,27 @@ export function createWsRoutes(
     upgradeWebSocket,
     app,
     baseUrl,
-    supervisor,
+    runtimeController,
     eventBus,
     uploadManager,
     connectedBrowsers,
     browserProfileService,
     focusedSessionWatchManager,
-    projectFileWatchManager,
-    deviceBridgeService,
     terminalService,
   } = deps;
 
   // Build handler dependencies
   const handlerDeps: WsHandlerDeps = {
+    sessionDisplayService: deps.sessionDisplayService,
     app,
     baseUrl,
     basePath: deps.basePath,
-    supervisor,
+    runtimeController,
     eventBus,
     uploadManager,
     connectedBrowsers,
     browserProfileService,
     focusedSessionWatchManager,
-    projectFileWatchManager,
-    deviceBridgeService,
     terminalService,
   };
 
@@ -128,8 +117,6 @@ export function createWsRoutes(
     const subscriptions = new Map<string, () => void>();
     // Track active uploads for this connection
     const uploads = new Map<string, WsUploadState>();
-    // Track active emulator streaming sessions for this connection
-    const deviceSessions = new Set<string>();
     // Per-connection identifier for terminal attachments (used to detach all
     // terminals on disconnect; server-owned PTY keeps running for reattach).
     const terminalAttachId = `attach-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
@@ -150,6 +137,7 @@ export function createWsRoutes(
       onOpen(_evt, ws) {
         console.log("[WS] Client connected");
         // Create WSAdapter wrapper for Hono's WSContext
+        const rawSocket = ws.raw as RawWebSocket | undefined;
         wsAdapter = {
           send(data: string | ArrayBuffer | Uint8Array<ArrayBuffer>): void {
             try {
@@ -165,12 +153,19 @@ export function createWsRoutes(
               // Already closed
             }
           },
+          // Outbound backpressure needs the socket's real buffer depth. Hono's
+          // WSContext does not surface it, so read it off the underlying `ws`
+          // socket; without it the send queue treats the link as never
+          // congested.
+          bufferedAmount(): number {
+            return rawSocket?.bufferedAmount ?? 0;
+          },
         };
         // Create the send function that captures this connection's state
         send = createSendFn(wsAdapter, connState);
 
         // Start WebSocket ping every 30s for dead connection detection
-        const rawWs = ws.raw as RawWebSocket | undefined;
+        const rawWs = rawSocket;
         if (rawWs?.ping) {
           pingInterval = setInterval(() => {
             try {
@@ -194,7 +189,6 @@ export function createWsRoutes(
             evt.data,
             handlerDeps,
             {},
-            deviceSessions,
             terminalAttachId,
           ).catch((err) => {
             console.error("[WS] Unexpected error:", err);
@@ -210,9 +204,6 @@ export function createWsRoutes(
         cleanupUploads(uploads, uploadManager).catch((err) => {
           console.error("[WS] Error cleaning up uploads:", err);
         });
-
-        // Clean up emulator streaming sessions
-        cleanupDeviceSessions(deviceSessions, deviceBridgeService);
 
         // Detach (but don't kill) any terminals attached over this connection
         cleanupTerminalAttachments(terminalAttachId, terminalService);

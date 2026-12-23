@@ -7,16 +7,25 @@ export type MobileShellNode = {
   origin: string;
 };
 
+/**
+ * Nodes offered by the Android shell's connection picker.
+ *
+ * Aliases name the machine behind the tunnel, not the frps provider in front
+ * of it: the `mini` endpoint has moved providers several times, and the retired
+ * origins are listed in the shell loader's DEPRECATED_DEFAULT_TCP_ORIGINS so
+ * stored values migrate to the current default. A moved non-default node
+ * (`home`) is listed in RELOCATED_TCP_ORIGINS and follows the same machine.
+ */
 export const MOBILE_SHELL_NODES: MobileShellNode[] = [
   {
-    alias: "air",
-    label: "43.226.60.75:46789",
-    origin: "http://43.226.60.75:46789",
+    alias: "mini",
+    label: "39.106.189.88:18022",
+    origin: "http://39.106.189.88:18022",
   },
   {
-    alias: "mini",
-    label: "43.226.60.75:61874",
-    origin: "http://43.226.60.75:61874",
+    alias: "home",
+    label: "8.137.212.122:5750",
+    origin: "http://8.137.212.122:5750",
   },
 ];
 
@@ -36,6 +45,7 @@ export function formatMobileShellNodeOrigin(origin: string | null): string {
 const CHANNEL_STATUS_MESSAGE = "yep-anywhere:mobile-shell-channel";
 const GET_CHANNEL_MESSAGE = "yep-anywhere:mobile-shell-get-channel";
 const SET_CHANNEL_MESSAGE = "yep-anywhere:mobile-shell-set-channel";
+const OPEN_SETTINGS_MESSAGE = "yep-anywhere:mobile-shell-open-settings";
 
 function isMobileShellDocument(): boolean {
   if (document.documentElement.dataset.mobileShell === "true") {
@@ -125,5 +135,17 @@ export function useMobileShellChannel() {
     [isMobileShell],
   );
 
-  return { isMobileShell, channel, nodeOrigin, setChannel, setNode };
+  const openConnectionSettings = useCallback(() => {
+    if (!isMobileShell || window.parent === window) return;
+    window.parent.postMessage({ type: OPEN_SETTINGS_MESSAGE }, "*");
+  }, [isMobileShell]);
+
+  return {
+    isMobileShell,
+    channel,
+    nodeOrigin,
+    setChannel,
+    setNode,
+    openConnectionSettings,
+  };
 }

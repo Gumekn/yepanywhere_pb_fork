@@ -3,6 +3,7 @@ import { ContextUsageIndicator } from "../components/ContextUsageIndicator";
 import { PageHeader } from "../components/PageHeader";
 import { CardListSkeleton } from "../components/Skeleton";
 import { ThinkingIndicator } from "../components/ThinkingIndicator";
+import { useHideSplashOnReady } from "../hooks/useHideSplashOnReady";
 import { type ProcessInfo, useProcesses } from "../hooks/useProcesses";
 import { useI18n } from "../i18n";
 import { useNavigationLayout } from "../layouts";
@@ -86,6 +87,8 @@ function getProviderLabel(
       return "Codex";
     case "gemini":
       return "Gemini";
+    case "pi":
+      return "Pi";
     case "local":
       return t("agentsProviderLocal" as never);
     default:
@@ -102,6 +105,8 @@ function getProviderBadgeClass(provider: string | undefined): string {
       return "agent-provider-codex";
     case "gemini":
       return "agent-provider-gemini";
+    case "pi":
+      return "agent-provider-pi";
     case "local":
       return "agent-provider-local";
     default:
@@ -198,9 +203,9 @@ function ProcessCard({ process, isTerminated = false }: ProcessCardProps) {
 export function AgentsPage() {
   const { t } = useI18n();
   const { processes, terminatedProcesses, loading, error } = useProcesses();
+  useHideSplashOnReady(!loading || error !== null);
 
-  const { openSidebar, isWideScreen, toggleSidebar, isSidebarCollapsed } =
-    useNavigationLayout();
+  const { openSidebar, isWideScreen } = useNavigationLayout();
 
   // Split processes into active/busy and idle
   const activeProcesses = processes.filter(
@@ -225,9 +230,7 @@ export function AgentsPage() {
         <PageHeader
           title={t("agentsTitle" as never)}
           onOpenSidebar={openSidebar}
-          onToggleSidebar={toggleSidebar}
           isWideScreen={isWideScreen}
-          isSidebarCollapsed={isSidebarCollapsed}
         />
 
         <main className="page-scroll-container">

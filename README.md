@@ -7,21 +7,21 @@
 </p>
 
 <p align="center">
-  <em>移动优先。端到端加密。开源。</em>
+  <em>移动优先。自托管。开源。</em>
 </p>
 
 <p align="center">
   <a href="https://yepanywhere.com">yepanywhere.com</a>
 </p>
 
-Yep Anywhere 是 Claude Code 和 Codex 的远程操作界面。它自托管、无需云账号，让智能体继续在你的开发机上运行，你可以从手机上查看进度、处理审批并继续对话。
+Yep Anywhere 是 Codex、Gemini、Pi（以及兼容保留的 Claude Code）的远程操作界面。它自托管、无需云账号，让智能体继续在你的开发机上运行，你可以从手机上查看进度、处理审批并继续对话。
 
 ## 功能
 
 - **跨工具衔接**：查看并继续 CLI、VS Code 或其他工具里启动的会话。不引入新数据库，直接复用 CLI 的会话持久化
 - **文件上传**：从手机相册直接发送截图、照片、PDF 和代码文件
 - **推送通知**：需要审批时收到提醒，并可在锁屏界面直接响应
-- **远程访问**：通过 Tailscale、局域网 IP 或自己的反向代理访问服务器。可选启用基于 cookie 的认证
+- **远程访问**：通过 Tailscale、局域网 IP 或自己的反向代理访问服务器。可选启用基于 cookie 的认证。传输加密由你的部署方式提供（TLS 反向代理或 Tailscale 等可信隧道）；服务本身的 WebSocket 帧是明文，依赖 HTTP upgrade 层的信任边界
 - **对话分叉/克隆**：从任意消息节点分出新对话，用来探索替代方案
 - **分层收件箱**：需要关注、进行中、最近活动、未读分层展示，少在终端标签页之间来回切换
 - **全局活动流**：跨会话查看所有智能体当前在做什么
@@ -36,8 +36,10 @@ Yep Anywhere 是 Claude Code 和 Codex 的远程操作界面。它自托管、�
 
 | 提供商 | Diff | 审批 | 流式输出 | 说明 |
 |--------|------|------|----------|------|
-| Claude Code | 完整支持 | 支持 | 支持 | 主要提供商，功能支持最完整 |
-| Codex | 完整支持 | 支持 | 支持 | 支持 diff 和审批 |
+| Codex | 完整支持 | 支持 | 支持 | **默认提供商**，支持 diff 和审批 |
+| Gemini | 支持 | 依 provider 模式 | 支持 | 支持 CLI 与 ACP 接入 |
+| Pi | 完整支持 | 支持 | 支持 | 通过原生 RPC 与中性 LLM gateway 接入 |
+| Claude Code | 完整支持 | 支持 | 支持 | 仅兼容保留：可读取和继续既有会话，但不参与 provider 自动发现 |
 
 ## 截图
 
@@ -62,17 +64,10 @@ Yep Anywhere 是 Claude Code 和 Codex 的远程操作界面。它自托管、�
 
 ## 快速开始
 
-如果你已经能安装 Claude Code 或 Codex，就能安装 Yep Anywhere。依赖很少。
+如果你已经能安装任一受支持的 coding agent，就能安装 Yep Anywhere。项目不发布 npm 包；可以从本仓库的 GitHub Release 获取 bundle，或从源码运行：
 
 ```bash
-npm i -g yepanywhere
-yepanywhere
-```
-
-也可以从源码运行：
-
-```bash
-git clone https://github.com/kzahel/yepanywhere.git
+git clone https://github.com/hustc5622/yepanywhere.git
 cd yepanywhere
 pnpm install
 pnpm build
@@ -81,26 +76,19 @@ pnpm start
 
 在浏览器打开 http://localhost:3400。应用会自动检测已安装的 CLI 智能体。
 
-## 本地服务管理
+### Windows 登录自启动
 
-macOS 和 Windows 使用同一个入口管理开发与生产服务：
-
-```bash
-pnpm yep
-```
-
-入口会先让你选择目标系统，再提供相同的启动、停止、重启、状态和重构建操作。也可以直接执行单个操作：
+本地分支保留 Windows 计划任务自启动支持：
 
 ```bash
-pnpm yep status
-pnpm yep start-dev
-pnpm yep restart-prod
 pnpm yep rebuild
+pnpm yep enable-autostart
+pnpm yep status
 ```
 
-在 Windows 上需要 Windows PowerShell（系统自带）和 Node.js 20+；生产模式的登录自启会使用当前用户的计划任务。macOS 仍可直接使用 `bash yep.sh`，保持原有的 LaunchAgent 管理方式。
+如需关闭下次登录自启动，运行 `pnpm yep disable-autostart`；它不会停止当前实例。
 
-完整部署使用 `pnpm run deploy -- --server-only`。`pnpm deploy` 是 pnpm 自带的 workspace 命令，不会调用本项目的部署脚本。
+Windows 生产服务的报告目录可在 `%USERPROFILE%\\.yep-anywhere\\service-config.json` 中通过可选的 `ReportsDir` 配置；也可用 `YEP_REPORTS_DIR` 环境变量覆盖。修改会在服务下次启动时生效。
 
 ## 远程访问
 

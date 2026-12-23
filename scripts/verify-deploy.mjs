@@ -9,6 +9,8 @@ function usage() {
 Options:
   --base-url <url>     Server base URL, including BASE_PATH if any
                        (default: http://127.0.0.1:8022/yep)
+  --maintenance-url <url>
+                       Optional loopback maintenance server base URL
   --build-info <path>  Expected build metadata JSON
                        (default: dist/npm-package/build-info.json)
   -h, --help           Show this help message
@@ -18,6 +20,7 @@ Options:
 function parseArgs(argv) {
   const args = {
     baseUrl: process.env.YEP_DEPLOY_BASE_URL || "http://127.0.0.1:8022/yep",
+    maintenanceUrl: undefined,
     buildInfo: "dist/npm-package/build-info.json",
   };
 
@@ -29,6 +32,9 @@ function parseArgs(argv) {
         break;
       case "--build-info":
         args.buildInfo = argv[++index];
+        break;
+      case "--maintenance-url":
+        args.maintenanceUrl = argv[++index];
         break;
       case "-h":
         usage();
@@ -49,8 +55,14 @@ function parseArgs(argv) {
   if (!args.buildInfo) {
     throw new Error("--build-info requires a value");
   }
+  if (args.maintenanceUrl === "") {
+    throw new Error("--maintenance-url requires a value");
+  }
 
   args.baseUrl = args.baseUrl.replace(/\/+$/, "");
+  if (args.maintenanceUrl) {
+    args.maintenanceUrl = args.maintenanceUrl.replace(/\/+$/, "");
+  }
   return args;
 }
 
@@ -59,7 +71,7 @@ function readJson(filePath) {
   return JSON.parse(fs.readFileSync(absolutePath, "utf-8"));
 }
 
-async function fetchJson(url) {
+async function fetchText(url) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
   try {
@@ -67,18 +79,53 @@ async function fetchJson(url) {
       headers: { Accept: "application/json" },
       signal: controller.signal,
     });
-    if (!response.ok) {
-      throw new Error(`${response.status} ${response.statusText}`);
-    }
-    return await response.json();
+    const text = await response.text();
+    return {
+      status: response.status,
+      statusText: response.statusText,
+      text,
+    };
+  } catch (error) {
+    throw new Error(
+      `${url}: ${error instanceof Error ? error.message : String(error)}`,
+    );
   } finally {
     clearTimeout(timeout);
+  }
+}
+
+function parseJson(text, label) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`${label} did not return JSON`);
   }
 }
 
 function assertEqual(label, actual, expected) {
   if (actual !== expected) {
     throw new Error(`${label} mismatch: expected ${expected}, got ${actual}`);
+  }
+}
+
+function assertBuild(label, actual, expected) {
+  if (!actual?.buildId) {
+    throw new Error(`${label} did not include buildId`);
+  }
+  assertEqual(`${label} buildId`, actual.buildId, expected.buildId);
+  assertEqual(`${label} gitCommit`, actual.gitCommit, expected.gitCommit);
+}
+
+async function verifyMaintenanceHealth(maintenanceUrl, cacheBust) {
+  const response = await fetchText(`${maintenanceUrl}/health?${cacheBust}`);
+  if (response.status !== 200) {
+    throw new Error(
+      `Maintenance /health returned ${response.status} ${response.statusText}`,
+    );
+  }
+  const health = parseJson(response.text, "Maintenance /health");
+  if (health?.status !== "ok") {
+    throw new Error("Maintenance /health did not return status=ok.");
   }
 }
 
@@ -90,9 +137,46 @@ async function main() {
   }
 
   const cacheBust = `deployVerify=${Date.now()}`;
-  const serverVersion = await fetchJson(
+  const versionResponse = await fetchText(
     `${args.baseUrl}/api/version?fresh=1&${cacheBust}`,
   );
+
+  const reportOk = () => {
+    console.log(
+      `[verify-deploy] OK buildId=${expected.buildId} version=${expected.version} baseUrl=${args.baseUrl}`,
+    );
+  };
+
+  // Password login hides /api/version. The static build file is served by the
+  // same process from its bundle, and it is not behind that login.
+  if (versionResponse.status === 401) {
+    const servedResponse = await fetchText(
+      `${args.baseUrl}/build-info.json?${cacheBust}`,
+    );
+    if (servedResponse.status !== 200) {
+      throw new Error(
+        `/build-info.json returned ${servedResponse.status} ${servedResponse.statusText}`,
+      );
+    }
+    const servedBuild = parseJson(
+      servedResponse.text,
+      "Served /build-info.json",
+    );
+    assertBuild("served build", servedBuild, expected);
+    if (args.maintenanceUrl) {
+      await verifyMaintenanceHealth(args.maintenanceUrl, cacheBust);
+    }
+    reportOk();
+    console.log(
+      "[verify-deploy] /api/version requires authentication; verified the build served at /build-info.json",
+    );
+    return;
+  }
+
+  if (versionResponse.status !== 200) {
+    throw new Error(`${versionResponse.status} ${versionResponse.statusText}`);
+  }
+  const serverVersion = parseJson(versionResponse.text, "Server /api/version");
   const serverBuild = serverVersion?.build;
   if (!serverBuild?.buildId) {
     throw new Error(
@@ -100,23 +184,69 @@ async function main() {
     );
   }
 
-  assertEqual("server buildId", serverBuild.buildId, expected.buildId);
-  assertEqual("server gitCommit", serverBuild.gitCommit, expected.gitCommit);
+  assertEqual(
+    "Server /api/version buildId",
+    serverBuild.buildId,
+    expected.buildId,
+  );
+  assertEqual(
+    "Server /api/version gitCommit",
+    serverBuild.gitCommit,
+    expected.gitCommit,
+  );
 
-  const clientBuild = await fetchJson(
+  const clientResponse = await fetchText(
     `${args.baseUrl}/build-info.json?${cacheBust}`,
   );
+  if (clientResponse.status !== 200) {
+    throw new Error(
+      `/build-info.json returned ${clientResponse.status} ${clientResponse.statusText}`,
+    );
+  }
+  const clientBuild = parseJson(clientResponse.text, "Client /build-info.json");
   if (!clientBuild?.buildId) {
     throw new Error(
       "Client /build-info.json did not include buildId. The served frontend is probably an old bundle.",
     );
   }
 
-  assertEqual("client buildId", clientBuild.buildId, expected.buildId);
-  assertEqual("client gitCommit", clientBuild.gitCommit, expected.gitCommit);
+  assertEqual(
+    "Client /build-info.json buildId",
+    clientBuild.buildId,
+    expected.buildId,
+  );
+  assertEqual(
+    "Client /build-info.json gitCommit",
+    clientBuild.gitCommit,
+    expected.gitCommit,
+  );
 
+  const workersResponse = await fetchText(
+    `${args.baseUrl}/api/status/workers?${cacheBust}`,
+  );
+  if (workersResponse.status !== 200) {
+    throw new Error(
+      `Server /api/status/workers returned ${workersResponse.status} ${workersResponse.statusText}`,
+    );
+  }
+  const workers = parseJson(workersResponse.text, "Server /api/status/workers");
+  if (
+    typeof workers?.activeWorkers !== "number" ||
+    typeof workers?.queueLength !== "number" ||
+    typeof workers?.hasActiveWork !== "boolean"
+  ) {
+    throw new Error(
+      "Server /api/status/workers returned an invalid readiness payload.",
+    );
+  }
+
+  if (args.maintenanceUrl) {
+    await verifyMaintenanceHealth(args.maintenanceUrl, cacheBust);
+  }
+
+  reportOk();
   console.log(
-    `[verify-deploy] OK buildId=${expected.buildId} version=${expected.version} baseUrl=${args.baseUrl}`,
+    `[verify-deploy] readiness activeWorkers=${workers.activeWorkers} queueLength=${workers.queueLength} maintenanceUrl=${args.maintenanceUrl ?? "not-requested"}`,
   );
   console.log(
     `[verify-deploy] server source=${serverBuild.source ?? "unknown"} entrypoint=${serverBuild.entrypoint ?? "unknown"}`,

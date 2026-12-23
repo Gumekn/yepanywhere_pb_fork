@@ -1,95 +1,42 @@
-import type { UploadedFile } from "@yep-anywhere/shared";
+import type { ProviderName, UploadedFile } from "@yep-anywhere/shared";
 import {
-  type ClipboardEvent,
-  type KeyboardEvent,
-  useCallback,
+  type CSSProperties,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import { ENTER_SENDS_MESSAGE } from "../constants";
+import { useComposer } from "../hooks/useComposer";
+import { useConnection } from "../hooks/useConnection";
 import {
   type DraftControls,
   useDraftPersistence,
 } from "../hooks/useDraftPersistence";
 import { useI18n } from "../i18n";
 import type { AgentCommandConfig } from "../lib/agentCommands";
-import { hasCoarsePointer } from "../lib/deviceDetection";
 import type { ContextUsage, PermissionMode } from "../types";
+import type { ComposerAttachment } from "./AttachmentComposer";
+import { ComposerEditor } from "./ComposerEditor";
 import { MessageInputToolbar } from "./MessageInputToolbar";
-import type { VoiceInputButtonRef } from "./VoiceInputButton";
+import { getProviderAccentColor } from "./ProviderBadge";
+import type { SessionModelPickerProps } from "./SessionModelPicker";
 
 /** Progress info for an in-flight upload */
 export interface UploadProgress {
   fileId: string;
   fileName: string;
+  mimeType?: string;
   bytesUploaded: number;
   totalBytes: number;
   percent: number;
 }
 
-/** Format file size in human-readable form */
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024)
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
-}
-
 type CommandPrefix = "/" | "$";
-
-interface ActiveCommandToken {
-  start: number;
-  end: number;
-  query: string;
-}
-
-function findActiveCommandToken(
-  text: string,
-  cursorPosition: number,
-  prefix: CommandPrefix,
-): ActiveCommandToken | null {
-  if (cursorPosition < 0 || cursorPosition > text.length) return null;
-
-  const beforeCursor = text.slice(0, cursorPosition);
-  const tokenStart = Math.max(
-    beforeCursor.lastIndexOf(" "),
-    beforeCursor.lastIndexOf("\n"),
-    beforeCursor.lastIndexOf("\t"),
-  );
-  const start = tokenStart + 1;
-  const token = beforeCursor.slice(start);
-
-  if (!token.startsWith(prefix)) return null;
-  if (token.length > 1 && token.includes(prefix, 1)) return null;
-
-  return {
-    start,
-    end: cursorPosition,
-    query: token.slice(prefix.length),
-  };
-}
-
-function filterCommands(commands: string[], query: string): string[] {
-  const normalizedQuery = query.toLowerCase();
-  const deduped = Array.from(new Set(commands)).filter(Boolean);
-
-  if (!normalizedQuery) return deduped;
-
-  return deduped
-    .filter((command) => command.toLowerCase().includes(normalizedQuery))
-    .sort((a, b) => {
-      const aStarts = a.toLowerCase().startsWith(normalizedQuery);
-      const bStarts = b.toLowerCase().startsWith(normalizedQuery);
-      if (aStarts !== bStarts) return aStarts ? -1 : 1;
-      return a.localeCompare(b);
-    });
-}
 
 interface Props {
   onSend: (text: string) => void;
+  /** Explicitly interrupt the active turn before sending. */
+  onInterruptSend?: (text: string) => void;
   /** Queue a deferred message (sent when agent's turn ends). Only provided when agent is running. */
   onQueue?: (text: string) => void;
   disabled?: boolean;
@@ -101,6 +48,8 @@ interface Props {
   isRunning?: boolean;
   isThinking?: boolean;
   onStop?: () => void;
+  onOpenSideConversation?: () => void;
+  sideConversationOpen?: boolean;
   draftKey: string; // localStorage key for draft persistence
   /** Collapse to single-line but keep visible and focusable (for when approval panel is showing) */
   collapsed?: boolean;
@@ -114,14 +63,25 @@ interface Props {
   sessionId?: string;
   /** Completed file attachments */
   attachments?: UploadedFile[];
+  /** Selection order, including uploads that have not completed yet. */
+  attachmentOrder?: string[];
   /** Callback when user selects files to attach */
-  onAttach?: (files: File[]) => void;
+  onAttach?: (files: File[], beforeAttachmentId?: string) => void;
+  /** Add uploads already on the server (e.g. pasted from a Yep copy) */
+  onAttachExisting?: (
+    files: UploadedFile[],
+    beforeAttachmentId?: string,
+  ) => void;
   /** Callback when user removes an attachment */
   onRemoveAttachment?: (id: string) => void;
+  onRestoreAttachment?: (file: UploadedFile) => void;
   /** Progress info for in-flight uploads */
   uploadProgress?: UploadProgress[];
   /** Whether the provider supports permission modes (default: true) */
   supportsPermissionMode?: boolean;
+  /** Provider-native permission modes and labels. */
+  provider?: ProviderName;
+  permissionModes?: readonly PermissionMode[];
   /** Whether the provider supports thinking toggle (default: true) */
   supportsThinkingToggle?: boolean;
   /** Active command prefix for this provider */
@@ -136,10 +96,15 @@ interface Props {
   commandButtons?: AgentCommandConfig[];
   /** Callback for custom client-side "/" commands (e.g., "model"). Return true if handled. */
   onCustomCommand?: (command: string) => boolean;
+  /** A command menu opened (inline or toolbar); a good moment to refresh. */
+  onCommandMenuOpen?: () => void;
+  /** Model/effort picker for the next send. */
+  modelPicker?: SessionModelPickerProps;
 }
 
 export function MessageInput({
   onSend,
+  onInterruptSend,
   onQueue,
   disabled,
   placeholder,
@@ -150,6 +115,8 @@ export function MessageInput({
   isRunning,
   isThinking,
   onStop,
+  onOpenSideConversation,
+  sideConversationOpen,
   draftKey,
   collapsed: externalCollapsed,
   onDraftControlsReady,
@@ -157,10 +124,15 @@ export function MessageInput({
   projectId,
   sessionId,
   attachments = [],
+  attachmentOrder,
   onAttach,
+  onAttachExisting,
   onRemoveAttachment,
+  onRestoreAttachment,
   uploadProgress = [],
   supportsPermissionMode = true,
+  provider,
+  permissionModes,
   supportsThinkingToggle = true,
   commandPrefix = "/",
   commands = [],
@@ -168,357 +140,145 @@ export function MessageInput({
   commandLabel = "Commands",
   commandButtons,
   onCustomCommand,
+  onCommandMenuOpen,
+  modelPicker,
 }: Props) {
   const { t } = useI18n();
+  const connection = useConnection();
   const [text, setText, controls] = useDraftPersistence(draftKey);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const voiceButtonRef = useRef<VoiceInputButtonRef>(null);
+  const removedAttachmentsRef = useRef<{
+    key: string;
+    files: Map<string, UploadedFile>;
+  }>({ key: draftKey, files: new Map() });
+  if (removedAttachmentsRef.current.key !== draftKey) {
+    removedAttachmentsRef.current = { key: draftKey, files: new Map() };
+  }
+  const removeDraftAttachment = (id: string) => {
+    const file = attachments.find((candidate) => candidate.id === id);
+    if (file) removedAttachmentsRef.current.files.set(id, file);
+    onRemoveAttachment?.(id);
+  };
   // User-controlled collapse state (independent of external collapse from approval panel)
   const [userCollapsed, setUserCollapsed] = useState(false);
-  const [interimTranscript, setInterimTranscript] = useState("");
-  const [cursorPosition, setCursorPosition] = useState(0);
-  const [activeCommandIndex, setActiveCommandIndex] = useState(0);
-  const [dismissedCompletionKey, setDismissedCompletionKey] = useState<
-    string | null
-  >(null);
-
-  // Combined display text: committed text + interim transcript
-  const displayText = interimTranscript
-    ? text + (text.trimEnd() ? " " : "") + interimTranscript
-    : text;
-
-  // Auto-scroll textarea when voice input updates (interim transcript changes)
-  // Browser handles scrolling for normal typing, but programmatic updates need explicit scroll
-  useEffect(() => {
-    if (interimTranscript) {
-      const textarea = textareaRef.current;
-      if (textarea) {
-        textarea.scrollTop = textarea.scrollHeight;
-      }
-    }
-  }, [interimTranscript]);
-
   // Panel is collapsed if user collapsed it OR if externally collapsed (approval panel showing)
   const collapsed = userCollapsed || externalCollapsed;
 
   const canAttach = !!(projectId && sessionId && onAttach);
 
-  const updateCursorPosition = useCallback(() => {
-    const textarea = textareaRef.current;
-    setCursorPosition(textarea?.selectionStart ?? text.length);
-  }, [text.length]);
-
-  const activeCommandToken = useMemo(() => {
-    if (commands.length === 0) return null;
-    return findActiveCommandToken(text, cursorPosition, commandPrefix);
-  }, [commands.length, commandPrefix, cursorPosition, text]);
-
-  const filteredCommands = useMemo(
+  const completionConfigs = useMemo<AgentCommandConfig[]>(
     () =>
-      activeCommandToken
-        ? filterCommands(commands, activeCommandToken.query)
-        : [],
-    [activeCommandToken, commands],
+      commandButtons ?? [
+        {
+          prefix: commandPrefix,
+          label: commandLabel,
+          showButton: showCommandButton,
+          commands,
+        },
+      ],
+    [commandButtons, commandLabel, commandPrefix, commands, showCommandButton],
   );
-
-  const completionKey = activeCommandToken
-    ? `${commandPrefix}:${activeCommandToken.start}:${activeCommandToken.end}:${activeCommandToken.query}`
-    : null;
-  const isCommandCompletionOpen =
-    !!completionKey &&
-    dismissedCompletionKey !== completionKey &&
-    filteredCommands.length > 0;
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset selection when the active command token changes.
-  useEffect(() => {
-    setActiveCommandIndex(0);
-  }, [completionKey]);
-
-  const insertCommand = useCallback(
-    (command: string) => {
-      const prefix = command.startsWith("$") ? "$" : "/";
-      const bare =
-        command.startsWith("/") || command.startsWith("$")
-          ? command.slice(1)
-          : command;
-      const activeToken = prefix === commandPrefix ? activeCommandToken : null;
-
-      if (prefix === "/" && onCustomCommand?.(bare)) {
-        if (activeToken) {
-          const nextText =
-            text.slice(0, activeToken.start) + text.slice(activeToken.end);
-          setText(nextText);
-          setCursorPosition(activeToken.start);
-          setTimeout(() => {
-            const textarea = textareaRef.current;
-            textarea?.focus();
-            textarea?.setSelectionRange(activeToken.start, activeToken.start);
-          }, 0);
-        }
-        setDismissedCompletionKey(null);
-        textareaRef.current?.focus();
-        return;
-      }
-
-      const fullCommand = `${prefix}${bare}`;
-      let nextText: string;
-      let nextCursor: number;
-
-      if (activeToken) {
-        nextText = `${text.slice(
-          0,
-          activeToken.start,
-        )}${fullCommand} ${text.slice(activeToken.end)}`;
-        nextCursor = activeToken.start + fullCommand.length + 1;
-      } else {
-        const textarea = textareaRef.current;
-        const cursor = textarea?.selectionStart ?? text.length;
-        const before = text.slice(0, cursor);
-        const after = text.slice(cursor);
-        const leading = before.length > 0 && !/\s$/.test(before) ? " " : "";
-        const trailing = after.length > 0 && !/^\s/.test(after) ? " " : " ";
-
-        nextText = `${before}${leading}${fullCommand}${trailing}${after}`;
-        nextCursor = before.length + leading.length + fullCommand.length + 1;
-      }
-
-      setText(nextText);
-      setCursorPosition(nextCursor);
-      setDismissedCompletionKey(null);
-      setTimeout(() => {
-        const textarea = textareaRef.current;
-        textarea?.focus();
-        textarea?.setSelectionRange(nextCursor, nextCursor);
-      }, 0);
-    },
-    [activeCommandToken, commandPrefix, onCustomCommand, setText, text],
-  );
-
-  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (files?.length && onAttach) {
-      onAttach(Array.from(files));
-      e.target.value = ""; // Reset for re-selection
-    }
-  };
 
   // Provide controls to parent via callback
   useEffect(() => {
     onDraftControlsReady?.(controls);
   }, [controls, onDraftControlsReady]);
 
-  const handleSubmit = useCallback(() => {
-    // Stop voice recording and get any pending interim text
-    const pendingVoice = voiceButtonRef.current?.stopAndFinalize() ?? "";
+  const uploadedComposerAttachments: ComposerAttachment[] = attachments.map(
+    (file) => ({
+      id: file.id,
+      name: file.originalName,
+      mimeType: file.mimeType,
+      apiPath: file.ref,
+    }),
+  );
 
-    // Combine committed text with any pending voice text
-    let finalText = text.trimEnd();
-    if (pendingVoice) {
-      finalText = finalText ? `${finalText} ${pendingVoice}` : pendingVoice;
-    }
+  const orderedAttachments: ComposerAttachment[] = [
+    ...uploadedComposerAttachments,
+    ...uploadProgress.map((progress) => ({
+      id: progress.fileId,
+      name: progress.fileName,
+      mimeType: progress.mimeType,
+      pending: true,
+      progress: progress.percent,
+    })),
+  ].sort((left, right) =>
+    attachmentOrder
+      ? attachmentOrder.indexOf(left.id) - attachmentOrder.indexOf(right.id)
+      : 0,
+  );
 
+  // Late-bound: the composer needs the submit handlers, which need the
+  // composer's `takeText`.
+  const submitRef = useRef<{ submit: () => void; queue?: () => void }>({
+    submit: () => {},
+  });
+
+  const composer = useComposer({
+    text,
+    setText,
+    attachments: orderedAttachments,
+    describeAttachment: (file) => file,
+    // Uploads are read back through the active connection; files over the
+    // inline limit travel as their managed upload path. In-flight uploads
+    // have no bytes yet and are reported as missing.
+    getClipboardSource: (file) => {
+      const apiPath = file.apiPath;
+      if (!apiPath) return null;
+      return {
+        name: file.name,
+        mimeType: file.mimeType,
+        read: () => connection.fetchBlob(apiPath.slice("/api".length)),
+        reference: apiPath,
+      };
+    },
+    disabled,
+    canAttach,
+    onAttach,
+    onAttachExisting,
+    onRemove: onRemoveAttachment
+      ? (ids) => {
+          for (const id of ids) removeDraftAttachment(id);
+        }
+      : undefined,
+    onRestore: (ids) => {
+      for (const id of ids) {
+        const file = removedAttachmentsRef.current.files.get(id);
+        if (file) onRestoreAttachment?.(file);
+      }
+    },
+    commandConfigs: completionConfigs,
+    onCustomCommand,
+    onCommandMenuOpen,
+    onSubmit: () => submitRef.current.submit(),
+    onQueue: onQueue ? () => submitRef.current.queue?.() : undefined,
+  });
+
+  const submitMessage = (send: (message: string) => void) => {
+    const finalText = composer.takeText();
     const hasContent = finalText.trim() || attachments.length > 0;
     if (hasContent && !disabled) {
-      const message = finalText.trim();
       // Clear input state but keep localStorage for failure recovery
       controls.clearInput();
-      setInterimTranscript("");
-      onSend(message);
-      // Refocus the textarea so user can continue typing
-      textareaRef.current?.focus();
-    }
-  }, [text, disabled, controls, onSend, attachments.length]);
-
-  const handleQueue = useCallback(() => {
-    // Stop voice recording and get any pending interim text
-    const pendingVoice = voiceButtonRef.current?.stopAndFinalize() ?? "";
-
-    let finalText = text.trimEnd();
-    if (pendingVoice) {
-      finalText = finalText ? `${finalText} ${pendingVoice}` : pendingVoice;
-    }
-
-    const hasContent = finalText.trim() || attachments.length > 0;
-    if (hasContent && !disabled && onQueue) {
-      const message = finalText.trim();
-      controls.clearInput();
-      setInterimTranscript("");
-      onQueue(message);
-      textareaRef.current?.focus();
-    }
-  }, [text, disabled, controls, onQueue, attachments.length]);
-
-  const handleKeyDown = (e: KeyboardEvent) => {
-    // Ctrl+Space toggles voice input
-    if (e.key === " " && e.ctrlKey && !e.shiftKey && !e.altKey) {
-      e.preventDefault();
-      if (voiceButtonRef.current?.isAvailable) {
-        voiceButtonRef.current.toggle();
-      }
-      return;
-    }
-
-    if (isCommandCompletionOpen) {
-      const selectedCommand = filteredCommands[activeCommandIndex];
-      const hasExactMatch =
-        activeCommandToken !== null &&
-        filteredCommands.some(
-          (command) =>
-            command.toLowerCase() === activeCommandToken.query.toLowerCase(),
-        );
-
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setActiveCommandIndex((index) => (index + 1) % filteredCommands.length);
-        return;
-      }
-
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setActiveCommandIndex(
-          (index) =>
-            (index - 1 + filteredCommands.length) % filteredCommands.length,
-        );
-        return;
-      }
-
-      if (e.key === "Tab" && selectedCommand) {
-        e.preventDefault();
-        insertCommand(`${commandPrefix}${selectedCommand}`);
-        return;
-      }
-
-      if (
-        e.key === "Enter" &&
-        !hasExactMatch &&
-        !e.shiftKey &&
-        !e.ctrlKey &&
-        selectedCommand
-      ) {
-        e.preventDefault();
-        insertCommand(`${commandPrefix}${selectedCommand}`);
-        return;
-      }
-
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setDismissedCompletionKey(completionKey);
-        return;
-      }
-    }
-
-    if (e.key === "Enter") {
-      // Skip Enter during IME composition (e.g. Chinese/Japanese/Korean input)
-      if (e.nativeEvent.isComposing) return;
-
-      // Ctrl+Enter queues a deferred message when agent is running
-      if (onQueue && e.ctrlKey && !e.shiftKey) {
-        e.preventDefault();
-        handleQueue();
-        return;
-      }
-
-      // On mobile (touch devices), Enter adds newline - must use send button
-      // On desktop, Enter sends message, Shift/Ctrl+Enter adds newline
-      const isMobile = hasCoarsePointer();
-
-      // If voice recording is active, Enter submits (on any device)
-      if (voiceButtonRef.current?.isListening) {
-        e.preventDefault();
-        handleSubmit();
-        return;
-      }
-
-      if (isMobile) {
-        // Mobile: Enter always adds newline, send button required
-        // Allow default behavior (newline)
-        return;
-      }
-
-      if (ENTER_SENDS_MESSAGE) {
-        // Desktop: Enter sends, Ctrl+Enter adds newline
-        if (e.ctrlKey || e.shiftKey) {
-          // Allow default behavior (newline)
-          return;
-        }
-        e.preventDefault();
-        handleSubmit();
-      } else {
-        // Ctrl+Enter sends, Enter adds newline
-        if (e.ctrlKey || e.shiftKey) {
-          e.preventDefault();
-          handleSubmit();
-        }
-      }
+      send(finalText.trim());
+      // Refocus the editor so the user can continue typing
+      composer.editorRef.current?.focus();
     }
   };
-
-  const handlePaste = (e: ClipboardEvent) => {
-    if (!canAttach || !onAttach) return;
-
-    const items = e.clipboardData?.items;
-    if (!items) return;
-
-    const files: File[] = [];
-    for (const item of items) {
-      if (item.kind === "file") {
-        const file = item.getAsFile();
-        if (file) {
-          files.push(file);
-        }
-      }
-    }
-
-    if (files.length > 0) {
-      // Prevent default only if we have files to handle
-      // This allows text paste to still work normally
-      e.preventDefault();
-      onAttach(files);
-    }
-  };
-
-  // Voice input handlers
-  const handleVoiceTranscript = useCallback(
-    (transcript: string) => {
-      // Append transcript to existing text with space separator
-      // Trim the transcript since mobile speech API includes leading/trailing spaces
-      const trimmedTranscript = transcript.trim();
-      if (!trimmedTranscript) return;
-
-      const trimmedText = text.trimEnd();
-      if (trimmedText) {
-        setText(`${trimmedText} ${trimmedTranscript}`);
-      } else {
-        setText(trimmedTranscript);
-      }
-      setInterimTranscript("");
-      // Scroll to bottom after committing voice transcript
-      // Use setTimeout to ensure state update has rendered
-      setTimeout(() => {
-        const textarea = textareaRef.current;
-        if (textarea) {
-          textarea.scrollTop = textarea.scrollHeight;
-        }
-      }, 0);
-    },
-    [text, setText],
-  );
-
-  const handleInterimTranscript = useCallback((transcript: string) => {
-    setInterimTranscript(transcript);
-  }, []);
-
-  // Handle slash command selection - insert command into text
-  const handleSlashCommand = useCallback(
-    (command: string) => {
-      insertCommand(command);
-    },
-    [insertCommand],
-  );
+  const handleSubmit = () => submitMessage(onSend);
+  const handleQueue = onQueue ? () => submitMessage(onQueue) : undefined;
+  submitRef.current = { submit: handleSubmit, queue: handleQueue };
+  // 输入框焦点边框与发送按钮跟随当前 provider 主题色，避免误认为是别的 agent。
+  const providerAccent = getProviderAccentColor(provider);
+  const composerAccentStyle = providerAccent
+    ? ({ "--composer-accent": providerAccent } as CSSProperties)
+    : undefined;
 
   return (
-    <div className="message-input-wrapper">
+    <div
+      className="message-input-wrapper"
+      data-provider={provider}
+      style={composerAccentStyle}
+    >
       {/* Floating toggle button - only show when user can control collapse (not externally collapsed) */}
       {!externalCollapsed && (
         <button
@@ -547,101 +307,19 @@ export function MessageInput({
         </button>
       )}
       <div
-        className={`message-input ${collapsed ? "message-input-collapsed" : ""} ${interimTranscript ? "voice-recording" : ""}`}
+        className={`message-input ${collapsed ? "message-input-collapsed" : ""} ${composer.isDictating ? "voice-recording" : ""}`}
       >
-        {isCommandCompletionOpen && (
-          <div
-            className="command-completion-menu"
-            role="listbox"
-            tabIndex={-1}
-            aria-label={commandLabel}
-          >
-            {filteredCommands.map((command, index) => (
-              <button
-                key={command}
-                type="button"
-                className={`command-completion-item ${index === activeCommandIndex ? "active" : ""}`}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => insertCommand(`${commandPrefix}${command}`)}
-                role="option"
-                aria-selected={index === activeCommandIndex}
-              >
-                <span className="command-completion-name">
-                  {commandPrefix}
-                  {command}
-                </span>
-              </button>
-            ))}
-          </div>
-        )}
-        <textarea
-          ref={textareaRef}
-          value={displayText}
-          onChange={(e) => {
-            // If user edits while recording, only update committed text
-            // This clears interim since they're now typing
-            setInterimTranscript("");
-            setDismissedCompletionKey(null);
-            setCursorPosition(e.target.selectionStart);
-            setText(e.target.value);
-          }}
-          onKeyDown={handleKeyDown}
-          onKeyUp={updateCursorPosition}
-          onClick={updateCursorPosition}
-          onSelect={updateCursorPosition}
-          onPaste={handlePaste}
+        <ComposerEditor
+          composer={composer}
+          containerClassName="message-input-composer"
+          menuFallbackLabel={commandLabel}
           placeholder={
             externalCollapsed ? t("messageInputContinueAbove") : placeholder
           }
           disabled={disabled}
           rows={collapsed ? 1 : 3}
-        />
-
-        {/* Attachment chips - show below textarea when not collapsed */}
-        {!collapsed &&
-          (attachments.length > 0 || uploadProgress.length > 0) && (
-            <div className="attachment-list">
-              {attachments.map((file) => (
-                <div key={file.id} className="attachment-chip">
-                  <span className="attachment-name" title={file.path}>
-                    {file.originalName}
-                  </span>
-                  <span className="attachment-size">
-                    {formatSize(file.size)}
-                  </span>
-                  <button
-                    type="button"
-                    className="attachment-remove"
-                    onClick={() => onRemoveAttachment?.(file.id)}
-                    aria-label={t("messageInputRemoveAttachment", {
-                      name: file.originalName,
-                    })}
-                  >
-                    x
-                  </button>
-                </div>
-              ))}
-              {uploadProgress.map((progress) => (
-                <div
-                  key={progress.fileId}
-                  className="attachment-chip uploading"
-                >
-                  <span className="attachment-name">{progress.fileName}</span>
-                  <span className="attachment-progress">
-                    {progress.percent}%
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-
-        {/* Hidden file input */}
-        <input
-          ref={fileInputRef}
-          type="file"
-          multiple
-          style={{ display: "none" }}
-          onChange={handleFileSelect}
+          showDetachedAttachments={!collapsed}
+          canRemove={!!onRemoveAttachment}
         />
 
         {!collapsed && (
@@ -651,29 +329,39 @@ export function MessageInput({
             isHeld={isHeld}
             onHoldChange={onHoldChange}
             supportsPermissionMode={supportsPermissionMode}
+            provider={provider}
+            permissionModes={permissionModes}
             supportsThinkingToggle={supportsThinkingToggle}
             canAttach={canAttach}
             attachmentCount={attachments.length}
-            onAttachClick={() => fileInputRef.current?.click()}
-            voiceButtonRef={voiceButtonRef}
-            onVoiceTranscript={handleVoiceTranscript}
-            onInterimTranscript={handleInterimTranscript}
-            onListeningStart={() => textareaRef.current?.focus()}
+            onAttachClick={composer.openFilePicker}
+            onCopyInput={composer.document.copyAll}
+            canCopy={!!(text.trim() || orderedAttachments.length > 0)}
+            voiceButtonRef={composer.voiceRef}
+            onVoiceTranscript={composer.voice.onTranscript}
+            onInterimTranscript={composer.voice.onInterimTranscript}
+            onListeningStart={composer.voice.onListeningStart}
             voiceDisabled={disabled}
             commandPrefix={commandPrefix}
             commandLabel={commandLabel}
             commands={commands}
             showCommandButton={showCommandButton}
             commandButtons={commandButtons}
-            onSelectCommand={handleSlashCommand}
+            onSelectCommand={composer.completion.insertCommand}
+            modelPicker={modelPicker}
             contextUsage={contextUsage}
             projectId={projectId}
             sessionId={sessionId}
             isRunning={isRunning}
             isThinking={isThinking}
             onStop={onStop}
+            onOpenSideConversation={onOpenSideConversation}
+            sideConversationOpen={sideConversationOpen}
             onSend={handleSubmit}
-            onQueue={onQueue ? handleQueue : undefined}
+            onInterruptSend={
+              onInterruptSend ? () => submitMessage(onInterruptSend) : undefined
+            }
+            onQueue={handleQueue}
             canSend={!!(text.trim() || attachments.length > 0)}
             disabled={disabled}
           />

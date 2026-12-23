@@ -8,9 +8,6 @@
  *   2. Choose an action from the shared menu or accept a direct command.
  *   3. Route the action to scripts/yep.ps1 (Windows) or yep.sh (macOS).
  *
- * The actual engines (yep.sh on macOS, scripts/yep.ps1 on Windows) are unchanged;
- * this file only validates the shared contract and dispatches.
- *
  * Usage:
  *   node yep.mjs                 # interactive shared menu
  *   node yep.mjs status          # direct command (platform auto-detected)
@@ -28,9 +25,8 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const defaultRepoRoot = path.resolve(__dirname);
+const entryFile = fileURLToPath(import.meta.url);
+const repoRoot = path.dirname(entryFile);
 
 export const MENU_ITEMS = [
   {
@@ -67,44 +63,31 @@ export const MENU_ITEMS = [
 const VALID_ACTIONS = new Set([
   ...MENU_ITEMS.map(({ action }) => action),
   "help",
+  "stop",
 ]);
 
-const PNPM_ACTIONS = new Set(["start-dev", "restart-dev", "rebuild"]);
+export function backendForPlatform(platform) {
+  if (platform === "win32") {
+    return {
+      command: "powershell.exe",
+      args: [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        path.join(repoRoot, "scripts", "yep.ps1"),
+      ],
+    };
+  }
 
-function runCommand(
-  cmd,
-  args,
-  { spawnImpl = spawn, cwd = defaultRepoRoot } = {},
-) {
-  return new Promise((resolve) => {
-    let child;
-    try {
-      child = spawnImpl(cmd, args, {
-        stdio: "inherit",
-        cwd,
-        windowsHide: true,
-      });
-    } catch (err) {
-      console.error(`Failed to launch "${cmd}": ${err.message}`);
-      resolve(3);
-      return;
-    }
+  if (platform === "darwin") {
+    return {
+      command: "bash",
+      args: [path.join(repoRoot, "yep.sh")],
+    };
+  }
 
-    if (Number.isInteger(child)) {
-      resolve(child);
-      return;
-    }
-    if (child && typeof child.then === "function") {
-      child.then(resolve, () => resolve(3));
-      return;
-    }
-
-    child.on("error", (err) => {
-      console.error(`Failed to launch "${cmd}": ${err.message}`);
-      resolve(3);
-    });
-    child.on("close", (code) => resolve(code ?? 0));
-  });
+  return null;
 }
 
 export function detectPlatform(nodePlatform) {
@@ -153,67 +136,70 @@ export async function dispatch({
   target,
   action,
   actionArgs = [],
-  spawnImpl = spawn,
+  platform = target === "windows"
+    ? "win32"
+    : target === "macos"
+      ? "darwin"
+      : process.platform,
+  args = action ? [action, ...actionArgs] : [],
   existsImpl = fs.existsSync,
   commandExistsImpl = commandExists,
-  repoRoot = defaultRepoRoot,
-  output = process.stdout,
   error = process.stderr,
-}) {
-  if (PNPM_ACTIONS.has(action) && !commandExistsImpl("pnpm")) {
-    error.write(
-      "[yep] 缺少 pnpm。请运行 corepack enable，并使用仓库 packageManager 指定的版本。\n",
-    );
-    return 3;
+  spawnImpl = spawn,
+} = {}) {
+  const backend = backendForPlatform(platform);
+  if (!backend) {
+    console.error(`Yep Anywhere 不支持的操作系统：${platform}`);
+    return 1;
   }
 
-  if (target === "windows") {
-    const ps1 = path.join(repoRoot, "scripts", "yep.ps1");
-    if (!existsImpl(ps1)) {
-      error.write(`[yep] 缺少 Windows 平台引擎: ${ps1}\n`);
+  if (target) {
+    if (!existsImpl(backend.args.at(-1))) {
+      error.write(`[yep] 缺少平台引擎: ${backend.args.at(-1)}\n`);
       return 3;
     }
-
-    const psExe = commandExistsImpl("pwsh")
-      ? "pwsh"
-      : commandExistsImpl("powershell")
-        ? "powershell"
-        : null;
-    if (!psExe) {
-      error.write("[yep] 缺少 PowerShell（pwsh 或 powershell）。\n");
+    if (target === "windows" && commandExistsImpl("pwsh")) {
+      backend.command = "pwsh";
+    } else if (!commandExistsImpl(backend.command)) {
+      error.write(`[yep] 缺少 ${backend.command}\n`);
       return 3;
     }
-
-    output.write(`[yep] → Windows: ${psExe} ${ps1} ${action}\n`);
-    return runCommand(
-      psExe,
-      [
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        ps1,
-        action,
-        ...actionArgs,
-      ],
-      { spawnImpl, cwd: repoRoot },
-    );
   }
 
-  const yepSh = path.join(repoRoot, "yep.sh");
-  if (!existsImpl(yepSh)) {
-    error.write(`[yep] 缺少 macOS 平台引擎: ${yepSh}\n`);
-    return 3;
-  }
-  if (!commandExistsImpl("bash")) {
-    error.write("[yep] 缺少 Bash。\n");
-    return 3;
-  }
+  return new Promise((resolve) => {
+    let child;
+    let settled = false;
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      resolve(code);
+    };
 
-  output.write(`[yep] → macOS: bash ${yepSh} ${action}\n`);
-  return runCommand("bash", [yepSh, action, ...actionArgs], {
-    spawnImpl,
-    cwd: repoRoot,
+    try {
+      child = spawnImpl(backend.command, [...backend.args, ...args], {
+        cwd: repoRoot,
+        stdio: "inherit",
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`无法启动 Yep Anywhere 服务脚本：${message}`);
+      finish(1);
+      return;
+    }
+
+    if (Number.isInteger(child)) {
+      finish(child);
+      return;
+    }
+    if (child && typeof child.then === "function") {
+      child.then(finish, () => finish(3));
+      return;
+    }
+    child.once("error", (error) => {
+      console.error(`无法启动 Yep Anywhere 服务脚本：${error.message}`);
+      finish(1);
+    });
+    child.once("close", (code) => finish(typeof code === "number" ? code : 1));
   });
 }
 
@@ -231,9 +217,13 @@ export async function main({
     return 2;
   }
 
-  const rawAction = argv[0] ?? (await readMenuChoice({ input, output }));
-  const action =
-    rawAction === "-h" || rawAction === "--help" ? "help" : rawAction;
+  let action =
+    !argv.length || argv[0] === "menu"
+      ? await readMenuChoice({ input, output })
+      : argv[0];
+  if (action === "-h" || action === "--help") action = "help";
+  if (action === "enable-launchd" && target === "macos")
+    action = "enable-autostart";
 
   if (action === "quit") return 0;
   if (!action || !VALID_ACTIONS.has(action)) {
@@ -250,11 +240,9 @@ export async function main({
   });
 }
 
-function isDirectInvocation(moduleUrl, entryPath) {
-  if (!entryPath) return false;
-  return fileURLToPath(moduleUrl) === path.resolve(entryPath);
-}
+const isDirectRun =
+  process.argv[1] !== undefined && path.resolve(process.argv[1]) === entryFile;
 
-if (isDirectInvocation(import.meta.url, process.argv[1])) {
+if (isDirectRun) {
   process.exitCode = await main();
 }

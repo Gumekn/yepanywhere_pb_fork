@@ -1,8 +1,11 @@
 import {
   copyFile,
+  cp,
   mkdir,
+  mkdtemp,
   readFile,
   rename,
+  rm,
   stat,
   unlink,
   writeFile,
@@ -10,12 +13,21 @@ import {
 import { basename, dirname, join } from "node:path";
 import type { ProviderName, UrlProjectId } from "@yep-anywhere/shared";
 import { getLogger } from "../logging/logger.js";
+import {
+  type RetiredProviderName,
+  isRetiredProviderName,
+} from "../sdk/providers/policy.js";
+import { normalizeProviderGroup } from "../sessions/provider-groups.js";
 import type { Project, SessionSummary } from "../supervisor/types.js";
+import { verifyRestoredCodexArchive } from "./codex-archive-migration.js";
 
-export type ArchiveProvider = "claude" | "codex";
+export type ArchiveProvider = "claude" | "codex" | "pi" | "cursor";
+type PersistedArchiveProvider = ArchiveProvider | RetiredProviderName;
 export type ArchiveReason = "manual" | "auto";
 
 export interface ArchivedFileRecord {
+  /** Cursor owns a whole SQLite session directory, including WAL and metadata. */
+  directory?: boolean;
   kind: "session" | "agent-session" | "agent-meta";
   originalPath: string;
   archivePath: string;
@@ -38,9 +50,22 @@ export interface ArchivedSessionRecord {
   files: ArchivedFileRecord[];
 }
 
+type PersistedArchivedSessionRecord = Omit<
+  ArchivedSessionRecord,
+  "provider"
+> & {
+  provider: PersistedArchiveProvider;
+};
+
 interface ArchiveManifest {
   version: 1;
-  sessions: Record<string, ArchivedSessionRecord>;
+  sessions: Record<string, PersistedArchivedSessionRecord>;
+}
+
+function isLiveArchivedSessionRecord(
+  record: PersistedArchivedSessionRecord,
+): record is ArchivedSessionRecord {
+  return !isRetiredProviderName(record.provider);
 }
 
 export interface SessionArchiveServiceOptions {
@@ -121,18 +146,21 @@ export class SessionArchiveService {
   }
 
   listArchivedSessions(): ArchivedSessionRecord[] {
-    return Object.values(this.manifest.sessions).sort(
-      (a, b) =>
-        new Date(b.archivedAt).getTime() - new Date(a.archivedAt).getTime(),
-    );
+    return Object.values(this.manifest.sessions)
+      .filter(isLiveArchivedSessionRecord)
+      .sort(
+        (a, b) =>
+          new Date(b.archivedAt).getTime() - new Date(a.archivedAt).getTime(),
+      );
   }
 
   getArchivedSession(sessionId: string): ArchivedSessionRecord | undefined {
-    return this.manifest.sessions[sessionId];
+    const record = this.manifest.sessions[sessionId];
+    return record && isLiveArchivedSessionRecord(record) ? record : undefined;
   }
 
   isArchived(sessionId: string): boolean {
-    return Boolean(this.manifest.sessions[sessionId]);
+    return Boolean(this.getArchivedSession(sessionId));
   }
 
   async archiveSession(
@@ -148,7 +176,9 @@ export class SessionArchiveService {
 
     const existing = this.manifest.sessions[params.sessionId];
     if (existing) {
-      const primaryExists = await fileExists(existing.files[0]?.archivePath);
+      const primaryExists =
+        isRetiredProviderName(existing.provider) ||
+        (await fileExists(existing.files[0]?.archivePath));
       if (primaryExists) {
         throw new ArchiveError(
           "already_archived",
@@ -200,6 +230,36 @@ export class SessionArchiveService {
         `Session ${sessionId} is not physically archived`,
       );
     }
+    if (!isLiveArchivedSessionRecord(record)) {
+      throw new ArchiveError(
+        "unsupported_provider",
+        "The archived session belongs to a retired provider",
+      );
+    }
+
+    if (record.provider === "codex") {
+      // Legacy archives are backup copies once independently restored. Never
+      // overwrite a live rollout, delete the backup, or move either file.
+      try {
+        await verifyRestoredCodexArchive(record, true);
+      } catch {
+        throw new ArchiveError(
+          "restore_conflict",
+          "Restore the legacy Codex source file from backup before clearing its archive state; existing files must match the archived history",
+        );
+      }
+      const backupsDir = join(this.archiveDir, "backups");
+      await mkdir(backupsDir, { recursive: true });
+      const backupDir = await mkdtemp(join(backupsDir, "codex-unarchive-"));
+      await writeFile(
+        join(backupDir, "manifest.json"),
+        JSON.stringify(this.manifest, null, 2),
+        { flag: "wx", mode: 0o600 },
+      );
+      delete this.manifest.sessions[sessionId];
+      await this.save();
+      return { record };
+    }
 
     for (const file of record.files) {
       if (await fileExists(file.originalPath)) {
@@ -211,6 +271,7 @@ export class SessionArchiveService {
     }
 
     await moveFiles(record.files, "to-original");
+
     delete this.manifest.sessions[sessionId];
     await this.save();
     return { record };
@@ -269,6 +330,39 @@ export class SessionArchiveService {
       provider,
       sanitizePathPart(sessionId),
     );
+    if (provider === "cursor") {
+      if (basename(sessionFilePath) === "session.sqlite") {
+        throw new ArchiveError(
+          "unsupported_provider",
+          "Cursor App daemon sessions are managed by Cursor App; archive them in Cursor App instead",
+        );
+      }
+      if (
+        basename(sessionFilePath) !== "store.db" ||
+        basename(dirname(sessionFilePath)) !== sessionId
+      ) {
+        throw new ArchiveError(
+          "archive_failed",
+          "Cursor session directory does not match the requested session",
+        );
+      }
+      if (basename(dirname(dirname(sessionFilePath))) !== "acp-sessions") {
+        throw new ArchiveError(
+          "unsupported_provider",
+          "Cursor CLI native sessions are read-only; only Yep ACP cursor sessions can be archived",
+        );
+      }
+      return [
+        {
+          ...(await createArchivedFileRecord(
+            "session",
+            dirname(sessionFilePath),
+            archiveSessionDir,
+          )),
+          directory: true,
+        },
+      ];
+    }
     const primary = await createArchivedFileRecord(
       "session",
       sessionFilePath,
@@ -372,9 +466,13 @@ export class SessionArchiveService {
 function normalizeArchiveProvider(
   provider: ProviderName | string | undefined,
 ): ArchiveProvider | null {
-  if (provider === "claude" || provider === "claude-ollama") return "claude";
-  if (provider === "codex" || provider === "codex-oss") return "codex";
-  return null;
+  const group = normalizeProviderGroup(provider);
+  // Codex remains in ArchiveProvider only to read legacy physical archives.
+  // Gemini, MiniMax Code, Antigravity and DeepSeek Harness own their stores
+  // (shared with their own apps); Yep never moves those files.
+  return group === "claude" || group === "pi" || group === "cursor"
+    ? group
+    : null;
 }
 
 async function createArchivedFileRecord(
@@ -441,8 +539,24 @@ async function moveFile(from: string, to: string): Promise<void> {
     if ((error as NodeJS.ErrnoException).code !== "EXDEV") {
       throw error;
     }
-    await copyFile(from, to);
-    await unlink(from);
+    if ((await stat(from)).isDirectory()) {
+      const staging = await mkdtemp(join(dirname(to), ".archive-copy-"));
+      try {
+        const stagedDirectory = join(staging, "session");
+        await cp(from, stagedDirectory, {
+          recursive: true,
+          force: false,
+          errorOnExist: true,
+        });
+        await rename(stagedDirectory, to);
+      } finally {
+        await rm(staging, { recursive: true, force: true });
+      }
+      await rm(from, { recursive: true });
+    } else {
+      await copyFile(from, to);
+      await unlink(from);
+    }
   }
 }
 
@@ -450,7 +564,7 @@ async function fileExists(filePath: string | undefined): Promise<boolean> {
   if (!filePath) return false;
   try {
     const stats = await stat(filePath);
-    return stats.isFile();
+    return stats.isFile() || stats.isDirectory();
   } catch {
     return false;
   }

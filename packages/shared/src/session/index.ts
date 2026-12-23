@@ -7,5 +7,14 @@ export {
 export type {
   ClaudeSessionFile,
   CodexSessionContent,
+  CursorSessionContent,
+  CursorTranscriptMessage,
   UnifiedSession,
 } from "./UnifiedSession.js";
+
+export type {
+  SessionLocateResponse,
+  SessionLocation,
+  SessionLocationSource,
+  SessionSourceFileResponse,
+} from "./SessionLocation.js";

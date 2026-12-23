@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -13,8 +13,8 @@ import {
   getSessionIdFromPath,
   normalizeProjectPathForDedup,
   readCwdFromSessionFile,
+  resolveProjectPathAliases,
   resolveResumeCwd,
-  resolveStartCwd,
 } from "../../src/projects/paths.js";
 
 describe("Project Path Utilities", () => {
@@ -370,6 +370,26 @@ describe("Project Path Utilities", () => {
       expect(recovered).toBe(realPath);
     });
 
+    it("applies a remote-to-local cwd mapper before validating recovery", async () => {
+      const stalePath = join(testDir, "moved-away");
+      const realPath = join(testDir, "shared-project");
+      const sessionDir = join(testDir, "sessions");
+      await mkdir(realPath, { recursive: true });
+      await mkdir(sessionDir, { recursive: true });
+      await writeFile(
+        join(sessionDir, "sess-remote.jsonl"),
+        '{"type":"user","cwd":"/mnt/utm/projects/shared","message":"hi"}\n',
+      );
+
+      const recovered = await resolveResumeCwd(
+        stalePath,
+        sessionDir,
+        "sess-remote",
+        (cwd) => (cwd === "/mnt/utm/projects/shared" ? realPath : cwd),
+      );
+      expect(recovered).toBe(realPath);
+    });
+
     it("returns null when both projectPath and recovered cwd are missing", async () => {
       const stalePath = join(testDir, "moved-away");
       const alsoGone = join(testDir, "also-gone");
@@ -398,47 +418,49 @@ describe("Project Path Utilities", () => {
     });
   });
 
-  describe("resolveStartCwd", () => {
-    let testDir: string;
+  describe.skipIf(process.platform === "win32")(
+    "resolveProjectPathAliases",
+    () => {
+      let testDir: string;
+      let realDir: string;
+      let linkDir: string;
 
-    beforeEach(async () => {
-      testDir = join(tmpdir(), `claude-start-test-${randomUUID()}`);
-      await mkdir(testDir, { recursive: true });
-    });
+      beforeEach(async () => {
+        // tmpdir() is itself a symlink on macOS; anchor fixtures at its real path.
+        testDir = join(
+          await realpath(tmpdir()),
+          `paths-aliases-${randomUUID()}`,
+        );
+        realDir = join(testDir, "real");
+        linkDir = join(testDir, "link");
+        await mkdir(join(realDir, "project"), { recursive: true });
+        await symlink(realDir, linkDir);
+      });
 
-    afterEach(async () => {
-      await rm(testDir, { recursive: true, force: true });
-    });
+      afterEach(async () => {
+        await rm(testDir, { recursive: true, force: true });
+      });
 
-    it("区分原路径有效", async () => {
-      const projectPath = join(testDir, "live");
-      await mkdir(projectPath);
-      await expect(
-        resolveStartCwd(projectPath, join(testDir, "sessions")),
-      ).resolves.toEqual({ status: "valid", cwd: projectPath });
-    });
+      it("adds the resolved path that Codex's state DB records", async () => {
+        await expect(
+          resolveProjectPathAliases(join(linkDir, "project")),
+        ).resolves.toEqual([join(realDir, "project")]);
+      });
 
-    it("区分从会话目录恢复", async () => {
-      const sessionDir = join(testDir, "sessions");
-      const recoveredPath = join(testDir, "moved");
-      await mkdir(sessionDir);
-      await mkdir(recoveredPath);
-      await writeFile(
-        join(sessionDir, "session.jsonl"),
-        `${JSON.stringify({ type: "user", cwd: recoveredPath })}\n`,
-      );
-      await expect(
-        resolveStartCwd(join(testDir, "gone"), sessionDir),
-      ).resolves.toEqual({ status: "recovered", cwd: recoveredPath });
-    });
+      it("resolves a removed directory through its deepest existing ancestor", async () => {
+        await expect(
+          resolveProjectPathAliases(join(linkDir, "removed", "project")),
+        ).resolves.toEqual([join(realDir, "removed", "project")]);
+      });
 
-    it("区分无法恢复的失效路径", async () => {
-      await expect(
-        resolveStartCwd(
-          join(testDir, "gone"),
-          join(testDir, "missing-sessions"),
-        ),
-      ).resolves.toEqual({ status: "missing", cwd: null });
-    });
-  });
+      it("returns no aliases for an already-resolved path", async () => {
+        await expect(
+          resolveProjectPathAliases(join(realDir, "project")),
+        ).resolves.toEqual([]);
+        await expect(
+          resolveProjectPathAliases(join(realDir, "missing")),
+        ).resolves.toEqual([]);
+      });
+    },
+  );
 });

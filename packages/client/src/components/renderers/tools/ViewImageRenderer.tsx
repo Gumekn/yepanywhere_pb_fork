@@ -1,11 +1,15 @@
 import { useState } from "react";
-import { api } from "../../../api/client";
 import { useOptionalSessionMetadata } from "../../../contexts/SessionMetadataContext";
 import { useFetchedImage } from "../../../hooks/useRemoteImage";
-import { Modal } from "../../ui/Modal";
+import { useOptionalI18n } from "../../../i18n";
+import { withAuthSessionQuery } from "../../../lib/authSessionToken";
+import { fileRefFromPath } from "../../../lib/fileRef";
+import { FileOpenButton } from "../../FilePreviewPanel";
+import { DetailPanel } from "../../ui/DetailPanel";
 import type { ToolRenderer } from "./types";
 
 interface ViewImageInput {
+  snapshotUrl?: string;
   path?: string;
   url?: string;
   title?: string;
@@ -14,14 +18,14 @@ interface ViewImageInput {
   result?: string;
 }
 
+/**
+ * `snapshot`: image recorded with the session (Codex); `file`: a path opened in
+ * the shared file panel; `direct`: a remote/data URL.
+ */
 type ImageSource =
-  | { type: "local"; path: string; label: string }
+  | { type: "snapshot"; url: string; label: string }
+  | { type: "file"; path: string; label: string }
   | { type: "direct"; url: string; label: string };
-
-interface ImageSessionMetadata {
-  projectId: string;
-  projectPath: string | null;
-}
 
 interface ImageDimensions {
   width: number;
@@ -42,6 +46,8 @@ function getImageInput(input: unknown, result?: unknown): ViewImageInput {
   const inputRecord = isRecord(input) ? input : {};
   const resultRecord = isRecord(result) ? result : {};
   return {
+    snapshotUrl:
+      getString(inputRecord.snapshotUrl) ?? getString(resultRecord.snapshotUrl),
     path: getString(inputRecord.path) ?? getString(resultRecord.path),
     url: getString(inputRecord.url) ?? getString(resultRecord.url),
     title: getString(inputRecord.title),
@@ -76,38 +82,28 @@ function getUrlFileName(url: string): string | undefined {
   }
 }
 
-function getProjectRelativePath(
-  path: string,
-  projectPath: string | null,
-): string | null {
-  if (!projectPath) return null;
-  const normalizedProjectPath = projectPath.replace(/\/+$/, "");
-  if (!normalizedProjectPath) return null;
-  if (!path.startsWith(`${normalizedProjectPath}/`)) return null;
-  return path.slice(normalizedProjectPath.length + 1);
+function getImageLabel(input: ViewImageInput, path: string): string {
+  const title = getString(input.title);
+  return title && title !== "Generated image"
+    ? title
+    : getFileName(path) || title || "Generated image";
 }
 
-function getImageSource(
-  input: ViewImageInput,
-  metadata?: ImageSessionMetadata | null,
-): ImageSource | null {
-  if (input.path) {
-    const projectRelativePath = getProjectRelativePath(
-      input.path,
-      metadata?.projectPath ?? null,
-    );
-    if (projectRelativePath && metadata?.projectId) {
-      return {
-        type: "direct",
-        url: api.getFileRawUrl(metadata.projectId, projectRelativePath),
-        label: getFileName(input.path) || input.title || "Generated image",
-      };
-    }
-
+function getImageSource(input: ViewImageInput): ImageSource | null {
+  if (input.snapshotUrl) {
     return {
-      type: "local",
+      type: "snapshot",
+      url: input.snapshotUrl,
+      label: input.path
+        ? getImageLabel(input, input.path)
+        : (input.title ?? "Image"),
+    };
+  }
+  if (input.path) {
+    return {
+      type: "file",
       path: input.path,
-      label: getFileName(input.path) || input.title || "Generated image",
+      label: getImageLabel(input, input.path),
     };
   }
 
@@ -177,7 +173,7 @@ function ImagePreview({
     <div className="read-image-result">
       <img
         className="read-image"
-        src={src}
+        src={withAuthSessionQuery(src)}
         alt={alt}
         style={{ maxWidth: "100%" }}
         onLoad={(event) => {
@@ -201,13 +197,13 @@ function ViewImageModalContent({
   source,
   alt,
 }: {
-  source: ImageSource;
+  source: Exclude<ImageSource, { type: "file" }>;
   alt: string;
 }) {
+  const i18n = useOptionalI18n();
+  const [attempt, setAttempt] = useState(0);
   const apiPath =
-    source.type === "local"
-      ? `/api/local-image?path=${encodeURIComponent(source.path)}`
-      : null;
+    source.type === "snapshot" ? `${source.url}?attempt=${attempt}` : null;
   const { url, loading, error, bytes, mimeType } = useFetchedImage(apiPath);
 
   if (source.type === "direct") {
@@ -219,6 +215,22 @@ function ViewImageModalContent({
   }
 
   if (error || !url) {
+    if (source.type === "snapshot") {
+      return (
+        <div className="viewimage-error">
+          <p>
+            {i18n?.t("imageSnapshotUnavailable") ??
+              "The image from this tool call is unavailable. If the tool is still running, try again shortly."}
+          </p>
+          <button
+            type="button"
+            onClick={() => setAttempt((value) => value + 1)}
+          >
+            {i18n?.t("sessionDisplayRetry") ?? "Retry"}
+          </button>
+        </div>
+      );
+    }
     return (
       <div className="viewimage-error">{error ?? "Failed to load image"}</div>
     );
@@ -261,11 +273,24 @@ function ViewImageClickable({
   stopPropagation?: boolean;
 }) {
   const metadata = useOptionalSessionMetadata();
-  const source = getImageSource(input, metadata);
+  const source = getImageSource(input);
   const [showModal, setShowModal] = useState(false);
 
   if (!source) {
     return <ViewImageUnavailable input={input} />;
+  }
+
+  if (source.type === "file") {
+    return (
+      <FileOpenButton
+        fileRef={fileRefFromPath(source.path, metadata)}
+        className={buttonClass}
+        stopPropagation={stopPropagation}
+      >
+        {source.label}
+        <span className="file-line-count-inline">(image)</span>
+      </FileOpenButton>
+    );
   }
 
   return (
@@ -279,9 +304,9 @@ function ViewImageClickable({
         }}
       />
       {showModal && (
-        <Modal title={source.label} onClose={() => setShowModal(false)}>
+        <DetailPanel title={source.label} onClose={() => setShowModal(false)}>
           <ViewImageModalContent source={source} alt={source.label} />
-        </Modal>
+        </DetailPanel>
       )}
     </>
   );

@@ -9,13 +9,12 @@
  *   yepanywhere --version         # Show version
  *
  * Environment variables:
- *   NODE_ENV                      # Environment mode (production/development)
- *   PORT                          # Server port (default: 8022 in production, 3400 in dev)
+ *   PORT                          # Server port (default: 3400)
  *   YEP_ANYWHERE_DATA_DIR         # Data directory override
  *   YEP_ANYWHERE_PROFILE          # Profile name (creates ~/.yep-anywhere-{profile}/)
  *   AUTH_ENABLED                  # Enable cookie auth (default: false)
  *   LOG_LEVEL                     # Log level: fatal, error, warn, info, debug, trace
- *   ... (see CLAUDE.md for full list)
+ *   ... (see AGENTS.md for full list)
  */
 
 import { execSync } from "node:child_process";
@@ -60,7 +59,7 @@ function checkClaudeCli(): void {
   } catch {
     console.warn("Warning: Claude CLI not found.");
     console.warn(
-      "Claude Code is the primary supported agent. Install it to use Claude sessions:",
+      "Claude provider sessions require the Claude CLI. Install it only if you plan to use Claude sessions:",
     );
     console.warn(
       os.platform() === "win32"
@@ -73,7 +72,7 @@ function checkClaudeCli(): void {
 
 function showHelp(): void {
   console.log(`
-yepanywhere - A mobile-first supervisor for Claude Code agents
+yepanywhere - A mobile-first supervisor for local coding agents
 
 USAGE:
   yepanywhere [OPTIONS]
@@ -82,7 +81,7 @@ USAGE:
 OPTIONS:
   --help, -h            Show this help message
   --version, -v         Show version number
-  --port <number>       Server port (default: 8022 for bundle, 3400 for dev)
+  --port <number>       Server port (default: 3400)
   --host <address>      Host/interface to bind to (default: localhost)
                         Use 0.0.0.0 to bind all interfaces
   --https-self-signed   Enable HTTPS using a self-signed certificate
@@ -91,8 +90,11 @@ OPTIONS:
   --auth-disable        Disable authentication (bypass auth even if enabled in settings)
                         Emergency recovery mode; re-enable auth after fixing config
   --codex-bridge-only   Start only the Codex CLI bridge sidecar
-  --claude-bridge-only  Start only the Claude terminal bridge sidecar
-  claude                Start or attach to a Yep-managed Claude session
+  --runtime-only        Start only the agent runtime worker (loopback control API).
+                        The web/API shell then runs with YEP_RUNTIME_MODE=external
+                        and can be restarted without aborting active turns.
+  --runtime-port <n>    Control port for --runtime-only (default: PORT + 3)
+  claude                Start or attach to a Yep-managed Claude provider session
 
 SETUP OPTIONS (for headless installation):
   --setup-auth <password>
@@ -100,9 +102,7 @@ SETUP OPTIONS (for headless installation):
                         (min 6 characters). Exits after setup.
 
 ENVIRONMENT VARIABLES:
-  NODE_ENV                      Environment mode: production or development
-                                (default: production for bundle, development for pnpm dev)
-  PORT                          Server port (default: 8022 in production, 3400 in dev)
+  PORT                          Server port (default: 3400)
   HOST                          Host/interface to bind (default: localhost)
   YEP_ANYWHERE_DATA_DIR         Data directory override
   YEP_ANYWHERE_PROFILE          Profile name (creates ~/.yep-anywhere-{profile}/)
@@ -111,6 +111,11 @@ ENVIRONMENT VARIABLES:
   LOG_LEVEL                     Log level: fatal, error, warn, info, debug, trace
   LOG_PRETTY                    Pretty-print console logs (default: true)
   MAINTENANCE_PORT              Maintenance server port (default: disabled)
+  YEP_RUNTIME_MODE              embedded (default) or external. External makes the
+                                web/API shell proxy live agent work to a runtime worker
+  YEP_RUNTIME_PORT              Agent runtime control port (default: PORT + 3)
+  YEP_RUNTIME_CONTROL_URL       Agent runtime control URL (default: http://127.0.0.1:PORT+3)
+  YEP_RUNTIME_TOKEN_FILE        Shared bearer token file (default: <data dir>/runtime/token)
   CODEX_WATCH_PERIODIC_RESCAN_MS
                                 Codex watcher fallback rescan interval in ms (default: 5000 on macOS, 0 elsewhere)
   SESSION_INDEX_FULL_VALIDATION_MS
@@ -123,8 +128,8 @@ ENVIRONMENT VARIABLES:
                                 Project scan cache TTL in ms (default: 5000, 0 = rescan every request)
 
 EXAMPLES:
-  # Start with defaults (port 8022 for bundle, localhost only)
-  NODE_ENV=production yepanywhere
+  # Start with defaults (port 3400, localhost only)
+  yepanywhere
 
   # Start on custom port
   yepanywhere --port 8000
@@ -147,14 +152,15 @@ EXAMPLES:
   # Emergency auth bypass (temporary)
   yepanywhere --auth-disable
 
-  # Start a Yep-managed Claude session from the terminal
+  # Start a Yep-managed Claude provider session from the terminal
   yepanywhere claude "fix the failing tests"
 
-  # Start only the local Claude terminal bridge sidecar
-  yepanywhere --claude-bridge-only
+  # Split the agent runtime out of the web/API shell (two processes)
+  yepanywhere --runtime-only --port 8022
+  YEP_RUNTIME_MODE=external yepanywhere --port 8022
 
 DOCUMENTATION:
-  For full documentation, see: https://github.com/kzahel/yepanywhere
+  For full documentation, see: https://github.com/hustc5622/yepanywhere
 
 DATA DIRECTORY:
   Default: ~/.yep-anywhere/
@@ -162,7 +168,7 @@ DATA DIRECTORY:
 
 REQUIREMENTS:
   - Node.js >= 20
-  - Claude CLI installed (curl -fsSL https://claude.ai/install.sh | bash)
+  - Provider CLI installed for the agent you want to supervise
 `);
 }
 
@@ -267,11 +273,43 @@ if (claudeWrapperInvocation) {
     args.splice(codexBridgeOnlyIndex, 1);
   }
 
-  // Parse --claude-bridge-only flag
-  const claudeBridgeOnlyIndex = args.indexOf("--claude-bridge-only");
-  const claudeBridgeOnly = claudeBridgeOnlyIndex !== -1;
-  if (claudeBridgeOnlyIndex !== -1) {
-    args.splice(claudeBridgeOnlyIndex, 1);
+  // Parse --runtime-port option (only meaningful together with --runtime-only)
+  const runtimePortIndex = args.indexOf("--runtime-port");
+  if (runtimePortIndex !== -1) {
+    const runtimePortValue = args[runtimePortIndex + 1];
+    if (!runtimePortValue || runtimePortValue.startsWith("-")) {
+      console.error(
+        "Error: --runtime-port requires a value (e.g., --runtime-port 8025)",
+      );
+      process.exit(1);
+    }
+    const runtimePortNum = Number.parseInt(runtimePortValue, 10);
+    if (
+      Number.isNaN(runtimePortNum) ||
+      runtimePortNum < 1 ||
+      runtimePortNum > 65535
+    ) {
+      console.error(
+        "Error: --runtime-port must be a valid port number (1-65535)",
+      );
+      process.exit(1);
+    }
+    process.env.YEP_RUNTIME_PORT = runtimePortValue;
+    args.splice(runtimePortIndex, 2);
+  }
+
+  // Parse --runtime-only flag
+  const runtimeOnlyIndex = args.indexOf("--runtime-only");
+  const runtimeOnly = runtimeOnlyIndex !== -1;
+  if (runtimeOnlyIndex !== -1) {
+    args.splice(runtimeOnlyIndex, 1);
+  }
+
+  if (runtimeOnly && codexBridgeOnly) {
+    console.error(
+      "Error: --runtime-only and --codex-bridge-only cannot be combined.",
+    );
+    process.exit(1);
   }
 
   // Parse --setup-auth flag
@@ -308,8 +346,8 @@ if (claudeWrapperInvocation) {
     runSetup(setupAuthPassword);
   } else if (codexBridgeOnly) {
     runCodexBridgeOnly();
-  } else if (claudeBridgeOnly) {
-    runClaudeBridgeOnly();
+  } else if (runtimeOnly) {
+    runAgentRuntimeOnlyProcess();
   } else {
     // Only check for Claude CLI when starting the server (not for setup commands)
     checkClaudeCli();
@@ -346,20 +384,28 @@ function runServer(): void {
   });
 }
 
+/**
+ * Start only the long-lived agent runtime worker.
+ *
+ * The runtime owns provider child processes, so keeping it in its own process
+ * lets the web/API shell be rebuilt and restarted without aborting active
+ * turns. The shell connects over the loopback control API using
+ * YEP_RUNTIME_MODE=external.
+ */
+function runAgentRuntimeOnlyProcess(): void {
+  import("./runtime/standalone.js")
+    .then(({ runAgentRuntimeOnly }) => runAgentRuntimeOnly())
+    .catch((error) => {
+      console.error("Failed to start agent runtime:", error);
+      process.exit(1);
+    });
+}
+
 function runCodexBridgeOnly(): void {
   import("./codex-bridge/standalone.js")
     .then(({ runCodexBridgeOnly }) => runCodexBridgeOnly())
     .catch((error) => {
       console.error("Failed to start Codex bridge:", error);
-      process.exit(1);
-    });
-}
-
-function runClaudeBridgeOnly(): void {
-  import("./claude-bridge/standalone.js")
-    .then(({ runClaudeBridgeOnly }) => runClaudeBridgeOnly())
-    .catch((error) => {
-      console.error("Failed to start Claude bridge:", error);
       process.exit(1);
     });
 }

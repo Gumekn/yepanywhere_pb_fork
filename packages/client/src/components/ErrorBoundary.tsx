@@ -1,5 +1,11 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { useI18n } from "../i18n";
 import { apiPath } from "../lib/apiPath";
+import { authSessionHeaders } from "../lib/authSessionToken";
+
+const CLIENT_BUILD_ID = typeof __BUILD_ID__ === "undefined" ? "" : __BUILD_ID__;
+const CLIENT_BUILD_PROFILE =
+  typeof __BUILD_PROFILE__ === "undefined" ? "dev" : __BUILD_PROFILE__;
 
 interface Props {
   children: ReactNode;
@@ -10,7 +16,21 @@ interface State {
   error: Error | null;
   errorInfo: ErrorInfo | null;
   serverVersion: string | null;
+  serverBuildId: string | null;
   versionLoading: boolean;
+}
+
+export function isConfirmedBuildMismatch(
+  clientBuildId: string,
+  serverBuildId: string | null,
+  buildProfile: string,
+): boolean {
+  return (
+    buildProfile !== "dev" &&
+    clientBuildId.length > 0 &&
+    !!serverBuildId &&
+    serverBuildId !== clientBuildId
+  );
 }
 
 /**
@@ -25,6 +45,7 @@ export class ErrorBoundary extends Component<Props, State> {
       error: null,
       errorInfo: null,
       serverVersion: null,
+      serverBuildId: null,
       versionLoading: false,
     };
   }
@@ -46,10 +67,16 @@ export class ErrorBoundary extends Component<Props, State> {
   async fetchServerVersion() {
     this.setState({ versionLoading: true });
     try {
-      const res = await fetch(apiPath("/version"));
+      const res = await fetch(apiPath("/version"), {
+        headers: authSessionHeaders(),
+      });
       if (res.ok) {
         const data = await res.json();
-        this.setState({ serverVersion: data.current });
+        this.setState({
+          serverVersion: typeof data.current === "string" ? data.current : null,
+          serverBuildId:
+            typeof data.build?.buildId === "string" ? data.build.buildId : null,
+        });
       }
     } catch {
       // Ignore - version fetch failed (might be why we're in an error state)
@@ -62,86 +89,116 @@ export class ErrorBoundary extends Component<Props, State> {
     window.location.reload();
   };
 
-  // Check if the error looks like a property access error (common in version mismatches)
-  isLikelyVersionMismatch(): boolean {
-    const { error } = this.state;
-    if (!error) return false;
-
-    const msg = error.message.toLowerCase();
-    return (
-      msg.includes("cannot read properties of undefined") ||
-      msg.includes("cannot read property") ||
-      msg.includes("is not a function") ||
-      msg.includes("is undefined")
+  hasConfirmedBuildMismatch(): boolean {
+    return isConfirmedBuildMismatch(
+      CLIENT_BUILD_ID,
+      this.state.serverBuildId,
+      CLIENT_BUILD_PROFILE,
     );
   }
 
   render() {
     if (this.state.hasError) {
-      const { error, serverVersion, versionLoading } = this.state;
-      const isVersionMismatch = this.isLikelyVersionMismatch();
-
       return (
-        <div style={styles.container}>
-          <div style={styles.card}>
-            <h1 style={styles.title}>Something went wrong</h1>
-
-            {isVersionMismatch && (
-              <div style={styles.versionWarning}>
-                <strong>Possible version mismatch detected.</strong>
-                <p style={styles.versionHint}>
-                  The frontend and yepanywhere server may be running different
-                  versions. Try refreshing or updating your yepanywhere
-                  installation.
-                </p>
-              </div>
-            )}
-
-            <div style={styles.errorBox}>
-              <code style={styles.errorText}>
-                {error?.message || "Unknown error"}
-              </code>
-            </div>
-
-            <div style={styles.versionInfo}>
-              <div style={styles.versionRow}>
-                <span style={styles.versionLabel}>Server version:</span>
-                <span style={styles.versionValue}>
-                  {versionLoading ? "Loading..." : serverVersion || "Unknown"}
-                </span>
-              </div>
-              {isVersionMismatch && (
-                <p style={styles.updateHint}>
-                  To update: <code>pnpm dev</code> or{" "}
-                  <code>scripts/deploy.sh</code>
-                </p>
-              )}
-            </div>
-
-            <div style={styles.actions}>
-              <button
-                type="button"
-                onClick={this.handleReload}
-                style={styles.reloadButton}
-              >
-                Reload Page
-              </button>
-              <a
-                href="https://github.com/Gumekn/yepanywhere_pb_fork/issues"
-                target="_blank"
-                rel="noopener noreferrer"
-                style={styles.issueLink}
-              >
-                Report Issue
-              </a>
-            </div>
-          </div>
-        </div>
+        <ErrorBoundaryFallback
+          error={this.state.error}
+          serverVersion={this.state.serverVersion}
+          serverBuildId={this.state.serverBuildId}
+          versionLoading={this.state.versionLoading}
+          buildMismatch={this.hasConfirmedBuildMismatch()}
+          onReload={this.handleReload}
+        />
       );
     }
 
     return this.props.children;
   }
+}
+
+function ErrorBoundaryFallback({
+  error,
+  serverVersion,
+  serverBuildId,
+  versionLoading,
+  buildMismatch,
+  onReload,
+}: {
+  error: Error | null;
+  serverVersion: string | null;
+  serverBuildId: string | null;
+  versionLoading: boolean;
+  buildMismatch: boolean;
+  onReload: () => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <div style={styles.container}>
+      <div style={styles.card}>
+        <h1 style={styles.title}>{t("errorBoundaryTitle")}</h1>
+
+        {buildMismatch && (
+          <div style={styles.versionWarning}>
+            <strong>{t("errorBoundaryBuildMismatchTitle")}</strong>
+            <p style={styles.versionHint}>
+              {t("errorBoundaryBuildMismatchHint")}
+            </p>
+          </div>
+        )}
+
+        <div style={styles.errorBox}>
+          <code style={styles.errorText}>
+            {error?.message || t("errorBoundaryUnknownError")}
+          </code>
+        </div>
+
+        <div style={styles.versionInfo}>
+          <div style={styles.versionRow}>
+            <span style={styles.versionLabel}>
+              {t("errorBoundaryServerVersion")}
+            </span>
+            <span style={styles.versionValue}>
+              {versionLoading
+                ? t("errorBoundaryLoading")
+                : serverVersion || t("errorBoundaryUnknown")}
+            </span>
+          </div>
+          <div style={styles.versionRow}>
+            <span style={styles.versionLabel}>
+              {t("errorBoundaryClientBuild")}
+            </span>
+            <span style={styles.versionValue}>{CLIENT_BUILD_ID || "dev"}</span>
+          </div>
+          <div style={styles.versionRow}>
+            <span style={styles.versionLabel}>
+              {t("errorBoundaryServerBuild")}
+            </span>
+            <span style={styles.versionValue}>
+              {serverBuildId || t("errorBoundaryUnknown")}
+            </span>
+          </div>
+          {buildMismatch && (
+            <p style={styles.updateHint}>
+              {t("errorBoundaryBuildMismatchAction")}
+            </p>
+          )}
+        </div>
+
+        <div style={styles.actions}>
+          <button type="button" onClick={onReload} style={styles.reloadButton}>
+            {t("errorBoundaryReload")}
+          </button>
+          <a
+            href="https://github.com/hustc5622/yepanywhere/issues"
+            target="_blank"
+            rel="noopener noreferrer"
+            style={styles.issueLink}
+          >
+            {t("errorBoundaryReportIssue")}
+          </a>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 // Inline styles to ensure they work even if CSS fails to load
@@ -155,7 +212,8 @@ const styles: Record<string, React.CSSProperties> = {
     backgroundColor: "#1a1a2e",
     color: "#e4e4e7",
     fontFamily:
-      '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+      'var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif)',
+    fontSize: "var(--font-size-base, 13px)",
   },
   card: {
     maxWidth: "500px",
@@ -167,7 +225,7 @@ const styles: Record<string, React.CSSProperties> = {
   },
   title: {
     margin: "0 0 20px 0",
-    fontSize: "24px",
+    fontSize: "var(--font-size-title, 24px)",
     fontWeight: 600,
     color: "#f4f4f5",
   },
@@ -181,7 +239,7 @@ const styles: Record<string, React.CSSProperties> = {
   },
   versionHint: {
     margin: "8px 0 0 0",
-    fontSize: "14px",
+    fontSize: "var(--font-size-lg, 14px)",
     color: "#fde68a",
   },
   errorBox: {
@@ -192,7 +250,7 @@ const styles: Record<string, React.CSSProperties> = {
     overflow: "auto",
   },
   errorText: {
-    fontSize: "13px",
+    fontSize: "var(--font-size-base, 13px)",
     color: "#fca5a5",
     whiteSpace: "pre-wrap",
     wordBreak: "break-word",
@@ -209,17 +267,17 @@ const styles: Record<string, React.CSSProperties> = {
     alignItems: "center",
   },
   versionLabel: {
-    fontSize: "14px",
+    fontSize: "var(--font-size-lg, 14px)",
     color: "#a1a1aa",
   },
   versionValue: {
-    fontSize: "14px",
-    fontFamily: "monospace",
+    fontSize: "var(--font-size-lg, 14px)",
+    fontFamily: "var(--font-mono, monospace)",
     color: "#e4e4e7",
   },
   updateHint: {
     margin: "12px 0 0 0",
-    fontSize: "13px",
+    fontSize: "var(--font-size-base, 13px)",
     color: "#a1a1aa",
   },
   actions: {
@@ -231,7 +289,7 @@ const styles: Record<string, React.CSSProperties> = {
     flex: 1,
     minWidth: "120px",
     padding: "12px 24px",
-    fontSize: "15px",
+    fontSize: "var(--font-size-reading, 15px)",
     fontWeight: 500,
     color: "#fff",
     backgroundColor: "#6366f1",
@@ -243,7 +301,7 @@ const styles: Record<string, React.CSSProperties> = {
     flex: 1,
     minWidth: "120px",
     padding: "12px 24px",
-    fontSize: "15px",
+    fontSize: "var(--font-size-reading, 15px)",
     fontWeight: 500,
     color: "#a1a1aa",
     backgroundColor: "transparent",

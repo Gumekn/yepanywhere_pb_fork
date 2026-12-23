@@ -6,7 +6,6 @@ import { fileURLToPath } from "node:url";
 import type { ClaudeSessionEntry, UrlProjectId } from "@yep-anywhere/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { preprocessMessages } from "../../../client/src/lib/preprocessMessages.ts";
-import { encodeProjectId } from "../../src/projects/paths.js";
 import { normalizeSession } from "../../src/sessions/normalization.js";
 import {
   SessionReader,
@@ -46,37 +45,6 @@ describe("SessionReader", () => {
   });
 
   describe("title extraction", () => {
-    it("only lists sessions whose jsonl cwd matches the requested project", async () => {
-      const projectOne = "/Users/test/code/project-one";
-      const projectTwo = "/Users/test/code/project-two";
-      await writeFile(
-        join(testDir, "one.jsonl"),
-        `${JSON.stringify({
-          type: "user",
-          cwd: projectOne,
-          message: { content: "Project one" },
-          uuid: "msg-one",
-          timestamp: new Date().toISOString(),
-        })}\n`,
-      );
-      await writeFile(
-        join(testDir, "two.jsonl"),
-        `${JSON.stringify({
-          type: "user",
-          cwd: projectTwo,
-          message: { content: "Project two" },
-          uuid: "msg-two",
-          timestamp: new Date().toISOString(),
-        })}\n`,
-      );
-
-      const sessions = await reader.listSessions(encodeProjectId(projectOne));
-      expect(sessions.map((session) => session.id)).toEqual(["one"]);
-      await expect(
-        reader.getSessionSummary("two", encodeProjectId(projectOne)),
-      ).resolves.toBeNull();
-    });
-
     it("skips ide_opened_file blocks and uses actual message", async () => {
       const sessionId = "test-session-1";
       const jsonl = JSON.stringify({
@@ -353,6 +321,71 @@ describe("SessionReader", () => {
       );
       expect(summary?.model).toBe("claude-opus-4-5-20251101");
       expect(summary?.serviceTier).toBe("fast");
+    });
+  });
+
+  describe("last turn status", () => {
+    const write = async (sessionId: string, entries: object[]) => {
+      const now = new Date().toISOString();
+      let parentUuid: string | null = null;
+      const lines = entries.map((entry, index) => {
+        const uuid = `${sessionId}-${index}`;
+        const line = JSON.stringify({
+          ...entry,
+          uuid,
+          parentUuid,
+          timestamp: now,
+        });
+        parentUuid = uuid;
+        return line;
+      });
+      await writeFile(
+        join(testDir, `${sessionId}.jsonl`),
+        `${lines.join("\n")}\n`,
+      );
+      return reader.getSessionSummary(
+        sessionId,
+        "test-project" as UrlProjectId,
+      );
+    };
+    const prompt = { type: "user", message: { role: "user", content: "Hi" } };
+    const answer = (stop_reason?: string) => ({
+      type: "assistant",
+      message: {
+        id: "a",
+        role: "assistant",
+        content: [{ type: "text", text: "Hello" }],
+        ...(stop_reason ? { stop_reason } : {}),
+      },
+    });
+
+    it("reports a finished answer as completed", async () => {
+      const summary = await write("claude-done", [prompt, answer("end_turn")]);
+      expect(summary?.interrupted).toBe(false);
+      expect(summary?.lastTurnStatus).toBe("completed");
+    });
+
+    it("reports a history that stops mid-turn as incomplete", async () => {
+      expect((await write("claude-open", [prompt])).lastTurnStatus).toBe(
+        "incomplete",
+      );
+      expect(
+        (await write("claude-severed", [prompt, answer()])).lastTurnStatus,
+      ).toBe("incomplete");
+    });
+
+    it("reports a user stop as interrupted", async () => {
+      const summary = await write("claude-stopped", [
+        prompt,
+        {
+          type: "user",
+          message: {
+            role: "user",
+            content: [{ type: "text", text: "[Request interrupted by user]" }],
+          },
+        },
+      ]);
+      expect(summary?.lastTurnStatus).toBe("interrupted");
     });
   });
 
@@ -1673,6 +1706,17 @@ describe("SessionReader", () => {
       // percentage = round(57000 / 200000 * 100) = 28%
       expect(summary?.contextUsage?.inputTokens).toBe(57000);
       expect(summary?.contextUsage?.percentage).toBe(28);
+      expect(summary?.compactCount).toBe(1);
+      expect(summary?.compactEvents).toEqual([
+        expect.objectContaining({
+          beforeTokens: 167000,
+          afterTokens: 57000,
+          reclaimedTokens: 110000,
+          trigger: "auto",
+        }),
+      ]);
+      expect(summary?.cumulativeUsage?.totalTokens).toBe(210202);
+      expect(summary?.cumulativeUsage?.turnCount).toBe(2);
     });
 
     it("adjusts percentage after multiple compactions", async () => {
@@ -1706,6 +1750,21 @@ describe("SessionReader", () => {
       // percentage = round(129000 / 200000 * 100) = 65%
       expect(summary?.contextUsage?.inputTokens).toBe(129000);
       expect(summary?.contextUsage?.percentage).toBe(65);
+      expect(summary?.compactCount).toBe(2);
+      expect(summary?.compactEvents).toEqual([
+        expect.objectContaining({
+          beforeTokens: 167000,
+          afterTokens: 96000,
+          reclaimedTokens: 71000,
+          trigger: "auto",
+        }),
+        expect.objectContaining({
+          beforeTokens: 168000,
+          afterTokens: 129000,
+          reclaimedTokens: 39000,
+          trigger: "auto",
+        }),
+      ]);
     });
   });
 

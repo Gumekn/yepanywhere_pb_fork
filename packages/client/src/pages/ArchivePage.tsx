@@ -3,12 +3,13 @@ import { useNavigate } from "react-router-dom";
 import { type ArchivedSessionRecord, api } from "../api/client";
 import { PageHeader } from "../components/PageHeader";
 import { ProviderBadge } from "../components/ProviderBadge";
-import { SessionListSkeleton } from "../components/Skeleton";
+import { SessionListSkeleton, Skeleton } from "../components/Skeleton";
 import { useHideSplashOnReady } from "../hooks/useHideSplashOnReady";
 import { useRemoteBasePath } from "../hooks/useRemoteBasePath";
 import { useI18n } from "../i18n";
 import { useNavigationLayout } from "../layouts";
 import { formatSmartTime } from "../lib/datetime";
+import { formatBytes } from "../lib/formatBytes";
 
 function getArchivedSessionTitle(session: ArchivedSessionRecord): string {
   return session.title ?? session.fullTitle ?? session.sessionId;
@@ -19,23 +20,13 @@ function getProjectLabel(projectPath: string): string {
   return normalized.split("/").pop() || normalized || projectPath;
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  }
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
-}
-
 function getArchivedSessionSize(session: ArchivedSessionRecord): number {
   return session.files.reduce((sum, file) => sum + file.size, 0);
 }
 
 export function ArchivePage() {
   const { t, locale } = useI18n();
-  const { openSidebar, isWideScreen, toggleSidebar, isSidebarCollapsed } =
-    useNavigationLayout();
+  const { openSidebar, isWideScreen } = useNavigationLayout();
   const navigate = useNavigate();
   const basePath = useRemoteBasePath();
 
@@ -133,9 +124,7 @@ export function ArchivePage() {
         <PageHeader
           title={t("archiveTitle")}
           onOpenSidebar={openSidebar}
-          onToggleSidebar={toggleSidebar}
           isWideScreen={isWideScreen}
-          isSidebarCollapsed={isSidebarCollapsed}
         />
 
         <main className="page-scroll-container">
@@ -158,21 +147,29 @@ export function ArchivePage() {
               </button>
             </div>
 
-            {!loading && (
-              <div className="archive-summary">
-                <span>
-                  {t("archiveSummarySessions", { count: sessions.length })}
-                </span>
-                <span>
-                  {t("archiveSummarySize", { size: formatBytes(totalBytes) })}
-                </span>
-                {archiveDir && (
-                  <span className="archive-summary-path" title={archiveDir}>
-                    {archiveDir}
+            <div className="archive-summary" aria-busy={loading}>
+              {loading ? (
+                <>
+                  <Skeleton width="7em" />
+                  <Skeleton width="6em" />
+                  <Skeleton width="14em" className="archive-summary-path" />
+                </>
+              ) : (
+                <>
+                  <span>
+                    {t("archiveSummarySessions", { count: sessions.length })}
                   </span>
-                )}
-              </div>
-            )}
+                  <span>
+                    {t("archiveSummarySize", { size: formatBytes(totalBytes) })}
+                  </span>
+                  {archiveDir && (
+                    <span className="archive-summary-path" title={archiveDir}>
+                      {archiveDir}
+                    </span>
+                  )}
+                </>
+              )}
+            </div>
 
             {loading && <SessionListSkeleton />}
 

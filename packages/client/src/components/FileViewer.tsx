@@ -1,110 +1,165 @@
-import type { FileContentResponse } from "@yep-anywhere/shared";
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import {
+  type FileLocateCandidate,
+  type FilePreviewResponse,
+  getPathBasename,
+} from "@yep-anywhere/shared";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { type ApiError, api } from "../api/client";
+import { useOptionalSessionMetadata } from "../contexts/SessionMetadataContext";
+import { isModifiedClick, isSelectingWithin } from "../hooks/useLocalFileLinks";
 import { useI18n } from "../i18n";
+import { writeClipboardText } from "../lib/clipboard";
+import { delimiterForPath, parseDelimitedText } from "../lib/delimitedText";
+import {
+  type FileRef,
+  type FileSnapshot,
+  type SessionPathContext,
+  extractFileLinkTarget,
+  filePageUrl,
+  fileRawUrl,
+  fileRefFromPath,
+  hydrateLocalFileLinks,
+} from "../lib/fileRef";
+import { OfficeView } from "./OfficeView";
 
 interface FileViewerProps {
-  projectId: string;
-  filePath: string;
+  fileRef: FileRef;
+  /** What a tool saw when it read the file; offered next to the current file. */
+  snapshot?: FileSnapshot;
   onClose?: () => void;
-  /** If true, renders as standalone page layout instead of modal content */
+  /** If true, renders as standalone page layout instead of panel content */
   standalone?: boolean;
-  /** Line number to scroll to and highlight (1-indexed) */
-  lineNumber?: number;
-  /** End line for range highlighting (1-indexed). If not provided, only lineNumber is highlighted. */
-  lineEnd?: number;
+  /** Open another file from a link inside this preview (e.g. markdown). */
+  onNavigate?: (ref: FileRef) => void;
 }
 
-/**
- * Format file size for display.
- */
+type CopyFeedback = "copied" | "failed" | null;
+type ViewSource = "current" | "snapshot";
+
+function FileViewerCopyAction({
+  value,
+  label,
+  copiedLabel,
+  failedLabel,
+  kind,
+}: {
+  value: string;
+  label: string;
+  copiedLabel: string;
+  failedLabel: string;
+  kind: "title" | "path" | "content";
+}) {
+  const [feedback, setFeedback] = useState<CopyFeedback>(null);
+
+  useEffect(() => {
+    if (!feedback) return;
+    const handle = setTimeout(() => setFeedback(null), 2000);
+    return () => clearTimeout(handle);
+  }, [feedback]);
+
+  const handleCopy = useCallback(async () => {
+    try {
+      await writeClipboardText(value);
+      setFeedback("copied");
+    } catch (err) {
+      console.error(`Failed to copy file ${kind}:`, err);
+      setFeedback("failed");
+    }
+  }, [kind, value]);
+
+  const feedbackLabel =
+    feedback === "copied"
+      ? copiedLabel
+      : feedback === "failed"
+        ? failedLabel
+        : label;
+
+  return (
+    <button
+      type="button"
+      className={`file-viewer-action${
+        feedback === "copied"
+          ? " copied"
+          : feedback === "failed"
+            ? " copy-failed"
+            : ""
+      }`}
+      onClick={handleCopy}
+      aria-label={feedbackLabel}
+      aria-live="polite"
+      title={feedbackLabel}
+    >
+      {feedback === "copied" ? (
+        <CheckIcon />
+      ) : feedback === "failed" ? (
+        <CopyFailedIcon />
+      ) : kind === "title" ? (
+        <CopyTitleIcon />
+      ) : kind === "path" ? (
+        <CopyPathIcon />
+      ) : (
+        <CopyIcon />
+      )}
+    </button>
+  );
+}
+
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/**
- * Get language hint from file extension for potential future syntax highlighting.
- */
-function getLanguageFromPath(filePath: string): string {
-  const ext = filePath.split(".").pop()?.toLowerCase() || "";
-  const langMap: Record<string, string> = {
-    ts: "typescript",
-    tsx: "typescript",
-    js: "javascript",
-    jsx: "javascript",
-    py: "python",
-    rb: "ruby",
-    go: "go",
-    rs: "rust",
-    java: "java",
-    kt: "kotlin",
-    c: "c",
-    cpp: "cpp",
-    h: "c",
-    hpp: "cpp",
-    cs: "csharp",
-    swift: "swift",
-    php: "php",
-    sql: "sql",
-    sh: "bash",
-    bash: "bash",
-    zsh: "bash",
-    json: "json",
-    yaml: "yaml",
-    yml: "yaml",
-    toml: "toml",
-    xml: "xml",
-    html: "html",
-    css: "css",
-    scss: "scss",
-    md: "markdown",
-    markdown: "markdown",
-  };
-  return langMap[ext] || "plaintext";
-}
-
-/**
- * Check if file is markdown.
- */
-function isMarkdownFile(filePath: string): boolean {
-  const ext = filePath.split(".").pop()?.toLowerCase() || "";
-  return ext === "md" || ext === "markdown";
-}
-
-interface TocEntry {
-  id: string;
-  text: string;
-  level: number;
-}
-
-/**
- * Extract the heading outline (title structure) from server-rendered markdown
- * HTML. Returns headings in document order with their slug id, text, and level.
- */
-function extractHeadings(html: string): TocEntry[] {
-  if (typeof document === "undefined" || !html) return [];
-  const doc = new DOMParser().parseFromString(html, "text/html");
-  const headings = doc.querySelectorAll("h1, h2, h3, h4, h5, h6");
-  const entries: TocEntry[] = [];
-  for (const h of headings) {
-    const id = h.id;
-    if (!id) continue;
-    const clone = h.cloneNode(true) as HTMLElement;
-    clone.querySelector(".md-heading-anchor")?.remove();
-    const text = (clone.textContent || "").trim();
-    if (!text) continue;
-    entries.push({ id, text, level: Number(h.tagName[1]) });
+function getFilePathParts(filePath: string): {
+  fileName: string;
+  directory?: string;
+} {
+  const separatorIndex = Math.max(
+    filePath.lastIndexOf("/"),
+    filePath.lastIndexOf("\\"),
+  );
+  if (separatorIndex < 0) {
+    return { fileName: filePath };
   }
-  return entries;
+
+  return {
+    fileName: filePath.slice(separatorIndex + 1) || filePath,
+    directory:
+      separatorIndex === 0 ? filePath[0] : filePath.slice(0, separatorIndex),
+  };
+}
+
+/** Show project files relative to the session's project root. */
+function compactDisplayPath(
+  path: string,
+  projectPath: string | null | undefined,
+): string {
+  const root = projectPath?.replace(/\/+$/, "");
+  if (root && path.startsWith(`${root}/`)) return path.slice(root.length + 1);
+  return path;
 }
 
 /**
- * Get filename from path.
+ * Start a same-document download instead of opening a popup. Android WebView
+ * does not implement browser-style popup downloads, but a normal download
+ * navigation is handed to its native DownloadListener.
  */
-function getFileName(filePath: string): string {
-  return filePath.split("/").pop() || filePath;
+function startFileDownload(url: string, fileName: string): void {
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = fileName;
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
 }
 
 function getErrorFilePath(err: unknown, fallbackPath: string): string | null {
@@ -118,226 +173,480 @@ function getErrorFilePath(err: unknown, fallbackPath: string): string | null {
   return fallbackPath.startsWith("/") ? fallbackPath : null;
 }
 
-function extOf(filePath: string): string {
-  const base = filePath.split("/").pop() || filePath;
-  const i = base.lastIndexOf(".");
-  return i >= 0 ? base.slice(i + 1).toLowerCase() : "";
+function FileViewerHeaderInfo({
+  displayPath,
+  compactPath,
+  meta,
+}: {
+  displayPath: string;
+  compactPath?: string;
+  meta?: string;
+}) {
+  const { fileName, directory } = getFilePathParts(compactPath ?? displayPath);
+
+  return (
+    <div className="file-viewer-info">
+      <span className="file-viewer-name" title={displayPath}>
+        {fileName}
+      </span>
+      {(directory || meta) && (
+        <span className="file-viewer-subtitle">
+          {directory && (
+            <span className="file-viewer-directory" title={directory}>
+              {directory}
+            </span>
+          )}
+          {directory && meta && (
+            <span className="file-viewer-meta-separator" aria-hidden="true">
+              •
+            </span>
+          )}
+          {meta && <span className="file-viewer-meta">{meta}</span>}
+        </span>
+      )}
+    </div>
+  );
 }
 
-/** What kind of inline preview (if any) this file supports. */
-type PreviewKind = "image" | "pdf" | "docx" | "spreadsheet" | "csv" | "binary";
-
-function getPreviewKind(filePath: string, mimeType: string): PreviewKind {
-  const ext = extOf(filePath);
-  if (mimeType.startsWith("image/")) return "image";
-  if (ext === "pdf" || mimeType === "application/pdf") return "pdf";
-  if (ext === "docx") return "docx";
-  if (ext === "xlsx" || ext === "xls") return "spreadsheet";
-  if (ext === "csv" || ext === "tsv") return "csv";
-  return "binary";
+function CloseAction({
+  onClose,
+  label,
+}: { onClose: () => void; label: string }) {
+  return (
+    <button
+      type="button"
+      className="file-viewer-action file-viewer-close"
+      onClick={onClose}
+      title={label}
+      aria-label={label}
+    >
+      <CloseIcon />
+    </button>
+  );
 }
 
-/** Cap on raw bytes we parse in the browser to keep the UI responsive. */
-const MAX_PREVIEW_BYTES = 8 * 1024 * 1024;
-/** Max rows rendered per sheet (remaining rows are dropped with a notice). */
-const MAX_SHEET_ROWS = 1000;
-/** Max rows rendered for CSV previews. */
-const MAX_CSV_ROWS = 5000;
-
-interface SheetView {
-  name: string;
-  rows: (string | number)[][];
-  totalRows: number;
-  truncated: boolean;
+interface TextViewProps {
+  content: string;
+  /** Number of the first line in `content` (1 for whole files). */
+  startLine: number;
+  highlightedHtml?: string;
+  highlightedLanguage?: string;
+  highlightedTruncated?: boolean;
+  renderedMarkdownHtml?: string;
+  lineNumber?: number;
+  lineEnd?: number;
+  onLinkClick?: (event: React.MouseEvent) => void;
+  linkContext?: SessionPathContext | null;
+  /** CSV/TSV files offer a table view. */
+  tableDelimiter?: "," | "\t" | null;
 }
 
-interface ParsedPreview {
-  kind: "spreadsheet" | "csv";
-  sheets: SheetView[];
-  truncated: boolean;
+type TextMode = "source" | "preview" | "table";
+
+function DelimitedTableView({
+  content,
+  delimiter,
+}: {
+  content: string;
+  delimiter: "," | "\t";
+}) {
+  const { t } = useI18n();
+  const table = useMemo(
+    () => parseDelimitedText(content, delimiter),
+    [content, delimiter],
+  );
+  const [header, ...body] = table.rows;
+  return (
+    <div className="file-viewer-table">
+      <table>
+        {header && (
+          <thead>
+            <tr>
+              {header.map((cell, index) => (
+                // biome-ignore lint/suspicious/noArrayIndexKey: columns are positional
+                <th key={index}>{cell}</th>
+              ))}
+            </tr>
+          </thead>
+        )}
+        <tbody>
+          {body.map((row, rowIndex) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: rows are positional
+            <tr key={rowIndex}>
+              {row.map((cell, index) => (
+                // biome-ignore lint/suspicious/noArrayIndexKey: columns are positional
+                <td key={index}>{cell}</td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {table.truncated && (
+        <div className="file-viewer-truncated">
+          {t("fileViewerTableTruncated" as never, { count: table.rows.length })}
+        </div>
+      )}
+    </div>
+  );
 }
 
-async function fetchBytes(url: string): Promise<ArrayBuffer> {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.arrayBuffer();
-}
+/** Text body: shiki or plain lines, line targeting, md preview, CSV table. */
+function TextView({
+  content,
+  startLine,
+  highlightedHtml,
+  highlightedLanguage,
+  highlightedTruncated,
+  renderedMarkdownHtml,
+  lineNumber,
+  lineEnd,
+  onLinkClick,
+  linkContext,
+  tableDelimiter,
+}: TextViewProps) {
+  const { t } = useI18n();
+  const hasTarget = lineNumber !== undefined;
+  const modes: TextMode[] = [
+    "source",
+    ...(renderedMarkdownHtml ? (["preview"] as const) : []),
+    ...(tableDelimiter ? (["table"] as const) : []),
+  ];
+  const [mode, setMode] = useState<TextMode>(
+    hasTarget ? "source" : (modes[modes.length - 1] ?? "source"),
+  );
+  const showPreview = mode !== "source";
+  const codeRef = useRef<HTMLDivElement>(null);
+  const previewRef = useRef<HTMLDivElement>(null);
+  const highlightStart = lineNumber ?? 0;
+  const highlightEnd = lineEnd ?? highlightStart;
 
-async function parseSpreadsheet(buffer: ArrayBuffer): Promise<ParsedPreview> {
-  const XLSX = await import("xlsx");
-  const wb = XLSX.read(new Uint8Array(buffer), {
-    type: "array",
-    cellDates: true,
-  });
-  const sheets: SheetView[] = wb.SheetNames.map((name) => {
-    const ws = wb.Sheets[name];
-    if (!ws) {
-      return { name, rows: [], totalRows: 0, truncated: false };
+  useLayoutEffect(() => {
+    if (mode !== "preview" || !renderedMarkdownHtml || !previewRef.current) {
+      return;
     }
-    const json = XLSX.utils.sheet_to_json<unknown[]>(ws, {
-      header: 1,
-      defval: "",
-      raw: false,
-      blankrows: false,
+    hydrateLocalFileLinks(previewRef.current, linkContext);
+  }, [mode, renderedMarkdownHtml, linkContext]);
+
+  // Mark and reveal the targeted lines in either rendering.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-run when the rendered body changes
+  useLayoutEffect(() => {
+    const root = codeRef.current;
+    if (!root || !hasTarget || showPreview) return;
+    const lines = root.querySelectorAll<HTMLElement>(
+      highlightedHtml ? ".shiki-container .line" : ".code-content [data-line]",
+    );
+    let first: HTMLElement | null = null;
+    lines.forEach((line, index) => {
+      const number = startLine + index;
+      const marked = number >= highlightStart && number <= highlightEnd;
+      line.classList.toggle("highlighted-line", marked);
+      if (marked && !first) first = line;
     });
-    const allRows = json as (string | number)[][];
-    const truncated = allRows.length > MAX_SHEET_ROWS;
-    return {
-      name,
-      rows: allRows.slice(0, MAX_SHEET_ROWS),
-      totalRows: allRows.length,
-      truncated,
-    };
-  });
-  return {
-    kind: "spreadsheet",
-    sheets,
-    truncated: sheets.some((s) => s.truncated),
+    const target = first as HTMLElement | null;
+    if (target && typeof target.scrollIntoView === "function") {
+      requestAnimationFrame(() =>
+        target.scrollIntoView({ behavior: "smooth", block: "center" }),
+      );
+    }
+  }, [content, highlightedHtml, showPreview, highlightStart, highlightEnd]);
+
+  const modeLabels: Record<TextMode, string> = {
+    source: t("fileViewerSource" as never),
+    preview: t("fileViewerPreview" as never),
+    table: t("fileViewerTable" as never),
   };
+  const toggle =
+    modes.length > 1 ? (
+      <div className="markdown-view-toggle">
+        {modes.map((item) => (
+          <button
+            key={item}
+            type="button"
+            className={`toggle-btn ${mode === item ? "active" : ""}`}
+            onClick={() => setMode(item)}
+          >
+            {modeLabels[item]}
+          </button>
+        ))}
+      </div>
+    ) : null;
+
+  if (mode === "table" && tableDelimiter) {
+    return (
+      <>
+        {toggle}
+        <DelimitedTableView content={content} delimiter={tableDelimiter} />
+      </>
+    );
+  }
+
+  if (mode === "preview" && renderedMarkdownHtml) {
+    return (
+      <>
+        {toggle}
+        {/* biome-ignore lint/a11y/useKeyWithClickEvents: intercepts file links inside the rendered document */}
+        <div
+          ref={previewRef}
+          className="markdown-preview"
+          onClick={onLinkClick}
+        >
+          <div
+            className="markdown-rendered"
+            // biome-ignore lint/security/noDangerouslySetInnerHtml: server-rendered sanitized HTML
+            dangerouslySetInnerHTML={{ __html: renderedMarkdownHtml }}
+          />
+        </div>
+      </>
+    );
+  }
+
+  if (highlightedHtml) {
+    return (
+      <>
+        {toggle}
+        <div
+          ref={codeRef}
+          className="file-viewer-code file-viewer-code-highlighted"
+          data-language={highlightedLanguage}
+        >
+          <div
+            className="shiki-container"
+            // biome-ignore lint/security/noDangerouslySetInnerHtml: server-rendered HTML
+            dangerouslySetInnerHTML={{ __html: highlightedHtml }}
+          />
+          {highlightedTruncated && (
+            <div className="file-viewer-truncated">
+              {t("fileViewerHighlightTruncated" as never)}
+            </div>
+          )}
+        </div>
+      </>
+    );
+  }
+
+  const lines = content.split("\n");
+  return (
+    <>
+      {toggle}
+      <div ref={codeRef} className="file-viewer-code">
+        <div className="code-highlighter-plain">
+          <div className="code-line-numbers">
+            {lines.map((_, i) => (
+              <div key={`ln-${startLine + i}`}>{startLine + i}</div>
+            ))}
+          </div>
+          <pre className="code-content">
+            <code>
+              {lines.map((line, i) => (
+                <div key={`line-${startLine + i}`} data-line={startLine + i}>
+                  {line || " "}
+                </div>
+              ))}
+            </code>
+          </pre>
+        </div>
+      </div>
+    </>
+  );
 }
 
-async function parseCsv(
-  buffer: ArrayBuffer,
-  delimiter: string,
-): Promise<ParsedPreview> {
-  const text = new TextDecoder("utf-8").decode(new Uint8Array(buffer));
-  const Papa = (await import("papaparse")).default;
-  const result = Papa.parse<unknown[]>(text, {
-    delimiter,
-    skipEmptyLines: false,
-  });
-  const allRows = result.data as (string | number)[][];
-  const truncated = allRows.length > MAX_CSV_ROWS;
-  return {
-    kind: "csv",
-    sheets: [
-      {
-        name: "CSV",
-        rows: allRows.slice(0, MAX_CSV_ROWS),
-        totalRows: allRows.length,
-        truncated,
-      },
-    ],
-    truncated,
+function SnapshotView({
+  snapshot,
+  fileRef,
+  alt,
+  onLinkClick,
+  linkContext,
+}: {
+  snapshot: FileSnapshot;
+  fileRef: FileRef;
+  alt: string;
+} & Pick<TextViewProps, "onLinkClick" | "linkContext">) {
+  if (snapshot.kind === "image") {
+    return (
+      <div className="file-viewer-image">
+        <img src={snapshot.src} alt={alt} />
+      </div>
+    );
+  }
+  return (
+    <>
+      {(snapshot.startLine > 1 ||
+        (snapshot.totalLines !== undefined &&
+          snapshot.content.split("\n").length < snapshot.totalLines)) && (
+        <SnapshotRangeNotice snapshot={snapshot} />
+      )}
+      <TextView
+        content={snapshot.content}
+        startLine={snapshot.startLine}
+        highlightedHtml={snapshot.highlightedHtml}
+        highlightedTruncated={snapshot.highlightedTruncated}
+        renderedMarkdownHtml={snapshot.renderedMarkdownHtml}
+        lineNumber={fileRef.lineNumber}
+        lineEnd={fileRef.lineEnd}
+        onLinkClick={onLinkClick}
+        linkContext={linkContext}
+        tableDelimiter={delimiterForPath(fileRef.path)}
+      />
+    </>
+  );
+}
+
+function SnapshotRangeNotice({
+  snapshot,
+}: {
+  snapshot: Extract<FileSnapshot, { kind: "text" }>;
+}) {
+  const { t } = useI18n();
+  const count = snapshot.content.split("\n").length;
+  return (
+    <div className="file-content-range-notice">
+      {t("fileViewerSnapshotRange" as never, {
+        start: snapshot.startLine,
+        end: snapshot.startLine + count - 1,
+        total: snapshot.totalLines ?? snapshot.startLine + count - 1,
+      })}
+    </div>
+  );
+}
+
+type LocateState =
+  | { status: "idle" }
+  | { status: "loading" }
+  | { status: "done"; candidates: FileLocateCandidate[] }
+  | { status: "failed"; message: string };
+
+/**
+ * A relative path that is not in the directory it was resolved against
+ * (usually the session's project). Explains that, and on request looks the
+ * same relative path up in the other local projects.
+ */
+function RelativePathMiss({
+  fileRef,
+  relative,
+  onOpen,
+}: {
+  fileRef: FileRef;
+  relative: NonNullable<FileRef["relative"]>;
+  onOpen: (ref: FileRef) => void;
+}) {
+  const { t } = useI18n();
+  const [state, setState] = useState<LocateState>({ status: "idle" });
+  const baseName = getPathBasename(relative.baseDir) || relative.baseDir;
+
+  const search = () => {
+    setState({ status: "loading" });
+    api
+      .locateFile(relative.path)
+      .then(({ candidates }) =>
+        setState({
+          status: "done",
+          candidates: candidates.filter(
+            (candidate) => candidate.absolutePath !== fileRef.path,
+          ),
+        }),
+      )
+      .catch((err: unknown) =>
+        setState({
+          status: "failed",
+          message:
+            err instanceof Error && err.message
+              ? err.message
+              : t("fileViewerLoadFailed" as never),
+        }),
+      );
   };
+
+  return (
+    <div className="file-viewer-relative-miss">
+      <p>
+        {t("fileViewerRelativeMiss" as never, {
+          path: relative.path,
+          project: baseName,
+        })}
+      </p>
+      {state.status === "idle" && (
+        <button
+          type="button"
+          className="file-viewer-download-btn"
+          onClick={search}
+        >
+          {t("fileViewerSearchOtherProjects" as never)}
+        </button>
+      )}
+      {state.status === "loading" && (
+        <p>{t("fileViewerSearchingOtherProjects" as never)}</p>
+      )}
+      {state.status === "failed" && (
+        <p className="file-viewer-relative-miss-error">{state.message}</p>
+      )}
+      {state.status === "done" &&
+        (state.candidates.length === 0 ? (
+          <p>{t("fileViewerNoOtherProjectMatch" as never)}</p>
+        ) : (
+          <ul className="file-viewer-candidates">
+            {state.candidates.map((candidate) => (
+              <li key={candidate.absolutePath}>
+                <button
+                  type="button"
+                  className="file-viewer-candidate"
+                  title={candidate.absolutePath}
+                  onClick={() =>
+                    onOpen({
+                      path: candidate.absolutePath,
+                      lineNumber: fileRef.lineNumber,
+                      lineEnd: fileRef.lineEnd,
+                    })
+                  }
+                >
+                  <span className="file-viewer-candidate-project">
+                    {candidate.projectName}
+                  </span>
+                  <span className="file-viewer-candidate-path">
+                    {candidate.projectPath}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        ))}
+    </div>
+  );
 }
 
 /**
- * FileViewer component - displays file content with appropriate formatting.
+ * FileViewer - the single file preview surface. Loads any readable file via
+ * `/api/fs/preview` and renders it by kind (text, markdown, image, video,
+ * audio, pdf, other).
  */
 export const FileViewer = memo(function FileViewer({
-  projectId,
-  filePath,
+  fileRef,
+  snapshot,
   onClose,
   standalone = false,
-  lineNumber,
-  lineEnd,
+  onNavigate,
 }: FileViewerProps) {
   const { t } = useI18n();
-  const [fileData, setFileData] = useState<FileContentResponse | null>(null);
+  const sessionMetadata = useOptionalSessionMetadata();
+  const [fileData, setFileData] = useState<FilePreviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [errorFilePath, setErrorFilePath] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [notFound, setNotFound] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
-  const [showPreview, setShowPreview] = useState(false);
-  const [highlightedLineRef, setHighlightedLineRef] =
-    useState<HTMLElement | null>(null);
-
-  // Office / tabular preview state
-  const [parsed, setParsed] = useState<ParsedPreview | null>(null);
-  const [rawBytes, setRawBytes] = useState<ArrayBuffer | null>(null);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewError, setPreviewError] = useState<string | null>(null);
-  const docxRef = useRef<HTMLDivElement>(null);
-  const markdownRef = useRef<HTMLDivElement | null>(null);
-
-  // Smoothly scroll the markdown preview to a specific heading (by slug id).
-  const scrollToMarkdownHeading = useCallback((id: string) => {
-    const root = markdownRef.current;
-    if (!root) return;
-    const target = root.querySelector<HTMLElement>(`#${CSS.escape(id)}`);
-    if (!target) return;
-    target.scrollIntoView({ behavior: "smooth", block: "start" });
-    target.classList.add("md-heading-flash");
-    window.setTimeout(() => target.classList.remove("md-heading-flash"), 1200);
-  }, []);
-
-  // Render mermaid diagrams lazily and wire heading-anchor navigation once the
-  // server-rendered markdown HTML has been injected into the DOM. The body reads
-  // the injected DOM, so the rendered-HTML/filePath deps can't be statically seen.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: DOM-derived deps
-  useEffect(() => {
-    const root = markdownRef.current;
-    if (!root || !showPreview) return;
-
-    const anchors = Array.from(
-      root.querySelectorAll<HTMLAnchorElement>("a.md-heading-anchor"),
-    );
-    const onAnchorClick = (e: Event) => {
-      const href = (e.currentTarget as HTMLAnchorElement).getAttribute("href");
-      if (!href || !href.startsWith("#")) return;
-      e.preventDefault();
-      scrollToMarkdownHeading(decodeURIComponent(href.slice(1)));
-    };
-    for (const a of anchors) {
-      a.addEventListener("click", onAnchorClick);
-    }
-
-    const mermaidNodes = Array.from(
-      root.querySelectorAll<HTMLElement>(".mermaid"),
-    ).filter((n) => !n.getAttribute("data-mermaid-processed"));
-    let cancelled = false;
-    if (mermaidNodes.length > 0) {
-      import("mermaid")
-        .then(({ default: mermaid }) => {
-          if (cancelled) return;
-          mermaid.initialize({
-            startOnLoad: false,
-            securityLevel: "loose",
-            theme: "neutral",
-            fontFamily: "inherit",
-          });
-          return mermaid.run({ nodes: mermaidNodes });
-        })
-        .then(() => {
-          if (cancelled) return;
-          for (const n of mermaidNodes) {
-            n.setAttribute("data-mermaid-processed", "true");
-          }
-        })
-        .catch(() => {});
-    }
-
-    return () => {
-      cancelled = true;
-      for (const a of anchors) {
-        a.removeEventListener("click", onAnchorClick);
-      }
-    };
-  }, [
-    showPreview,
-    fileData?.renderedMarkdownHtml,
-    filePath,
-    scrollToMarkdownHeading,
-  ]);
-
-  // Correct, BASE_PATH-aware URL for binary/inline content (fixes broken
-  // images/PDF under sub-path deployments and the desktop shell).
-  const rawUrl = api.getFileRawUrl(projectId, filePath);
-  const previewKind: PreviewKind = fileData
-    ? getPreviewKind(filePath, fileData.metadata.mimeType)
-    : "binary";
+  const [source, setSource] = useState<ViewSource>("current");
+  const { path, projectId } = fileRef;
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError(null);
     setErrorFilePath(null);
+    setNotFound(false);
+    setFileData(null);
+    setSource("current");
 
-    // Request highlighting for code files
     api
-      .getFile(projectId, filePath, true)
+      .getFilePreview({ path, projectId }, true)
       .then((data) => {
         if (!cancelled) {
           setFileData(data);
@@ -347,93 +656,19 @@ export const FileViewer = memo(function FileViewer({
       .catch((err) => {
         if (!cancelled) {
           setError(err.message || t("fileViewerLoadFailed" as never));
-          setErrorFilePath(getErrorFilePath(err, filePath));
+          setErrorFilePath(getErrorFilePath(err, path));
+          setNotFound((err as Partial<ApiError>)?.status === 404);
           setLoading(false);
+          // A tool snapshot is still worth showing when the file is gone.
+          setSource("snapshot");
         }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [projectId, filePath, t]);
+  }, [path, projectId, t]);
 
-  // Fetch + parse office/tabular formats in the browser.
-  useEffect(() => {
-    if (!fileData) return;
-    setParsed(null);
-    setRawBytes(null);
-    setPreviewError(null);
-    setPreviewLoading(false);
-
-    const k = getPreviewKind(filePath, fileData.metadata.mimeType);
-    if (k === "image" || k === "pdf" || k === "binary") return;
-
-    if (fileData.metadata.size > MAX_PREVIEW_BYTES) {
-      setPreviewError("too-large");
-      return;
-    }
-
-    let cancelled = false;
-    setPreviewLoading(true);
-    fetchBytes(rawUrl)
-      .then(async (buf) => {
-        if (cancelled) return;
-        if (k === "docx") {
-          setRawBytes(buf);
-          setPreviewLoading(false);
-        } else if (k === "spreadsheet") {
-          const p = await parseSpreadsheet(buf);
-          if (!cancelled) {
-            setParsed(p);
-            setPreviewLoading(false);
-          }
-        } else if (k === "csv") {
-          const p = await parseCsv(buf, extOf(filePath) === "tsv" ? "\t" : ",");
-          if (!cancelled) {
-            setParsed(p);
-            setPreviewLoading(false);
-          }
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setPreviewError(
-            err instanceof Error ? err.message : "preview-failed",
-          );
-          setPreviewLoading(false);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [filePath, fileData, rawUrl]);
-
-  // Render DOCX once bytes are ready.
-  useEffect(() => {
-    if (previewKind !== "docx" || !docxRef.current || !rawBytes) return;
-    let cancelled = false;
-    setPreviewLoading(true);
-    void (async () => {
-      try {
-        const { renderAsync } = await import("docx-preview");
-        if (cancelled || !docxRef.current) return;
-        docxRef.current.innerHTML = "";
-        await renderAsync(new Blob([rawBytes]), docxRef.current);
-        if (!cancelled) setPreviewLoading(false);
-      } catch (err) {
-        if (!cancelled) {
-          setPreviewError(err instanceof Error ? err.message : "docx-failed");
-          setPreviewLoading(false);
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [previewKind, rawBytes]);
-
-  // Handle Escape key to exit fullscreen
   useEffect(() => {
     if (!fullscreen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -445,58 +680,104 @@ export const FileViewer = memo(function FileViewer({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [fullscreen]);
 
-  // Scroll to highlighted line when it's rendered
-  useEffect(() => {
-    if (highlightedLineRef) {
-      // Small delay to ensure layout is complete
-      requestAnimationFrame(() => {
-        highlightedLineRef.scrollIntoView({
-          behavior: "smooth",
-          block: "center",
-        });
-      });
-    }
-  }, [highlightedLineRef]);
-
-  const handleCopy = useCallback(async () => {
-    if (!fileData?.content) return;
-    try {
-      await navigator.clipboard.writeText(fileData.content);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch (err) {
-      console.error("Failed to copy:", err);
-    }
-  }, [fileData?.content]);
-
+  const fileName = getPathBasename(path) || path;
   const handleDownload = useCallback(() => {
-    const url = api.getFileRawUrl(projectId, filePath, true);
-    window.open(url, "_blank");
-  }, [projectId, filePath]);
-
+    startFileDownload(fileRawUrl({ path, projectId }, true), fileName);
+  }, [path, projectId, fileName]);
   const handleOpenInNewTab = useCallback(() => {
-    const url = `${window.location.origin}/projects/${projectId}/file?path=${encodeURIComponent(filePath)}`;
-    window.open(url, "_blank");
-  }, [projectId, filePath]);
+    window.open(filePageUrl(fileRef), "_blank");
+  }, [fileRef]);
 
-  const fileName = getFileName(filePath);
-  const language = getLanguageFromPath(filePath);
+  const linkContext = useMemo<SessionPathContext>(
+    () => ({
+      projectId,
+      projectPath: sessionMetadata?.projectPath ?? null,
+    }),
+    [projectId, sessionMetadata?.projectPath],
+  );
 
-  // Render loading state
-  if (loading) {
-    return (
-      <div className="file-viewer">
+  const handleLinkClick = useCallback(
+    (event: React.MouseEvent) => {
+      const anchor = (event.target as HTMLElement).closest?.(
+        "a[href]",
+      ) as HTMLAnchorElement | null;
+      if (!anchor) return;
+      if (isSelectingWithin(anchor)) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      const target = extractFileLinkTarget(anchor);
+      if (!target) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const next = fileRefFromPath(target.path, linkContext, {
+        lineNumber: target.lineNumber,
+        lineEnd: target.lineEnd,
+      });
+      if (isModifiedClick(event) || !onNavigate) {
+        window.open(filePageUrl(next), "_blank");
+        return;
+      }
+      onNavigate(next);
+    },
+    [linkContext, onNavigate],
+  );
+
+  const showingSnapshot = !!snapshot && source === "snapshot";
+  const displayPath = fileData?.metadata.absolutePath ?? path;
+  const compactPath = compactDisplayPath(
+    displayPath,
+    sessionMetadata?.projectPath,
+  );
+  const textContent = showingSnapshot
+    ? snapshot.kind === "text"
+      ? snapshot.content
+      : undefined
+    : fileData?.content;
+
+  const fileMeta = fileData
+    ? [
+        formatFileSize(fileData.metadata.size),
+        fileData.content !== undefined
+          ? t("fileViewerLines" as never, {
+              count: fileData.content.split("\n").length,
+            })
+          : null,
+      ]
+        .filter((item): item is string => item !== null)
+        .join(" • ")
+    : undefined;
+
+  const sourceToggle = snapshot ? (
+    <div className="markdown-view-toggle file-viewer-source-toggle">
+      <button
+        type="button"
+        className={`toggle-btn ${source === "current" ? "active" : ""}`}
+        onClick={() => setSource("current")}
+      >
+        {t("fileViewerCurrentFile" as never)}
+      </button>
+      <button
+        type="button"
+        className={`toggle-btn ${source === "snapshot" ? "active" : ""}`}
+        onClick={() => setSource("snapshot")}
+      >
+        {t("fileViewerToolSnapshot" as never)}
+      </button>
+    </div>
+  ) : null;
+
+  const renderCurrent = () => {
+    if (loading) {
+      return (
         <div className="file-viewer-loading">
           {t("fileViewerLoading" as never, { name: fileName })}
         </div>
-      </div>
-    );
-  }
-
-  // Render error state
-  if (error || !fileData) {
-    return (
-      <div className="file-viewer">
+      );
+    }
+    if (error || !fileData) {
+      return (
         <div className="file-viewer-error">
           <div className="file-viewer-error-content">
             <div>{error || t("fileViewerNotFound" as never)}</div>
@@ -506,227 +787,88 @@ export const FileViewer = memo(function FileViewer({
                 <code>{errorFilePath}</code>
               </div>
             )}
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  const { metadata, content } = fileData;
-  const displayPath = metadata.absolutePath ?? filePath;
-
-  // Render content based on file type
-  const renderContent = () => {
-    // Image files
-    if (previewKind === "image") {
-      return (
-        <div className="file-viewer-image">
-          <img src={rawUrl} alt={fileName} />
-        </div>
-      );
-    }
-
-    // PDF files (native browser rendering, zero dependencies)
-    if (previewKind === "pdf") {
-      return (
-        <div className="file-viewer-pdf">
-          <iframe src={rawUrl} title={fileName} />
-        </div>
-      );
-    }
-
-    // DOCX files (rendered from bytes via docx-preview)
-    if (previewKind === "docx") {
-      if (previewError === "too-large")
-        return <LargeFileNotice onDownload={handleDownload} />;
-      if (previewError)
-        return <PreviewErrorNotice onDownload={handleDownload} />;
-      return (
-        <div className="file-viewer-docx">
-          <div ref={docxRef} className="docx-body" />
-          {previewLoading && (
-            <div className="file-viewer-loading-inline">
-              {t("fileViewerParsing" as never)}
-            </div>
-          )}
-        </div>
-      );
-    }
-
-    // Spreadsheet (xlsx/xls) and CSV/TSV files
-    if (previewKind === "spreadsheet" || previewKind === "csv") {
-      if (previewError === "too-large")
-        return <LargeFileNotice onDownload={handleDownload} />;
-      if (previewError)
-        return <PreviewErrorNotice onDownload={handleDownload} />;
-      if (previewLoading || !parsed) {
-        return (
-          <div className="file-viewer-loading-inline">
-            {t("fileViewerParsing" as never)}
-          </div>
-        );
-      }
-      return <TablePreview data={parsed} />;
-    }
-
-    // Text files
-    if (content !== undefined) {
-      const isMarkdown = isMarkdownFile(filePath);
-      const hasMarkdownPreview = isMarkdown && !!fileData.renderedMarkdownHtml;
-
-      // Toggle button for markdown files
-      const toggleButton = hasMarkdownPreview && (
-        <div className="markdown-view-toggle">
-          <button
-            type="button"
-            className={`toggle-btn ${!showPreview ? "active" : ""}`}
-            onClick={() => setShowPreview(false)}
-          >
-            {t("fileViewerSource" as never)}
-          </button>
-          <button
-            type="button"
-            className={`toggle-btn ${showPreview ? "active" : ""}`}
-            onClick={() => setShowPreview(true)}
-          >
-            {t("fileViewerPreview" as never)}
-          </button>
-        </div>
-      );
-
-      // Show rendered markdown preview
-      if (showPreview && fileData.renderedMarkdownHtml) {
-        const toc = extractHeadings(fileData.renderedMarkdownHtml);
-        return (
-          <>
-            {toggleButton}
-            {toc.length > 1 && (
-              <details className="markdown-toc" open>
-                <summary>{t("fileViewerToc" as never)}</summary>
-                <ul>
-                  {toc.map((h) => (
-                    <li
-                      key={h.id}
-                      className={`markdown-toc-item markdown-toc-level-${h.level}`}
-                    >
-                      <button
-                        type="button"
-                        className="markdown-toc-link"
-                        onClick={() => scrollToMarkdownHeading(h.id)}
-                      >
-                        {h.text}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              </details>
+            {notFound && fileRef.relative && (
+              <RelativePathMiss
+                fileRef={fileRef}
+                relative={fileRef.relative}
+                onOpen={(next) =>
+                  onNavigate
+                    ? onNavigate(next)
+                    : window.open(filePageUrl(next), "_blank")
+                }
+              />
             )}
-            <div className="markdown-preview">
-              <div
-                ref={markdownRef}
-                className="markdown-rendered"
-                // biome-ignore lint/security/noDangerouslySetInnerHtml: server-rendered HTML
-                dangerouslySetInnerHTML={{
-                  __html: fileData.renderedMarkdownHtml,
-                }}
-              />
-            </div>
-          </>
-        );
-      }
-
-      // Server-rendered syntax highlighting (preferred)
-      if (fileData.highlightedHtml) {
-        return (
-          <>
-            {toggleButton}
-            <div
-              className="file-viewer-code file-viewer-code-highlighted"
-              data-language={fileData.highlightedLanguage ?? language}
-            >
-              <div
-                className="shiki-container"
-                // biome-ignore lint/security/noDangerouslySetInnerHtml: server-rendered HTML
-                dangerouslySetInnerHTML={{ __html: fileData.highlightedHtml }}
-              />
-              {fileData.highlightedTruncated && (
-                <div className="file-viewer-truncated">
-                  {t("fileViewerHighlightTruncated" as never)}
-                </div>
-              )}
-            </div>
-          </>
-        );
-      }
-
-      // Fallback: plain code (no syntax highlighting available)
-      const lines = content.split("\n");
-      const highlightStart = lineNumber ?? 0;
-      const highlightEnd = lineEnd ?? highlightStart;
-
-      return (
-        <>
-          {toggleButton}
-          <div className="file-viewer-code" data-language={language}>
-            <div className="code-highlighter-plain">
-              <div className="code-line-numbers">
-                {lines.map((_, i) => (
-                  <div key={`ln-${i + 1}`}>{i + 1}</div>
-                ))}
-              </div>
-              <pre className="code-content">
-                <code>
-                  {lines.map((line, i) => {
-                    const num = i + 1;
-                    const isHighlighted =
-                      lineNumber &&
-                      num >= highlightStart &&
-                      num <= highlightEnd;
-                    return (
-                      <div
-                        key={`line-${i + 1}`}
-                        ref={
-                          lineNumber && num === highlightStart
-                            ? (el) => setHighlightedLineRef(el)
-                            : undefined
-                        }
-                        className={
-                          isHighlighted ? "highlighted-line" : undefined
-                        }
-                        style={
-                          isHighlighted
-                            ? {
-                                backgroundColor: "rgba(255, 255, 0, 0.15)",
-                                marginLeft: "-0.75rem",
-                                marginRight: "-0.75rem",
-                                paddingLeft: "0.75rem",
-                                paddingRight: "0.75rem",
-                              }
-                            : undefined
-                        }
-                      >
-                        {line || " "}
-                      </div>
-                    );
-                  })}
-                </code>
-              </pre>
-            </div>
           </div>
-        </>
+        </div>
       );
     }
 
-    // Binary files or unsupported formats (e.g. legacy .doc) -> download only
+    const rawUrl = fileRawUrl({ path, projectId });
+    switch (fileData.kind) {
+      case "image":
+        return (
+          <div className="file-viewer-image">
+            <img src={rawUrl} alt={fileName} />
+          </div>
+        );
+      case "video":
+        return (
+          <div className="file-viewer-image">
+            {/* biome-ignore lint/a11y/useMediaCaption: local files have no captions */}
+            <video className="file-viewer-media" controls src={rawUrl} />
+          </div>
+        );
+      case "audio":
+        return (
+          <div className="file-viewer-image">
+            {/* biome-ignore lint/a11y/useMediaCaption: local files have no captions */}
+            <audio className="file-viewer-audio" controls src={rawUrl} />
+          </div>
+        );
+      case "pdf":
+        return (
+          <iframe className="file-viewer-pdf" src={rawUrl} title={fileName} />
+        );
+    }
+
+    if (fileData.office) {
+      return <OfficeView document={fileData.office} />;
+    }
+
+    if (fileData.content !== undefined) {
+      return (
+        <TextView
+          content={fileData.content}
+          startLine={1}
+          highlightedHtml={fileData.highlightedHtml}
+          highlightedLanguage={fileData.highlightedLanguage}
+          highlightedTruncated={fileData.highlightedTruncated}
+          renderedMarkdownHtml={fileData.renderedMarkdownHtml}
+          lineNumber={fileRef.lineNumber ?? fileData.lineNumber}
+          lineEnd={fileRef.lineEnd}
+          onLinkClick={handleLinkClick}
+          linkContext={linkContext}
+          tableDelimiter={delimiterForPath(path)}
+        />
+      );
+    }
+
     return (
       <div className="file-viewer-binary">
-        <p>{t("fileViewerBinary" as never)}</p>
         <p>
-          <strong>{t("fileViewerType" as never)}</strong> {metadata.mimeType}
+          {fileData.officeError
+            ? t("fileViewerOfficeFailed" as never, {
+                reason: fileData.officeError,
+              })
+            : t("fileViewerBinary" as never)}
+        </p>
+        <p>
+          <strong>{t("fileViewerType" as never)}</strong>{" "}
+          {fileData.metadata.mimeType}
         </p>
         <p>
           <strong>{t("fileViewerSize" as never)}</strong>{" "}
-          {formatFileSize(metadata.size)}
+          {formatFileSize(fileData.metadata.size)}
         </p>
         <button
           type="button"
@@ -739,36 +881,36 @@ export const FileViewer = memo(function FileViewer({
     );
   };
 
-  // Header with file info and actions
   const header = (
     <div className="file-viewer-header">
-      <div className="file-viewer-info">
-        <span className="file-viewer-path" title={displayPath}>
-          {displayPath}
-        </span>
-        <span className="file-viewer-meta">
-          {formatFileSize(metadata.size)}
-          {metadata.isText &&
-            content &&
-            ` \u2022 ${t("fileViewerLines" as never, {
-              count: content.split("\n").length,
-            })}`}
-        </span>
-      </div>
+      <FileViewerHeaderInfo
+        displayPath={displayPath}
+        compactPath={compactPath}
+        meta={showingSnapshot ? undefined : fileMeta}
+      />
       <div className="file-viewer-actions">
-        {content && (
-          <button
-            type="button"
-            className={`file-viewer-action ${copied ? "copied" : ""}`}
-            onClick={handleCopy}
-            title={
-              copied
-                ? t("fileViewerCopied" as never)
-                : t("fileViewerCopyContent" as never)
-            }
-          >
-            {copied ? <CheckIcon /> : <CopyIcon />}
-          </button>
+        <FileViewerCopyAction
+          value={fileName}
+          label={t("fileViewerCopyTitle" as never)}
+          copiedLabel={t("fileViewerTitleCopied" as never)}
+          failedLabel={t("fileViewerTitleCopyFailed" as never)}
+          kind="title"
+        />
+        <FileViewerCopyAction
+          value={displayPath}
+          label={t("fileViewerCopyPath" as never)}
+          copiedLabel={t("fileViewerPathCopied" as never)}
+          failedLabel={t("fileViewerPathCopyFailed" as never)}
+          kind="path"
+        />
+        {textContent !== undefined && (
+          <FileViewerCopyAction
+            value={textContent}
+            label={t("fileViewerCopyFullText" as never)}
+            copiedLabel={t("fileViewerFullTextCopied" as never)}
+            failedLabel={t("fileViewerFullTextCopyFailed" as never)}
+            kind="content"
+          />
         )}
         {!standalone && (
           <button
@@ -776,18 +918,22 @@ export const FileViewer = memo(function FileViewer({
             className="file-viewer-action"
             onClick={handleOpenInNewTab}
             title={t("fileViewerOpenNewTab" as never)}
+            aria-label={t("fileViewerOpenNewTab" as never)}
           >
             <ExternalLinkIcon />
           </button>
         )}
-        <button
-          type="button"
-          className="file-viewer-action"
-          onClick={handleDownload}
-          title={t("fileViewerDownload" as never)}
-        >
-          <DownloadIcon />
-        </button>
+        {fileData && (
+          <button
+            type="button"
+            className="file-viewer-action"
+            onClick={handleDownload}
+            title={t("fileViewerDownload" as never)}
+            aria-label={t("fileViewerDownload" as never)}
+          >
+            <DownloadIcon />
+          </button>
+        )}
         <button
           type="button"
           className="file-viewer-action"
@@ -800,16 +946,7 @@ export const FileViewer = memo(function FileViewer({
         >
           {fullscreen ? <ExitFullscreenIcon /> : <FullscreenIcon />}
         </button>
-        {onClose && (
-          <button
-            type="button"
-            className="file-viewer-action file-viewer-close"
-            onClick={onClose}
-            title={t("modalClose")}
-          >
-            <CloseIcon />
-          </button>
-        )}
+        {onClose && <CloseAction onClose={onClose} label={t("modalClose")} />}
       </div>
     </div>
   );
@@ -825,97 +962,70 @@ export const FileViewer = memo(function FileViewer({
   return (
     <div className={viewerClass}>
       {header}
-      <div className="file-viewer-body">{renderContent()}</div>
+      <div className="file-viewer-body">
+        {sourceToggle}
+        {showingSnapshot && error && (
+          <div className="file-content-range-notice">
+            {t("fileViewerSnapshotFallback" as never)}
+          </div>
+        )}
+        {showingSnapshot ? (
+          <SnapshotView
+            snapshot={snapshot}
+            fileRef={fileRef}
+            alt={fileName}
+            onLinkClick={handleLinkClick}
+            linkContext={linkContext}
+          />
+        ) : (
+          renderCurrent()
+        )}
+      </div>
     </div>
   );
 });
 
-/** Shown when a previewable file exceeds the in-browser size limit. */
-function LargeFileNotice({ onDownload }: { onDownload: () => void }) {
-  const { t } = useI18n();
-  return (
-    <div className="file-viewer-binary">
-      <p>{t("fileViewerTooLarge" as never)}</p>
-      <button
-        type="button"
-        className="file-viewer-download-btn"
-        onClick={onDownload}
-      >
-        {t("fileViewerDownloadFile" as never)}
-      </button>
-    </div>
-  );
-}
-
-/** Shown when parsing a previewable file fails. */
-function PreviewErrorNotice({ onDownload }: { onDownload: () => void }) {
-  const { t } = useI18n();
-  return (
-    <div className="file-viewer-binary">
-      <p>{t("fileViewerPreviewFailed" as never)}</p>
-      <button
-        type="button"
-        className="file-viewer-download-btn"
-        onClick={onDownload}
-      >
-        {t("fileViewerDownloadFile" as never)}
-      </button>
-    </div>
-  );
-}
-
-/** Renders parsed tabular data (CSV / XLSX) as a scrollable, escaped table. */
-function TablePreview({ data }: { data: ParsedPreview }) {
-  const { t } = useI18n();
-  const [active, setActive] = useState(0);
-  const sheet = data.sheets[active] ?? data.sheets[0];
-  if (!sheet) return null;
-  const maxCols = sheet.rows.reduce((m, r) => Math.max(m, r.length), 0);
-
-  return (
-    <div className="file-viewer-table-wrap">
-      {data.sheets.length > 1 && (
-        <div className="sheet-tabs">
-          {data.sheets.map((s, i) => (
-            <button
-              key={s.name}
-              type="button"
-              className={`sheet-tab ${i === active ? "active" : ""}`}
-              onClick={() => setActive(i)}
-            >
-              {s.name}
-            </button>
-          ))}
-        </div>
-      )}
-      <div className="table-scroll">
-        <table className="preview-table">
-          <tbody>
-            {sheet.rows.map((row, ri) => (
-              // biome-ignore lint/suspicious/noArrayIndexKey: positional rows in a read-only table preview
-              <tr key={ri}>
-                {Array.from({ length: maxCols }).map((_, ci) => (
-                  // biome-ignore lint/suspicious/noArrayIndexKey: positional cells in a read-only table preview
-                  <td key={ci}>{row[ci] ?? ""}</td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      {sheet.truncated && (
-        <div className="table-truncated-note">
-          {t("fileViewerTruncatedRows" as never, {
-            shown: sheet.rows.length,
-            total: sheet.totalRows,
-          })}
-        </div>
-      )}
-    </div>
-  );
-}
-
 // Icons
+function CopyTitleIcon() {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="5" y="5" width="9" height="9" rx="1.5" />
+      <path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2H3.5A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5" />
+      <path d="M7.25 8h4.5M9.5 8v3.75" />
+    </svg>
+  );
+}
+
+function CopyPathIcon() {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="5" y="5" width="9" height="9" rx="1.5" />
+      <path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2H3.5A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5" />
+      <path d="M11.25 7.75 8.25 12.25" />
+    </svg>
+  );
+}
+
 function CopyIcon() {
   return (
     <svg
@@ -949,6 +1059,23 @@ function CheckIcon() {
       aria-hidden="true"
     >
       <path d="M3 8.5L6.5 12L13 4" />
+    </svg>
+  );
+}
+
+function CopyFailedIcon() {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      aria-hidden="true"
+    >
+      <path d="M4 4l8 8M12 4l-8 8" />
     </svg>
   );
 }

@@ -1,7 +1,8 @@
-import type { GitFileChange } from "@yep-anywhere/shared";
+import { type GitFileChange, isMarkdownFilePath } from "@yep-anywhere/shared";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api } from "../api/client";
+import { MarkdownHtmlBlock } from "../components/MarkdownHtmlBlock";
 import { PageHeader } from "../components/PageHeader";
 import { ProjectSelector } from "../components/ProjectSelector";
 import { CardListSkeleton } from "../components/Skeleton";
@@ -30,8 +31,7 @@ export function GitStatusPage() {
   const { t } = useI18n();
   const [searchParams, setSearchParams] = useSearchParams();
   const projectId = searchParams.get("projectId");
-  const { openSidebar, isWideScreen, toggleSidebar, isSidebarCollapsed } =
-    useNavigationLayout();
+  const { openSidebar, isWideScreen } = useNavigationLayout();
 
   const { projects, loading: projectsLoading } = useProjects();
   const effectiveProjectId = projectId || projects[0]?.id;
@@ -70,9 +70,7 @@ export function GitStatusPage() {
             ) : undefined
           }
           onOpenSidebar={openSidebar}
-          onToggleSidebar={toggleSidebar}
           isWideScreen={isWideScreen}
-          isSidebarCollapsed={isSidebarCollapsed}
         />
 
         <main className="page-scroll-container">
@@ -351,7 +349,7 @@ function GitDiffModalContent({
   const [showMarkdownPreview, setShowMarkdownPreview] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
 
-  const isMarkdown = /\.(md|markdown)$/i.test(file.path);
+  const isMarkdown = isMarkdownFilePath(file.path);
   const hasMarkdownPreview =
     isMarkdown &&
     !!(fullContextResult?.markdownHtml || diffResult.markdownHtml);
@@ -444,10 +442,9 @@ function GitDiffModalContent({
 
       {showMarkdownPreview && markdownHtml ? (
         <div className="markdown-preview">
-          <div
+          <MarkdownHtmlBlock
             className="markdown-rendered"
-            // biome-ignore lint/security/noDangerouslySetInnerHtml: server-rendered HTML
-            dangerouslySetInnerHTML={{ __html: markdownHtml }}
+            html={markdownHtml}
           />
         </div>
       ) : displayResult.diffHtml ? (

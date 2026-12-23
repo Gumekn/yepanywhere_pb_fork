@@ -15,6 +15,8 @@ import type {
   WsUploadState,
 } from "./ws-handlers.js";
 
+const MAX_INFLATED_JSON_FRAME_BYTES = 32 * 1024 * 1024;
+
 interface DecodeFrameDeps {
   uploads: Map<string, WsUploadState>;
   send: SendFn;
@@ -84,7 +86,11 @@ export async function decodeFrameToParsedMessage(
       if (format === BinaryFormat.COMPRESSED_JSON) {
         connState.useCompressedJsonFrames = true;
         const compressedPayload = decodeCompressedJsonFrame(bytes);
-        const json = gunzipSync(compressedPayload).toString("utf-8");
+        // Bounded so a small hostile frame cannot inflate into a long
+        // synchronous decompression or an out-of-memory crash.
+        const json = gunzipSync(compressedPayload, {
+          maxOutputLength: MAX_INFLATED_JSON_FRAME_BYTES,
+        }).toString("utf-8");
         return JSON.parse(json);
       }
 
@@ -140,7 +146,6 @@ interface MessageRouteHandlers {
     msg: RemoteClientMessage & { type: "upload_end" },
   ) => Promise<void>;
   onPing: (msg: RemoteClientMessage & { type: "ping" }) => Promise<void> | void;
-  onDeviceMessage?: (msg: RemoteClientMessage) => Promise<void> | void;
   onTerminalMessage?: (msg: RemoteClientMessage) => Promise<void> | void;
 }
 
@@ -154,11 +159,6 @@ function getMessageId(msg: RemoteClientMessage): string | undefined {
     case "upload_chunk":
     case "upload_end":
       return msg.uploadId;
-    case "device_stream_start":
-    case "device_stream_stop":
-    case "device_webrtc_answer":
-    case "device_ice_candidate":
-      return (msg as { sessionId?: string }).sessionId;
     case "terminal_open":
     case "terminal_input":
     case "terminal_resize":
@@ -199,16 +199,6 @@ export async function routeClientMessageSafely(
         break;
       case "ping":
         await handlers.onPing(msg);
-        break;
-      case "device_stream_start":
-      case "device_stream_stop":
-      case "device_webrtc_answer":
-      case "device_ice_candidate":
-        if (handlers.onDeviceMessage) {
-          await handlers.onDeviceMessage(msg);
-        } else {
-          console.warn("[WS] Device message received but no handler");
-        }
         break;
       case "terminal_open":
       case "terminal_input":

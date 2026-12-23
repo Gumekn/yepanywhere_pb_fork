@@ -1,23 +1,38 @@
-import type {
-  EnrichedRecentEntry,
-  ProviderName,
-  UrlProjectId,
+import {
+  type EnrichedRecentEntry,
+  type ProviderName,
+  type UrlProjectId,
+  getSessionDisplayTitle,
 } from "@yep-anywhere/shared";
 import { Hono } from "hono";
 import type { ISessionIndexService } from "../indexes/types.js";
+import type { SessionMetadataService } from "../metadata/index.js";
+import type { NotificationService } from "../notifications/index.js";
+import type { AgySessionScanner } from "../projects/agy-scanner.js";
 import type { CodexSessionScanner } from "../projects/codex-scanner.js";
+import type { CursorSessionScanner } from "../projects/cursor-scanner.js";
+import type { DshSessionScanner } from "../projects/dsh-scanner.js";
 import type { GeminiSessionScanner } from "../projects/gemini-scanner.js";
+import type { McodeSessionScanner } from "../projects/mcode-scanner.js";
 import { decodeProjectId, getProjectName } from "../projects/paths.js";
+import type { PiSessionScanner } from "../projects/pi-scanner.js";
 import type { ProjectScanner } from "../projects/scanner.js";
 import type { RecentsService } from "../recents/index.js";
+import type { AgySessionReader } from "../sessions/agy-reader.js";
 import type { CodexSessionReader } from "../sessions/codex-reader.js";
+import type { CursorSessionReader } from "../sessions/cursor-reader.js";
+import type { DshSessionReader } from "../sessions/dsh-reader.js";
 import type { GeminiSessionReader } from "../sessions/gemini-reader.js";
+import type { McodeSessionReader } from "../sessions/mcode-reader.js";
+import type { PiSessionReader } from "../sessions/pi-reader.js";
 import { findSessionSummaryAcrossProviders } from "../sessions/provider-resolution.js";
 import type { ISessionReader } from "../sessions/types.js";
 import type { Project } from "../supervisor/types.js";
 
 export interface RecentsDeps {
   recentsService: RecentsService;
+  notificationService?: NotificationService;
+  sessionMetadataService?: SessionMetadataService;
   scanner: ProjectScanner;
   readerFactory: (project: Project) => ISessionReader;
   sessionIndexService?: ISessionIndexService;
@@ -27,6 +42,18 @@ export interface RecentsDeps {
   geminiScanner?: GeminiSessionScanner;
   geminiSessionsDir?: string;
   geminiReaderFactory?: (projectPath: string) => GeminiSessionReader;
+  piScanner?: PiSessionScanner;
+  piSessionsDir?: string;
+  piReaderFactory?: (projectPath: string) => PiSessionReader;
+  cursorScanner?: CursorSessionScanner;
+  mcodeScanner?: McodeSessionScanner;
+  agyScanner?: AgySessionScanner;
+  dshScanner?: DshSessionScanner;
+  mcodeReaderFactory?: (projectPath: string) => McodeSessionReader;
+  agyReaderFactory?: (projectPath: string) => AgySessionReader;
+  dshReaderFactory?: (projectPath: string) => DshSessionReader;
+  cursorSessionsDir?: string;
+  cursorReaderFactory?: (projectPath: string) => CursorSessionReader;
 }
 
 export function createRecentsRoutes(deps: RecentsDeps): Hono {
@@ -67,25 +94,44 @@ export function createRecentsRoutes(deps: RecentsDeps): Hono {
         projectId,
         {
           readerFactory: deps.readerFactory,
+          sessionMetadataService: deps.sessionMetadataService,
           sessionIndexService: deps.sessionIndexService,
           codexSessionsDir: deps.codexSessionsDir,
           codexReaderFactory: deps.codexReaderFactory,
           geminiSessionsDir: deps.geminiSessionsDir,
           geminiReaderFactory: deps.geminiReaderFactory,
           geminiHashToCwd: deps.geminiScanner?.getHashToCwd(),
+          piSessionsDir: deps.piSessionsDir,
+          piReaderFactory: deps.piReaderFactory,
+          mcodeReaderFactory: deps.mcodeReaderFactory,
+          agyReaderFactory: deps.agyReaderFactory,
+          dshReaderFactory: deps.dshReaderFactory,
+          cursorSessionsDir: deps.cursorSessionsDir,
+          cursorReaderFactory: deps.cursorReaderFactory,
         },
       );
       if (!resolved) {
         continue;
       }
 
+      const metadata = deps.sessionMetadataService?.getMetadata(
+        entry.sessionId,
+      );
+
       enriched.push({
         sessionId: entry.sessionId,
         projectId: entry.projectId,
         visitedAt: entry.visitedAt,
-        title: resolved.summary.title,
+        title: getSessionDisplayTitle({
+          customTitle: metadata?.customTitle ?? resolved.summary.customTitle,
+          aiTitle: metadata?.aiTitle ?? resolved.summary.aiTitle,
+          title: resolved.summary.title,
+        }),
         projectName,
         provider: resolved.summary.provider as ProviderName,
+        cumulativeUsage: resolved.summary.cumulativeUsage,
+        compactCount: resolved.summary.compactCount,
+        compactEvents: resolved.summary.compactEvents,
       });
     }
 
@@ -112,7 +158,12 @@ export function createRecentsRoutes(deps: RecentsDeps): Hono {
       return c.json({ error: "sessionId and projectId are required" }, 400);
     }
 
-    await deps.recentsService.recordVisit(body.sessionId, body.projectId);
+    // A page may still be open under a provider's temporary ID.
+    const sessionId =
+      deps.sessionMetadataService?.getCanonicalSessionId(body.sessionId) ??
+      body.sessionId;
+    await deps.recentsService.recordVisit(sessionId, body.projectId);
+    await deps.notificationService?.markSeen(sessionId);
     return c.json({ recorded: true });
   });
 

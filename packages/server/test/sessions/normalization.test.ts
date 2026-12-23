@@ -2,12 +2,39 @@ import type {
   ClaudeSessionContent,
   ClaudeSessionEntry,
   CodexSessionContent,
+  PiSessionContent,
   UnifiedSession,
   UrlProjectId,
 } from "@yep-anywhere/shared";
 import { describe, expect, it } from "vitest";
-import { normalizeSession } from "../../src/sessions/normalization.js";
+import {
+  convertPiSession,
+  normalizeSession,
+} from "../../src/sessions/normalization.js";
 import type { LoadedSession } from "../../src/sessions/types.js";
+
+/** Minimal Pi session holding one user prompt (used by branch tests). */
+function piUserSession(
+  sessionId: string,
+  messageId: string,
+  timestamp: string,
+  text: string,
+): PiSessionContent {
+  const entries: PiSessionContent["entries"] = [
+    {
+      type: "message",
+      id: messageId,
+      parentId: null,
+      timestamp,
+      message: { role: "user", content: [{ type: "text", text }] },
+    },
+  ];
+  return {
+    header: { type: "session", id: sessionId, timestamp, cwd: "/tmp/project" },
+    entries,
+    activeEntries: entries,
+  };
+}
 
 describe("normalizeSession", () => {
   it("includes sibling tool_results for parallel Tasks with same parentUuid", () => {
@@ -112,6 +139,456 @@ describe("normalizeSession", () => {
     expect(toolResultIds).toContain("task-1");
     expect(toolResultIds).toContain("task-2");
     expect(toolResultIds).toContain("task-3");
+  });
+
+  it("defers Pi media and thinking while deriving summary data in one pass", () => {
+    const piSession: PiSessionContent = {
+      header: {
+        type: "session",
+        id: "session-pi-deferred",
+        timestamp: "2026-08-18T00:00:00.000Z",
+        cwd: "/tmp/project",
+      },
+      entries: [
+        {
+          type: "message",
+          id: "user-1",
+          parentId: null,
+          timestamp: "2026-08-18T00:00:01.000Z",
+          message: {
+            role: "user",
+            content: [
+              { type: "text", text: "Review this" },
+              {
+                type: "image",
+                mimeType: "image/png",
+                data: "a".repeat(256),
+              },
+            ],
+          },
+        },
+        {
+          type: "message",
+          id: "assistant-1",
+          parentId: "user-1",
+          timestamp: "2026-08-18T00:00:02.000Z",
+          message: {
+            role: "assistant",
+            content: [
+              { type: "thinking", thinking: "private reasoning" },
+              { type: "text", text: "Done" },
+              {
+                type: "image",
+                mimeType: "image/jpeg",
+                data: "b".repeat(256),
+              },
+            ],
+          },
+        },
+      ],
+      activeEntries: [],
+    };
+    piSession.activeEntries = piSession.entries;
+
+    const conversion = convertPiSession(piSession, {
+      deferMedia: true,
+      deferThinking: true,
+    });
+    expect(conversion.derived.messageCount).toBe(2);
+    expect(conversion.messages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          uuid: "user-1",
+          message: expect.objectContaining({
+            content: [
+              { type: "text", text: "Review this" },
+              { type: "input_image", mime_type: "image/png", deferred: true },
+            ],
+          }),
+        }),
+        expect.objectContaining({
+          uuid: "assistant-1",
+          message: expect.objectContaining({
+            content: [
+              { type: "thinking", thinking: "private reasoning" },
+              { type: "text", text: "Done" },
+              { type: "image", mime_type: "image/jpeg", deferred: true },
+            ],
+          }),
+        }),
+      ]),
+    );
+
+    const normalized = normalizeSession(
+      {
+        summary: {
+          id: "session-pi-deferred",
+          projectId: "test-project" as UrlProjectId,
+          title: "Pi images",
+          fullTitle: "Pi images",
+          createdAt: piSession.header.timestamp,
+          updatedAt: "2026-08-18T00:00:02.000Z",
+          messageCount: 2,
+          status: { state: "idle" },
+          provider: "pi",
+        },
+        data: { provider: "pi", session: piSession },
+      },
+      { deferMedia: true, deferThinking: true },
+    );
+    expect(JSON.stringify(normalized)).not.toContain("base64");
+  });
+
+  it("closes Pi tool calls abandoned by a broken assistant stream", () => {
+    const piSession: PiSessionContent = {
+      header: {
+        type: "session",
+        id: "session-pi-abandoned",
+        timestamp: "2026-09-16T05:21:51.000Z",
+        cwd: "/tmp/project",
+      },
+      entries: [
+        {
+          type: "message",
+          id: "user-1",
+          parentId: null,
+          timestamp: "2026-09-16T05:21:51.000Z",
+          message: { role: "user", content: "edit the changelog" },
+        },
+        {
+          // Stream died before `message_stop`: the tool call is persisted with
+          // empty arguments and never receives a result.
+          type: "message",
+          id: "assistant-broken",
+          parentId: "user-1",
+          timestamp: "2026-09-16T05:40:07.000Z",
+          message: {
+            role: "assistant",
+            stopReason: "error",
+            errorMessage: "Anthropic stream ended before message_stop",
+            content: [
+              {
+                type: "toolCall",
+                id: "call-dead",
+                name: "edit",
+                arguments: {},
+              },
+            ],
+          },
+        },
+        {
+          type: "message",
+          id: "assistant-retry",
+          parentId: "assistant-broken",
+          timestamp: "2026-09-16T05:40:45.000Z",
+          message: {
+            role: "assistant",
+            stopReason: "toolUse",
+            content: [
+              {
+                type: "toolCall",
+                id: "call-live",
+                name: "edit",
+                arguments: { path: "/tmp/project/a.md", edits: [] },
+              },
+            ],
+          },
+        },
+        {
+          type: "message",
+          id: "result-live",
+          parentId: "assistant-retry",
+          timestamp: "2026-09-16T05:40:45.100Z",
+          message: {
+            role: "toolResult",
+            toolCallId: "call-live",
+            toolName: "edit",
+            isError: false,
+            content: [{ type: "text", text: "Successfully replaced" }],
+          },
+        },
+      ],
+      activeEntries: [],
+    };
+    piSession.activeEntries = piSession.entries;
+
+    const { messages } = convertPiSession(piSession);
+    const results = messages.filter(
+      (message) => typeof message.tool_use_id === "string",
+    );
+    expect(results.map((message) => message.tool_use_id)).toEqual([
+      "call-dead",
+      "call-live",
+    ]);
+    const abandoned = results[0];
+    expect(abandoned?.uuid).toBe("assistant-broken:abandoned-tool:call-dead");
+    expect(abandoned?.message).toMatchObject({
+      content: [{ type: "tool_result", is_error: true }],
+    });
+    // The synthetic result must sit right after the assistant message that
+    // asked for the call, so the display timeline keeps its order.
+    expect(messages.findIndex((m) => m.uuid === abandoned?.uuid)).toBe(
+      messages.findIndex((m) => m.uuid === "assistant-broken") + 1,
+    );
+  });
+
+  it("never synthesizes a Pi tool result that the log already carries", () => {
+    const piSession: PiSessionContent = {
+      header: {
+        type: "session",
+        id: "session-pi-aborted",
+        timestamp: "2026-09-16T05:21:51.000Z",
+        cwd: "/tmp/project",
+      },
+      entries: [
+        {
+          type: "message",
+          id: "assistant-aborted",
+          parentId: null,
+          timestamp: "2026-09-16T05:41:00.000Z",
+          message: {
+            role: "assistant",
+            stopReason: "aborted",
+            content: [
+              { type: "toolCall", id: "call-1", name: "bash", arguments: {} },
+            ],
+          },
+        },
+        {
+          type: "message",
+          id: "result-1",
+          parentId: "assistant-aborted",
+          timestamp: "2026-09-16T05:41:02.000Z",
+          message: {
+            role: "toolResult",
+            toolCallId: "call-1",
+            toolName: "bash",
+            isError: true,
+            content: [{ type: "text", text: "aborted by user" }],
+          },
+        },
+      ],
+      activeEntries: [],
+    };
+    piSession.activeEntries = piSession.entries;
+
+    const { messages } = convertPiSession(piSession);
+    expect(
+      messages.filter((message) => message.tool_use_id === "call-1"),
+    ).toHaveLength(1);
+  });
+
+  it("annotates Pi user prompts with cross-session branch alternatives", () => {
+    const createdAtMs = Date.UTC(2026, 7, 12, 12, 0, 0);
+    const createdAtIso = new Date(createdAtMs).toISOString();
+    const mockSession: LoadedSession = {
+      summary: {
+        id: "ses_parent",
+        projectId: "test-project" as UrlProjectId,
+        title: "Pi branch",
+        fullTitle: "Pi branch",
+        createdAt: createdAtIso,
+        updatedAt: createdAtIso,
+        messageCount: 2,
+        status: { state: "idle" },
+        provider: "pi",
+      },
+      branchState: {
+        sessionId: "ses_parent",
+        provider: "pi",
+        activeBranchId: "u2_edit",
+        selectedBranchId: "u2_edit",
+        branches: [
+          {
+            id: "u2",
+            sessionId: "ses_parent",
+            parentId: "u1",
+            prompt: "original",
+            title: "original",
+            depth: 2,
+            index: 1,
+            siblingIndex: 1,
+            siblingCount: 2,
+            isActive: false,
+            createdAt: createdAtIso,
+            provider: "pi",
+          },
+          {
+            id: "u2_edit",
+            sessionId: "ses_child",
+            parentId: "u1",
+            prompt: "edited",
+            title: "edited",
+            depth: 2,
+            index: 2,
+            siblingIndex: 2,
+            siblingCount: 2,
+            isActive: true,
+            createdAt: new Date(createdAtMs + 400).toISOString(),
+            provider: "pi",
+          },
+        ],
+      },
+      data: {
+        provider: "pi",
+        session: piUserSession("ses_parent", "u2", createdAtIso, "original"),
+      },
+    };
+
+    const normalized = normalizeSession(mockSession);
+    expect(normalized.branchState).toBe(mockSession.branchState);
+    expect(normalized.messages[0]).toMatchObject({
+      uuid: "u2",
+      timestamp: createdAtIso,
+      branch: {
+        sessionId: "ses_parent",
+        branchId: "u2",
+        siblingCount: 2,
+        alternatives: [
+          expect.objectContaining({ id: "u2", sessionId: "ses_parent" }),
+          expect.objectContaining({ id: "u2_edit", sessionId: "ses_child" }),
+        ],
+      },
+    });
+  });
+
+  it("resolves a Pi copied prompt to the canonical option by timestamp and text", () => {
+    const createdAtMs = Date.UTC(2026, 7, 12, 12, 0, 0);
+    const createdAtIso = new Date(createdAtMs).toISOString();
+    const mockSession: LoadedSession = {
+      summary: {
+        id: "ses_child",
+        projectId: "test-project" as UrlProjectId,
+        title: "Pi branch",
+        fullTitle: "Pi branch",
+        createdAt: createdAtIso,
+        updatedAt: createdAtIso,
+        messageCount: 1,
+        status: { state: "idle" },
+        provider: "pi",
+      },
+      branchState: {
+        sessionId: "ses_child",
+        provider: "pi",
+        activeBranchId: "u2_edit",
+        selectedBranchId: "u2_edit",
+        branches: [
+          {
+            id: "u2",
+            sessionId: "ses_parent",
+            parentId: "u1",
+            prompt: "original",
+            title: "original",
+            depth: 2,
+            index: 1,
+            siblingIndex: 1,
+            siblingCount: 2,
+            isActive: false,
+            createdAt: createdAtIso,
+            provider: "pi",
+          },
+          {
+            id: "u2_edit",
+            sessionId: "ses_child",
+            parentId: "u1",
+            prompt: "edited",
+            title: "edited",
+            depth: 2,
+            index: 2,
+            siblingIndex: 2,
+            siblingCount: 2,
+            isActive: true,
+            provider: "pi",
+          },
+        ],
+      },
+      data: {
+        provider: "pi",
+        session: piUserSession(
+          "ses_child",
+          "u2_copy",
+          createdAtIso,
+          "original",
+        ),
+      },
+    };
+
+    const normalized = normalizeSession(mockSession);
+    expect(normalized.messages[0]).toMatchObject({
+      uuid: "u2_copy",
+      branch: { sessionId: "ses_parent", branchId: "u2", siblingCount: 2 },
+    });
+  });
+
+  it("preserves same-session Claude branch annotation", () => {
+    const mockSession: LoadedSession = {
+      summary: {
+        id: "claude-session",
+        projectId: "test-project" as UrlProjectId,
+        title: "Claude branch",
+        fullTitle: "Claude branch",
+        createdAt: "2026-07-15T00:00:00.000Z",
+        updatedAt: "2026-07-15T00:00:01.000Z",
+        messageCount: 1,
+        status: { state: "idle" },
+        provider: "claude",
+      },
+      messagesAlreadyProjected: true,
+      branchState: {
+        sessionId: "claude-session",
+        provider: "claude",
+        activeBranchId: "u2-edit",
+        selectedBranchId: "u2-edit",
+        branches: [
+          {
+            id: "u2-original",
+            sessionId: "claude-session",
+            parentId: "a1",
+            prompt: "original",
+            title: "original",
+            depth: 2,
+            index: 1,
+            siblingIndex: 1,
+            siblingCount: 2,
+            isActive: false,
+            provider: "claude",
+          },
+          {
+            id: "u2-edit",
+            sessionId: "claude-session",
+            parentId: "a1",
+            prompt: "edited",
+            title: "edited",
+            depth: 2,
+            index: 2,
+            siblingIndex: 2,
+            siblingCount: 2,
+            isActive: true,
+            provider: "claude",
+          },
+        ],
+      },
+      data: {
+        provider: "claude",
+        session: {
+          messages: [
+            {
+              type: "user",
+              uuid: "u2-edit",
+              parentUuid: "a1",
+              message: { role: "user", content: "edited" },
+            },
+          ],
+        },
+      } as UnifiedSession,
+    };
+
+    const normalized = normalizeSession(mockSession);
+    expect(normalized.messages[0]?.branch).toMatchObject({
+      sessionId: "claude-session",
+      branchId: "u2-edit",
+      siblingCount: 2,
+    });
   });
 
   it("normalizes codex-oss sessions correctly", () => {

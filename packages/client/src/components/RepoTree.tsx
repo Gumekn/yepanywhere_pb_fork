@@ -1,94 +1,68 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import type React from "react";
-import type { ProjectBrowseEntry, ProjectBrowseResponse } from "../api/client";
-import { api } from "../api/client";
-import { useProjectFileWatch } from "../hooks/useProjectFileWatch";
+import { useEffect, useState } from "react";
+import {
+  type ProjectBrowseEntry,
+  type ProjectBrowseResponse,
+  api,
+} from "../api/client";
 import { useI18n } from "../i18n";
 import { FILE_ICONS_V2, FolderIconV2 } from "./FileTypeIcons";
 
-// ─── File type detection ───────────────────────────────────────────────
-
-function getFileExtension(name: string): string {
-  const dot = name.lastIndexOf(".");
-  return dot >= 0 ? name.slice(dot + 1).toLowerCase() : "";
-}
-
-/** Icon category derived from file name / extension. */
 function fileIconKey(entry: ProjectBrowseEntry): string {
-  if (entry.type === "dir") return "folder";
   const name = entry.name.toLowerCase();
-  // Special filenames (no extension or well-known names)
-  if (name === ".gitignore" || name === ".gitattributes") return "git";
-  if (name === ".ds_store" || name === "thumbs.db") return "system";
-  if (name === ".env" || name === ".env.local" || name === ".env.production")
-    return "env";
-  if (
-    name === "dockerfile" ||
-    name === "docker-compose.yml" ||
-    name === "docker-compose.yaml"
-  )
+  if ([".gitignore", ".gitattributes"].includes(name)) return "git";
+  if (name.startsWith(".env")) return "env";
+  if (name === "dockerfile" || name.startsWith("docker-compose."))
     return "docker";
   if (name === "makefile" || name === "cmakelists.txt") return "build";
-  if (name === "license" || name === "licence" || name.endsWith(".license"))
-    return "license";
-  if (name === "readme" || name === "changelog" || name === "contributing")
+  if (name.startsWith("readme") || name.startsWith("changelog"))
     return "markdown";
-  if (name === ".eslintrc" || name === ".eslintrc.js" || name === ".prettierrc")
-    return "config";
-  if (name === "tsconfig.json" || name === "jsconfig.json") return "tsconfig";
-  if (
-    name === "package.json" ||
-    name === "package-lock.json" ||
-    name === "yarn.lock" ||
-    name === "pnpm-lock.yaml"
-  )
-    return "package";
-
-  const ext = getFileExtension(name);
-  // Programming languages
-  if (["ts", "tsx", "js", "jsx", "mjs", "cjs"].includes(ext))
-    return "javascript";
-  if (["py", "pyw", "ipy"].includes(ext)) return "python";
-  if (["rs"].includes(ext)) return "rust";
-  if (["go"].includes(ext)) return "go";
-  if (["java", "jsp"].includes(ext)) return "java";
-  if (["kt", "kts"].includes(ext)) return "kotlin";
-  if (["c", "h", "cpp", "hpp", "cc", "cxx"].includes(ext)) return "cpp";
-  if (["cs", "csx"].includes(ext)) return "csharp";
-  if (["rb"].includes(ext)) return "ruby";
-  if (["php"].includes(ext)) return "php";
-  if (["swift"].includes(ext)) return "swift";
-  if (["scala", "sc"].includes(ext)) return "scala";
-  if (["lua"].includes(ext)) return "lua";
-  if (["r", "R"].includes(ext)) return "r";
-  if (["sh", "bash", "zsh", "fish", "ps1", "bat", "cmd"].includes(ext))
-    return "shell";
-  if (["html", "htm", "shtml"].includes(ext)) return "html";
-  if (["css", "scss", "sass", "less"].includes(ext)) return "css";
-  if (["vue"].includes(ext)) return "vue";
-  if (["svelte"].includes(ext)) return "svelte";
-  if (["jsx", "tsx"].includes(ext)) return ext; // already handled above but be explicit
-
-  // Data / markup
-  if (["json", "jsonc", "json5"].includes(ext)) return "json";
-  if (["yaml", "yml"].includes(ext)) return "yaml";
-  if (["xml", "xsd", "xsl", "svg"].includes(ext)) return ext;
-  if (["toml", "ini", "cfg", "conf", "properties"].includes(ext))
-    return "config";
-  if (["sql"].includes(ext)) return "sql";
-  if (["graphql", "gql"].includes(ext)) return "graphql";
-  if (["md", "mdx", "markdown", "rst", "adoc"].includes(ext)) return "markdown";
-  if (["txt", "text", "log"].includes(ext)) return "text";
-
-  // Documents
-  if (["pdf"].includes(ext)) return "pdf";
-  if (["doc", "docx", "rtf", "odt"].includes(ext)) return "word";
-  if (["xls", "xlsx", "ods", "csv", "tsv"].includes(ext)) return "excel";
-  if (["ppt", "pptx", "odp"].includes(ext)) return "powerpoint";
-
-  // Images
   if (
     [
+      "package.json",
+      "pnpm-lock.yaml",
+      "package-lock.json",
+      "yarn.lock",
+    ].includes(name)
+  )
+    return "package";
+  if (["tsconfig.json", "jsconfig.json"].includes(name)) return "tsconfig";
+
+  const extension = name.includes(".") ? (name.split(".").pop() ?? "") : "";
+  const FONT_EXT = "font";
+  const groups: Record<string, readonly string[]> = {
+    javascript: ["js", "mjs", "cjs"],
+    typescript: ["ts"],
+    jsx: ["jsx"],
+    tsx: ["tsx"],
+    python: ["py", "pyw", "ipy"],
+    rust: ["rs"],
+    go: ["go"],
+    java: ["java", "jsp"],
+    kotlin: ["kt", "kts"],
+    cpp: ["c", "h", "cpp", "hpp", "cc", "cxx"],
+    csharp: ["cs", "csx"],
+    ruby: ["rb"],
+    php: ["php"],
+    swift: ["swift"],
+    shell: ["sh", "bash", "zsh", "fish", "ps1", "bat", "cmd"],
+    html: ["html", "htm", "shtml"],
+    css: ["css", "scss", "sass", "less"],
+    vue: ["vue"],
+    svelte: ["svelte"],
+    json: ["json", "jsonc", "json5"],
+    yaml: ["yaml", "yml"],
+    xml: ["xml", "xsd", "xsl"],
+    svg: ["svg"],
+    config: ["toml", "ini", "cfg", "conf", "properties"],
+    sql: ["sql"],
+    graphql: ["graphql", "gql"],
+    markdown: ["md", "mdx", "markdown", "rst", "adoc"],
+    text: ["txt", "text", "log"],
+    pdf: ["pdf"],
+    word: ["doc", "docx", "rtf", "odt"],
+    excel: ["xls", "xlsx", "ods", "csv", "tsv"],
+    powerpoint: ["ppt", "pptx", "odp"],
+    image: [
       "png",
       "jpg",
       "jpeg",
@@ -102,16 +76,9 @@ function fileIconKey(entry: ProjectBrowseEntry): string {
       "psd",
       "heic",
       "heif",
-    ].includes(ext)
-  )
-    return "image";
-  if (["svg"].includes(ext)) return "svg";
-
-  // Archives / binary
-  if (["zip", "tar", "gz", "rar", "7z", "bz2", "xz", "tgz"].includes(ext))
-    return "archive";
-  if (
-    [
+    ],
+    archive: ["zip", "tar", "gz", "rar", "7z", "bz2", "xz", "tgz"],
+    binary: [
       "exe",
       "msi",
       "dll",
@@ -125,124 +92,32 @@ function fileIconKey(entry: ProjectBrowseEntry): string {
       "dmg",
       "deb",
       "rpm",
-    ].includes(ext)
-  )
-    return "binary";
-  if (["ttf", "otf", "woff", "woff2", "eot"].includes(ext)) return "font";
-  if (["mp3", "wav", "ogg", "flac", "m4a", "aac", "wma"].includes(ext))
-    return "audio";
-  if (["mp4", "webm", "mkv", "avi", "mov", "wmv", "flv", "m4v"].includes(ext))
-    return "video";
-
-  // Other common
-  if (["map", "lock"].includes(ext)) return "map";
-  if (["key", "pem", "crt", "cer", "pub"].includes(ext)) return "key";
-
-  return "default";
+    ],
+    [FONT_EXT]: ["ttf", "otf", "woff", "woff2", "eot"],
+    audio: ["mp3", "wav", "ogg", "flac", "m4a", "aac", "wma"],
+    video: ["mp4", "webm", "mkv", "avi", "mov", "wmv", "flv", "m4v"],
+    key: ["key", "pem", "crt", "cer", "pub"],
+  };
+  return (
+    Object.entries(groups).find(([, extensions]) =>
+      extensions.includes(extension),
+    )?.[0] ?? "default"
+  );
 }
 
-const FILE_ICONS = FILE_ICONS_V2;
-
-/** Returns the correct icon component for a given tree entry. */
-function getFileIcon(entry: ProjectBrowseEntry): React.JSX.Element {
-  const key = fileIconKey(entry);
-  const iconFn = FILE_ICONS[key];
-  if (iconFn) return iconFn();
-  return FILE_ICONS.default();
+function FileIcon({ entry }: { entry: ProjectBrowseEntry }) {
+  return (FILE_ICONS_V2[fileIconKey(entry)] ?? FILE_ICONS_V2.default)();
 }
 
-interface RepoTreeProps {
+export function RepoTree({
+  projectId,
+  onOpenFile,
+}: {
   projectId: string;
-  /** Open a file (relative path) — handled by the parent page. */
-  onOpenFile?: (filePath: string) => void;
-}
-
-interface DirState {
-  entries?: ProjectBrowseEntry[];
-  loading: boolean;
-  error?: string;
-}
-
-/**
- * RepoTree — a VS Code-style repository file tree.
- *
- * Folders expand inline (click to toggle) and their children are loaded
- * lazily on first expansion. Unlike the old drill-down explorer there is no
- * "enter folder / go back" navigation; the whole tree stays in one place.
- */
-export function RepoTree({ projectId, onOpenFile }: RepoTreeProps) {
+  onOpenFile: (path: string) => void;
+}) {
   const { t } = useI18n();
-  // Map of directory relative path -> loaded state. The root ("") is always
-  // present once loaded; expanded dirs get an entry here too.
-  const [dirs, setDirs] = useState<Record<string, DirState>>({});
-  const [expanded, setExpanded] = useState<Set<string>>(new Set());
-
-  const loadDir = useCallback(
-    (relativePath: string) => {
-      setDirs((prev) => ({ ...prev, [relativePath]: { loading: true } }));
-      api
-        .browseProjectFiles(projectId, relativePath)
-        .then((data: ProjectBrowseResponse) => {
-          setDirs((prev) => ({
-            ...prev,
-            [relativePath]: {
-              loading: false,
-              entries: sortEntries(data.entries),
-              error: data.error,
-            },
-          }));
-        })
-        .catch(() => {
-          setDirs((prev) => ({
-            ...prev,
-            [relativePath]: { loading: false, error: t("repoError" as never) },
-          }));
-        });
-    },
-    [projectId, t],
-  );
-
-  // Load the root on mount.
-  useEffect(() => {
-    loadDir("");
-  }, [loadDir]);
-
-  const toggle = useCallback(
-    (entry: ProjectBrowseEntry) => {
-      if (entry.type !== "dir") {
-        onOpenFile?.(entry.path);
-        return;
-      }
-      setExpanded((prev) => {
-        const next = new Set(prev);
-        if (next.has(entry.path)) {
-          next.delete(entry.path);
-        } else {
-          next.add(entry.path);
-          setDirs((cur) => {
-            if (!cur[entry.path]) loadDir(entry.path);
-            return cur;
-          });
-        }
-        return next;
-      });
-    },
-    [onOpenFile, loadDir],
-  );
-
-  // Refresh every currently-visible directory (root + expanded) in real time
-  // when the project repository changes.
-  const expandedRef = useRef(expanded);
-  expandedRef.current = expanded;
-  const refreshVisible = useCallback(() => {
-    loadDir("");
-    for (const dirPath of expandedRef.current) {
-      loadDir(dirPath);
-    }
-  }, [loadDir]);
-  useProjectFileWatch(projectId, refreshVisible);
-
-  const root = dirs[""];
+  const [generation, setGeneration] = useState(0);
 
   return (
     <div className="repo-tree">
@@ -250,132 +125,145 @@ export function RepoTree({ projectId, onOpenFile }: RepoTreeProps) {
         <button
           type="button"
           className="repo-tree-refresh"
-          onClick={refreshVisible}
-          title={t("repoRefresh" as never)}
-          aria-label={t("repoRefresh" as never)}
+          onClick={() => setGeneration((value) => value + 1)}
+          aria-label={t("repoTreeRefresh")}
+          title={t("repoTreeRefresh")}
         >
-          <RefreshIcon />
+          ↻
         </button>
       </div>
-      {!root ? (
-        <div className="repo-tree-loading">{t("repoLoading" as never)}</div>
-      ) : root.error ? (
-        <div className="repo-tree-error">{root.error}</div>
-      ) : root.entries && root.entries.length === 0 ? (
-        <div className="repo-tree-empty">{t("repoEmpty" as never)}</div>
-      ) : (
-        <ul className="repo-tree-list" role="tree">
-          {root.entries?.map((entry) => (
-            <TreeNode
-              key={entry.path}
-              entry={entry}
-              depth={0}
-              dirs={dirs}
-              expanded={expanded}
-              onToggle={toggle}
-            />
-          ))}
-        </ul>
-      )}
+      <DirectoryNode
+        key={`${projectId}:${generation}`}
+        projectId={projectId}
+        path=""
+        depth={0}
+        onOpenFile={onOpenFile}
+        root
+      />
     </div>
   );
 }
 
-interface TreeNodeProps {
-  entry: ProjectBrowseEntry;
+function DirectoryNode({
+  projectId,
+  path,
+  depth,
+  onOpenFile,
+  root = false,
+}: {
+  projectId: string;
+  path: string;
   depth: number;
-  dirs: Record<string, DirState>;
-  expanded: Set<string>;
-  onToggle: (entry: ProjectBrowseEntry) => void;
-}
+  onOpenFile: (path: string) => void;
+  root?: boolean;
+}) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(root);
+  const [data, setData] = useState<ProjectBrowseResponse | null>(null);
+  const [error, setError] = useState(false);
 
-function TreeNode({ entry, depth, dirs, expanded, onToggle }: TreeNodeProps) {
-  const isDir = entry.type === "dir";
-  const isOpen = isDir && expanded.has(entry.path);
-  const dirState = isOpen ? dirs[entry.path] : undefined;
+  useEffect(() => {
+    if (!open || data || error) return;
+    let cancelled = false;
+    api
+      .browseProjectFiles(projectId, path)
+      .then((response) => {
+        if (!cancelled) setData(response);
+      })
+      .catch(() => {
+        if (!cancelled) setError(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [data, error, open, path, projectId]);
 
+  const children = open ? (
+    error ? (
+      <div className="repo-tree-error">{t("repoTreeLoadFailed")}</div>
+    ) : data ? (
+      data.entries.length > 0 ? (
+        <ul className="repo-tree-list">
+          {data.entries.map((entry) => (
+            <TreeEntry
+              key={entry.path}
+              entry={entry}
+              projectId={projectId}
+              depth={depth}
+              onOpenFile={onOpenFile}
+            />
+          ))}
+        </ul>
+      ) : (
+        <div className="repo-tree-empty">{t("repoTreeEmpty")}</div>
+      )
+    ) : (
+      <div className="repo-tree-loading">{t("repoTreeLoading")}</div>
+    )
+  ) : null;
+
+  if (root) return children;
+
+  const name = path.split("/").pop() ?? path;
   return (
-    <li role="treeitem" aria-expanded={isDir ? isOpen : undefined}>
+    <>
       <button
         type="button"
-        className={`repo-tree-item repo-tree-item--${entry.type}${isOpen ? " is-open" : ""}`}
-        style={{ paddingLeft: 8 + depth * 14 }}
-        onClick={() => onToggle(entry)}
-        title={entry.path}
+        className="repo-tree-item repo-tree-item--dir"
+        style={{ paddingLeft: 8 + depth * 16 }}
+        onClick={() => setOpen((value) => !value)}
+        aria-expanded={open}
+        title={path}
       >
+        <span aria-hidden="true">{open ? "▾" : "▸"}</span>
         <span className="repo-tree-item-icon" aria-hidden="true">
-          {isDir ? (
-            isOpen ? (
-              <FolderIconV2 isOpen />
-            ) : (
-              <FolderIconV2 />
-            )
-          ) : (
-            getFileIcon(entry)
-          )}
+          <FolderIconV2 isOpen={open} />
         </span>
-        <span className="repo-tree-item-name">{entry.name}</span>
-        {!isDir && typeof entry.size === "number" && (
-          <span className="repo-tree-item-meta">{formatSize(entry.size)}</span>
-        )}
+        <span className="repo-tree-item-name">{name}</span>
       </button>
-      {isOpen && (
-        <ul className="repo-tree-list" role="group">
-          {dirState?.loading ? (
-            <li className="repo-tree-loading repo-tree-child">{""}</li>
-          ) : dirState?.error ? (
-            <li className="repo-tree-error repo-tree-child">
-              {dirState.error}
-            </li>
-          ) : dirState?.entries && dirState.entries.length === 0 ? (
-            <li className="repo-tree-empty repo-tree-child">{""}</li>
-          ) : (
-            dirState?.entries?.map((child) => (
-              <TreeNode
-                key={child.path}
-                entry={child}
-                depth={depth + 1}
-                dirs={dirs}
-                expanded={expanded}
-                onToggle={onToggle}
-              />
-            ))
-          )}
-        </ul>
-      )}
-    </li>
+      {children}
+    </>
   );
 }
 
-function sortEntries(entries: ProjectBrowseEntry[]): ProjectBrowseEntry[] {
-  return [...entries].sort((a, b) => {
-    if (a.type !== b.type) return a.type === "dir" ? -1 : 1;
-    return a.name.localeCompare(b.name);
-  });
-}
+function TreeEntry({
+  entry,
+  projectId,
+  depth,
+  onOpenFile,
+}: {
+  entry: ProjectBrowseEntry;
+  projectId: string;
+  depth: number;
+  onOpenFile: (path: string) => void;
+}) {
+  if (entry.type === "dir") {
+    return (
+      <li>
+        <DirectoryNode
+          projectId={projectId}
+          path={entry.path}
+          depth={depth + 1}
+          onOpenFile={onOpenFile}
+        />
+      </li>
+    );
+  }
 
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-/** Small circular-arrow refresh glyph used by the repository tree toolbar. */
-function RefreshIcon(): React.ReactElement {
   return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-      <polyline points="21 3 21 9 15 9" />
-    </svg>
+    <li>
+      <button
+        type="button"
+        className="repo-tree-item"
+        style={{ paddingLeft: 24 + depth * 16 }}
+        onClick={() => onOpenFile(entry.path)}
+        title={entry.path}
+      >
+        <span className="repo-tree-item-icon" aria-hidden="true">
+          <FileIcon entry={entry} />
+        </span>
+        <span className="repo-tree-item-name">{entry.name}</span>
+      </button>
+    </li>
   );
 }

@@ -23,14 +23,18 @@ import {
   type UrlProjectId,
 } from "@yep-anywhere/shared";
 import { getLogger } from "../logging/logger.js";
+import { isRetiredProviderName } from "../sdk/providers/policy.js";
 import type { ISessionReader, SessionFileEntry } from "../sessions/types.js";
 import type { Message } from "../supervisor/types.js";
+import { withDirLock } from "../utils/dirLock.js";
 import type { EventBus, FileChangeEvent } from "../watcher/index.js";
 import {
   type IndexedMessage,
   buildSnippet,
+  countOccurrences,
   extractSearchableMessages,
 } from "./extractSearchableText.js";
+import { findVisibleAssistantMessageIds } from "./foldedMessages.js";
 
 const logger = getLogger();
 
@@ -58,12 +62,17 @@ export interface CachedSessionContent {
 }
 
 export interface SessionContentIndexState {
-  version: 1;
+  version: number;
   projectId: string;
   sessions: Record<string, CachedSessionContent>;
 }
 
-const CURRENT_VERSION = 1;
+/**
+ * v2: per-message text cap raised from 2K chars.
+ * v3: assistant text hidden in folded processes is marked `folded`.
+ * Older indexes are rebuilt.
+ */
+const CURRENT_VERSION = 3;
 
 /**
  * Loads a session's normalized messages on cache miss. Provided by the caller
@@ -87,6 +96,7 @@ export interface ScopeSearchResult {
   title: string | null;
   updatedAt: string;
   provider: ProviderName;
+  /** Number of messages that contain the query. */
   matchCount: number;
   /** Whether the query matched the session title (used for ranking). */
   titleMatch: boolean;
@@ -96,6 +106,8 @@ export interface ScopeSearchResult {
     snippet: string;
     matchStart: number;
     matchLength: number;
+    /** Occurrences of the query within this message's indexed text. */
+    occurrenceCount: number;
   }>;
 }
 
@@ -126,6 +138,13 @@ export class SessionContentIndexService {
   private dirtyDirs: Set<string> = new Set();
   private dirtySessionsByDir: Map<string, Set<string>> = new Map();
   private inFlightEnsures: Map<string, Promise<SessionContentIndexState>> =
+    new Map();
+  /**
+   * Deduplicates cold index loads per scope so concurrent callers share one
+   * index object; otherwise the last load replaces `indexCache` and earlier
+   * callers mutate an orphan that `doSaveIndex` never persists.
+   */
+  private inFlightIndexLoads: Map<string, Promise<SessionContentIndexState>> =
     new Map();
   private unsubscribeEventBus: (() => void) | null = null;
 
@@ -194,10 +213,42 @@ export class SessionContentIndexService {
     reader?: ISessionReader,
   ): Promise<SessionContentIndexState> {
     const cacheKey = this.getScopeKey(sessionDir, reader);
-    const indexPath = this.getIndexPath(sessionDir, reader);
-
     const cached = this.indexCache.get(cacheKey);
     if (cached) return cached;
+
+    const inFlight = this.inFlightIndexLoads.get(cacheKey);
+    if (inFlight) return inFlight;
+
+    const promise = this.loadIndexFromDisk(sessionDir, projectId, reader).then(
+      (loaded) => {
+        if (this.inFlightIndexLoads.get(cacheKey) !== promise) {
+          return this.indexCache.get(cacheKey) ?? loaded;
+        }
+        const existing = this.indexCache.get(cacheKey);
+        if (existing) return existing;
+        this.indexCache.set(cacheKey, loaded);
+        this.evictIfNeeded();
+        return loaded;
+      },
+    );
+    this.inFlightIndexLoads.set(cacheKey, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this.inFlightIndexLoads.get(cacheKey) === promise) {
+        this.inFlightIndexLoads.delete(cacheKey);
+      }
+    }
+  }
+
+  /** Read and validate the persisted index; never touches `indexCache`. */
+  private async loadIndexFromDisk(
+    sessionDir: string,
+    projectId: UrlProjectId,
+    reader?: ISessionReader,
+  ): Promise<SessionContentIndexState> {
+    const cacheKey = this.getScopeKey(sessionDir, reader);
+    const indexPath = this.getIndexPath(sessionDir, reader);
 
     const fresh: SessionContentIndexState = {
       version: CURRENT_VERSION,
@@ -212,8 +263,6 @@ export class SessionContentIndexService {
         parsed.version === CURRENT_VERSION &&
         parsed.projectId === projectId
       ) {
-        this.indexCache.set(cacheKey, parsed);
-        this.evictIfNeeded();
         return parsed;
       }
     } catch (error) {
@@ -225,8 +274,6 @@ export class SessionContentIndexService {
       }
     }
 
-    this.indexCache.set(cacheKey, fresh);
-    this.evictIfNeeded();
     return fresh;
   }
 
@@ -286,58 +333,19 @@ export class SessionContentIndexService {
     }
   }
 
-  private async withWriteLock<T>(
+  private withWriteLock<T>(
     lockPath: string,
     callback: () => Promise<T>,
   ): Promise<T> {
-    await this.acquireWriteLock(lockPath);
-    try {
-      return await callback();
-    } finally {
-      await fs.rm(lockPath, { recursive: true, force: true }).catch(() => {});
-    }
-  }
-
-  private async acquireWriteLock(lockPath: string): Promise<void> {
-    const start = Date.now();
-    while (true) {
-      try {
-        await fs.mkdir(lockPath);
-        return;
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "EEXIST") throw error;
-
-        if (await this.isLockStale(lockPath)) {
-          await fs
-            .rm(lockPath, { recursive: true, force: true })
-            .catch(() => {});
-          continue;
-        }
-
-        if (Date.now() - start >= this.writeLockTimeoutMs) {
-          throw new Error(
-            `Timed out acquiring content index write lock: ${lockPath}`,
-          );
-        }
-
-        await this.sleep(25);
-      }
-    }
-  }
-
-  private async isLockStale(lockPath: string): Promise<boolean> {
-    try {
-      const stats = await fs.stat(lockPath);
-      return Date.now() - stats.mtimeMs > this.writeLockStaleMs;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-      throw error;
-    }
-  }
-
-  private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+    return withDirLock(
+      lockPath,
+      {
+        timeoutMs: this.writeLockTimeoutMs,
+        staleMs: this.writeLockStaleMs,
+        label: "content index write lock",
+      },
+      callback,
+    );
   }
 
   private markSessionDirty(
@@ -376,14 +384,10 @@ export class SessionContentIndexService {
     if (event.fileType !== "session") return;
 
     if (event.provider === "claude") {
-      const fileName = path.basename(event.relativePath);
+      const fileName = path.basename(event.path);
       if (!fileName.endsWith(".jsonl")) return;
       const sessionId = fileName.slice(0, -6);
-      const relativeDir = path.dirname(event.relativePath);
-      const sessionDir =
-        relativeDir === "."
-          ? this.projectsDir
-          : path.join(this.projectsDir, relativeDir);
+      const sessionDir = path.dirname(event.path);
 
       this.markSessionDirty(sessionDir, sessionId);
       if (event.changeType === "create" || event.changeType === "delete") {
@@ -399,6 +403,31 @@ export class SessionContentIndexService {
 
     if (event.provider === "gemini") {
       this.markMatchingScopesDirty("gemini::");
+      return;
+    }
+
+    if (event.provider === "pi") {
+      this.markMatchingScopesDirty("pi::");
+      return;
+    }
+
+    if (event.provider === "cursor") {
+      this.markMatchingScopesDirty("cursor::");
+      return;
+    }
+
+    if (event.provider === "mcode") {
+      this.markMatchingScopesDirty("mcode::");
+      return;
+    }
+
+    if (event.provider === "agy") {
+      this.markMatchingScopesDirty("agy::");
+      return;
+    }
+
+    if (event.provider === "dsh") {
+      this.markMatchingScopesDirty("dsh::");
     }
   }
 
@@ -423,7 +452,14 @@ export class SessionContentIndexService {
       };
     }
 
-    const messages = extractSearchableMessages(loaded.messages);
+    const messages = extractSearchableMessages(
+      loaded.messages,
+      findVisibleAssistantMessageIds(
+        sessionId,
+        loaded.provider,
+        loaded.messages,
+      ),
+    );
     return {
       fileMtime: mtime,
       indexedBytes: size,
@@ -569,19 +605,25 @@ export class SessionContentIndexService {
   }
 
   /**
-   * Search all sessions within an index for `queryLower` (must be lowercased).
-   * Returns one result per matching session with up to `perSessionMatchLimit`
-   * snippets.
+   * Search sessions within an index for `queryLower` (must be lowercased).
+   * When `filterSessionId` is provided, only that exact session is inspected.
+   * Returns one result per matching session with up to
+   * `perSessionMatchLimit` snippets.
    */
   searchScope(
     index: SessionContentIndexState,
     queryLower: string,
     perSessionMatchLimit: number,
+    filterSessionId?: string,
+    options: { includeFolded?: boolean } = {},
   ): ScopeSearchResult[] {
     const results: ScopeSearchResult[] = [];
     if (!queryLower) return results;
 
     for (const [sessionId, session] of Object.entries(index.sessions)) {
+      if (filterSessionId && sessionId !== filterSessionId) continue;
+      if (isRetiredProviderName(session.provider)) continue;
+
       if (session.isEmpty) {
         // Still allow title-only matches for empty sessions.
         const titleMatch =
@@ -604,6 +646,7 @@ export class SessionContentIndexService {
       let matchCount = 0;
 
       for (const message of session.messages) {
+        if (message.folded && !options.includeFolded) continue;
         if (!message.text.includes(queryLower)) continue;
         matchCount++;
         if (matches.length < perSessionMatchLimit) {
@@ -615,6 +658,10 @@ export class SessionContentIndexService {
               snippet: snippet.snippet,
               matchStart: snippet.matchStart,
               matchLength: snippet.matchLength,
+              occurrenceCount: Math.max(
+                1,
+                countOccurrences(message.text, queryLower),
+              ),
             });
           }
         }
@@ -649,6 +696,7 @@ export class SessionContentIndexService {
 
   clearCache(sessionDir: string): void {
     this.indexCache.delete(sessionDir);
+    this.inFlightIndexLoads.delete(sessionDir);
     this.dirtyDirs.delete(sessionDir);
     this.dirtySessionsByDir.delete(sessionDir);
   }

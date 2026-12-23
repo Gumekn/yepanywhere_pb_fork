@@ -11,6 +11,7 @@ import { gzip } from "node:zlib";
 import type { HttpBindings } from "@hono/node-server";
 import type {
   RemoteClientMessage,
+  SessionDisplayKnownView,
   UrlProjectId,
   WireRequest,
   WireSubscribe,
@@ -27,33 +28,37 @@ import {
   encodeCompressedJsonFrame,
 } from "@yep-anywhere/shared";
 import type { Hono } from "hono";
-import type { DeviceBridgeService } from "../device/DeviceBridgeService.js";
+import type { SessionDisplayService } from "../display/SessionDisplayService.js";
 import { getLogger } from "../logging/logger.js";
 import { WS_INTERNAL_AUTHENTICATED } from "../middleware/internal-auth.js";
+import type { RuntimeController } from "../runtime/types.js";
 import type {
   BrowserProfileService,
   ConnectedBrowsersService,
 } from "../services/index.js";
-import {
-  createActivitySubscription,
-  createSessionSubscription,
-} from "../subscriptions.js";
-import type { Supervisor } from "../supervisor/Supervisor.js";
+import { createActivitySubscription } from "../subscriptions.js";
 import type { TerminalService } from "../terminal/TerminalService.js";
-import type { UploadManager } from "../uploads/manager.js";
-import type {
-  EventBus,
-  FocusedSessionWatchManager,
-  ProjectFileWatchManager,
-} from "../watcher/index.js";
+import { type UploadManager, toPublicUpload } from "../uploads/manager.js";
+import type { EventBus, FocusedSessionWatchManager } from "../watcher/index.js";
 import {
   decodeFrameToParsedMessage,
   routeClientMessageSafely,
 } from "./ws-message-router.js";
+import { createSendQueue } from "./ws-send-queue.js";
 
 /** Progress report interval in bytes (64KB) */
 export const PROGRESS_INTERVAL = 64 * 1024;
-export const WS_JSON_COMPRESSION_THRESHOLD_BYTES = 16 * 1024;
+/**
+ * Smallest JSON frame worth gzipping before it goes out on the socket.
+ *
+ * Aligned with the `/api/*` HTTP threshold in `app.ts`. The previous 16 KB bar
+ * left the bulk of remote traffic uncompressed: session-list refreshes,
+ * activity events and `markdown-augment` payloads (server-rendered shiki HTML)
+ * cluster in the 2–16 KB range and compress 5–8:1. Compression runs on zlib's
+ * threadpool via `gzipAsync`, so the extra frames cost a tick rather than
+ * event-loop time.
+ */
+export const WS_JSON_COMPRESSION_THRESHOLD_BYTES = 4 * 1024;
 
 const textEncoder = new TextEncoder();
 const gzipAsync = promisify(gzip);
@@ -90,6 +95,11 @@ export interface WsUploadState {
 export interface WSAdapter {
   send(data: string | ArrayBuffer | Uint8Array<ArrayBuffer>): void;
   close(code?: number, reason?: string): void;
+  /**
+   * Bytes queued in the socket's own send buffer, when the transport exposes
+   * it. Drives outbound backpressure; absent means "never congested".
+   */
+  bufferedAmount?(): number;
 }
 
 /**
@@ -102,6 +112,7 @@ export type SendFn = (msg: YepMessage) => void;
  * Dependencies for the WebSocket handlers.
  */
 export interface WsHandlerDeps {
+  sessionDisplayService?: SessionDisplayService;
   /** The main Hono app to route requests through */
   app: Hono<{ Bindings: HttpBindings }>;
   /** Base URL for internal requests (e.g., "http://localhost:3400") */
@@ -113,8 +124,8 @@ export interface WsHandlerDeps {
    * prefix here so the wrapped Hono routes (`${basePath}/api/foo`) match.
    */
   basePath?: string;
-  /** Supervisor for subscribing to session events */
-  supervisor: Supervisor;
+  /** Runtime facade for subscribing to session events */
+  runtimeController: RuntimeController;
   /** Event bus for subscribing to activity events */
   eventBus: EventBus;
   /** Upload manager for handling file uploads */
@@ -125,10 +136,6 @@ export interface WsHandlerDeps {
   browserProfileService?: BrowserProfileService;
   /** Focused session watch manager for per-session targeted file watching (optional) */
   focusedSessionWatchManager?: FocusedSessionWatchManager;
-  /** Per-project repository file watcher for real-time repo tree updates (optional) */
-  projectFileWatchManager?: ProjectFileWatchManager;
-  /** Emulator bridge service for Android emulator streaming (optional) */
-  deviceBridgeService?: DeviceBridgeService;
   /** Terminal service for remote shell sessions (optional) */
   terminalService?: TerminalService;
 }
@@ -151,43 +158,25 @@ export function cleanupConnectionState(_connState: ConnectionState): void {
 
 /**
  * Create a send function for a connection.
+ *
  * Uses binary JSON frames by default while preserving text-frame input support.
+ * Delivery goes through `createSendQueue`, which applies outbound backpressure
+ * and collapses superseded streaming state when the socket cannot keep up; see
+ * `ws-send-queue.ts` for why that is safe and which events qualify.
  */
 export function createSendFn(
   ws: WSAdapter,
   connState: ConnectionState,
 ): SendFn {
-  let sendQueue = Promise.resolve();
-  let sendFailed = false;
+  const queue = createSendQueue({
+    transport: ws,
+    encode: async (msg) =>
+      connState.useBinaryFrames
+        ? await encodeJsonMessageFrame(msg, connState.useCompressedJsonFrames)
+        : JSON.stringify(msg),
+  });
 
-  const sendOne = async (msg: YepMessage): Promise<void> => {
-    if (sendFailed) return;
-
-    try {
-      if (connState.useBinaryFrames) {
-        ws.send(
-          await encodeJsonMessageFrame(msg, connState.useCompressedJsonFrames),
-        );
-      } else {
-        ws.send(JSON.stringify(msg));
-      }
-    } catch (err) {
-      sendFailed = true;
-      console.warn("[WS] Failed to send message, closing socket:", err);
-      try {
-        ws.close(1011, "Send failed");
-      } catch {
-        // Socket already closing/closed
-      }
-    }
-  };
-
-  return (msg: YepMessage) => {
-    sendQueue = sendQueue.then(
-      () => sendOne(msg),
-      () => sendOne(msg),
-    );
-  };
+  return (msg: YepMessage) => queue.enqueue(msg);
 }
 
 async function encodeJsonMessageFrame(
@@ -323,8 +312,9 @@ export function handleSessionSubscribe(
   subscriptions: Map<string, () => void>,
   msg: WireSubscribe,
   send: SendFn,
-  supervisor: Supervisor,
-): void {
+  runtimeController: RuntimeController,
+  displayService?: SessionDisplayService,
+): Promise<void> {
   const { subscriptionId, sessionId } = msg;
 
   if (!sessionId) {
@@ -334,18 +324,7 @@ export function handleSessionSubscribe(
       status: 400,
       body: { error: "sessionId required for session channel" },
     });
-    return;
-  }
-
-  const process = supervisor.getProcessForSession(sessionId);
-  if (!process) {
-    send({
-      type: "response",
-      id: subscriptionId,
-      status: 404,
-      body: { error: "No active process for session" },
-    });
-    return;
+    return Promise.resolve();
   }
 
   let eventId = 0;
@@ -359,16 +338,112 @@ export function handleSessionSubscribe(
     });
   };
 
-  const { cleanup } = createSessionSubscription(process, sendEvent, {
-    replayAfterMessageId: msg.lastMessageId,
-    onError: (err) => {
-      console.error("[WS] Error in session subscription:", err);
+  const pendingController = new AbortController();
+  const pendingCleanup = () => pendingController.abort();
+  subscriptions.set(subscriptionId, pendingCleanup);
+
+  const subscribe =
+    msg.display && displayService
+      ? displayService.subscribe(
+          {
+            sessionId,
+            projectId: msg.display.projectId,
+            branchId: msg.display.branchId,
+          },
+          sendEvent,
+          pendingController.signal,
+          knownDisplayView(msg.display.known),
+        )
+      : msg.display
+        ? Promise.reject(new Error("Session display protocol is unavailable"))
+        : runtimeController.subscribeSession(sessionId, sendEvent, {
+            replayAfterMessageId: msg.lastMessageId,
+            signal: pendingController.signal,
+            onError: (err) => {
+              console.error("[WS] Error in session subscription:", err);
+            },
+          });
+  return subscribe.then(
+    (subscription) => {
+      if (subscriptions.get(subscriptionId) !== pendingCleanup) {
+        subscription?.cleanup();
+        return;
+      }
+      if (!subscription) {
+        subscriptions.delete(subscriptionId);
+        send({
+          type: "response",
+          id: subscriptionId,
+          status: 404,
+          body: { error: "No active process for session" },
+        });
+        return;
+      }
+
+      subscriptions.set(subscriptionId, () => subscription.cleanup());
+      console.log(
+        `[WS] Subscribed to session ${sessionId} (${subscriptionId})`,
+      );
     },
-  });
+    (error: unknown) => {
+      // Answer with the real status. A generic 500 makes clients treat a
+      // missing session as a transient failure and retry it indefinitely.
+      // Already unsubscribed (page left): nobody is waiting for the answer.
+      if (subscriptions.get(subscriptionId) !== pendingCleanup) return;
+      subscriptions.delete(subscriptionId);
+      const status = subscriptionErrorStatus(error);
+      if (status >= 500)
+        console.error(
+          `[WS] Session subscription failed (${subscriptionId}):`,
+          error,
+        );
+      else
+        console.warn(
+          `[WS] Session subscription rejected (${status}, ${subscriptionId}): ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      const code = (error as { code?: unknown } | null)?.code;
+      send({
+        type: "response",
+        id: subscriptionId,
+        status,
+        body: {
+          error:
+            status >= 500
+              ? "Internal server error"
+              : error instanceof Error
+                ? error.message
+                : String(error),
+          ...(typeof code === "string" ? { code } : {}),
+        },
+      });
+    },
+  );
+}
 
-  subscriptions.set(subscriptionId, cleanup);
+/** Accept only a well-formed known view from the client. */
+function knownDisplayView(value: unknown): SessionDisplayKnownView | undefined {
+  const known = value as { epoch?: unknown; seq?: unknown } | null | undefined;
+  return typeof known?.epoch === "string" &&
+    known.epoch.length > 0 &&
+    known.epoch.length <= 128 &&
+    typeof known.seq === "number" &&
+    Number.isSafeInteger(known.seq) &&
+    known.seq >= 0
+    ? { epoch: known.epoch, seq: known.seq }
+    : undefined;
+}
 
-  console.log(`[WS] Subscribed to session ${sessionId} (${subscriptionId})`);
+/** HTTP-style status carried by route errors (e.g. SESSION_NOT_FOUND → 404). */
+function subscriptionErrorStatus(error: unknown): number {
+  const status = (error as { status?: unknown } | null)?.status;
+  return typeof status === "number" &&
+    Number.isInteger(status) &&
+    status >= 400 &&
+    status <= 599
+    ? status
+    : 500;
 }
 
 /**
@@ -501,86 +576,19 @@ export function handleSessionWatchSubscribe(
 }
 
 /**
- * Handle a project-repo file-change subscription.
- * Subscribes to recursive file-change events for a project's working
- * directory so the client can refresh its repository file tree in real time.
- */
-export function handleProjectFilesSubscribe(
-  subscriptions: Map<string, () => void>,
-  msg: WireSubscribe,
-  send: SendFn,
-  projectFileWatchManager?: ProjectFileWatchManager,
-): void {
-  const { subscriptionId, projectId } = msg;
-
-  if (!projectFileWatchManager) {
-    send({
-      type: "response",
-      id: subscriptionId,
-      status: 503,
-      body: { error: "Project file watch service unavailable" },
-    });
-    return;
-  }
-
-  if (!projectId) {
-    send({
-      type: "response",
-      id: subscriptionId,
-      status: 400,
-      body: { error: "projectId required for project-files channel" },
-    });
-    return;
-  }
-
-  let eventId = 0;
-  const sendEvent = (eventType: string, data: unknown) => {
-    send({
-      type: "event",
-      subscriptionId,
-      eventType,
-      eventId: String(eventId++),
-      data,
-    });
-  };
-
-  sendEvent("connected", { timestamp: new Date().toISOString() });
-
-  const heartbeatInterval = setInterval(() => {
-    sendEvent("heartbeat", { timestamp: new Date().toISOString() });
-  }, 30_000);
-
-  const cleanupWatch = projectFileWatchManager.subscribe(
-    projectId as UrlProjectId,
-    (event) => {
-      sendEvent("project-files-changed", event);
-    },
-  );
-
-  subscriptions.set(subscriptionId, () => {
-    clearInterval(heartbeatInterval);
-    cleanupWatch();
-  });
-
-  getLogger().debug(
-    `[WS] Subscribed to project-files ${projectId} (${subscriptionId})`,
-  );
-}
-
-/**
  * Handle a subscribe message.
  */
 export function handleSubscribe(
   subscriptions: Map<string, () => void>,
   msg: WireSubscribe,
   send: SendFn,
-  supervisor: Supervisor,
+  runtimeController: RuntimeController,
   eventBus: EventBus,
   focusedSessionWatchManager?: FocusedSessionWatchManager,
   connectedBrowsers?: ConnectedBrowsersService,
   browserProfileService?: BrowserProfileService,
-  projectFileWatchManager?: ProjectFileWatchManager,
-): void {
+  displayService?: SessionDisplayService,
+): Promise<void> | void {
   const { subscriptionId, channel } = msg;
 
   if (subscriptions.has(subscriptionId)) {
@@ -595,8 +603,13 @@ export function handleSubscribe(
 
   switch (channel) {
     case "session":
-      handleSessionSubscribe(subscriptions, msg, send, supervisor);
-      break;
+      return handleSessionSubscribe(
+        subscriptions,
+        msg,
+        send,
+        runtimeController,
+        displayService,
+      );
 
     case "activity":
       handleActivitySubscribe(
@@ -615,15 +628,6 @@ export function handleSubscribe(
         msg,
         send,
         focusedSessionWatchManager,
-      );
-      break;
-
-    case "project-files":
-      handleProjectFilesSubscribe(
-        subscriptions,
-        msg,
-        send,
-        projectFileWatchManager,
       );
       break;
 
@@ -872,7 +876,7 @@ export async function handleUploadEnd(
   try {
     const file = await uploadManager.completeUpload(state.serverUploadId);
     uploads.delete(uploadId);
-    send({ type: "upload_complete", uploadId, file });
+    send({ type: "upload_complete", uploadId, file: toPublicUpload(file) });
     getLogger().debug(`[WS] Upload complete: ${uploadId} (${file.size} bytes)`);
   } catch (err) {
     const message =
@@ -930,10 +934,9 @@ export async function handleMessage(
   data: unknown,
   deps: WsHandlerDeps,
   options: HandleMessageOptions,
-  deviceSessions?: Set<string>,
   terminalAttachId?: string,
 ): Promise<void> {
-  const { app, baseUrl, supervisor, eventBus, uploadManager } = deps;
+  const { app, baseUrl, runtimeController, eventBus, uploadManager } = deps;
 
   // Debug: log incoming data type and preview
   // Check Buffer BEFORE Uint8Array since Buffer extends Uint8Array
@@ -972,12 +975,12 @@ export async function handleMessage(
           subscriptions,
           subscribeMsg,
           send,
-          supervisor,
+          runtimeController,
           eventBus,
           deps.focusedSessionWatchManager,
           deps.connectedBrowsers,
           deps.browserProfileService,
-          deps.projectFileWatchManager,
+          deps.sessionDisplayService,
         ),
       onUnsubscribe: async (unsubscribeMsg) =>
         handleUnsubscribe(subscriptions, unsubscribeMsg),
@@ -988,29 +991,6 @@ export async function handleMessage(
       onUploadEnd: async (uploadEndMsg) =>
         handleUploadEnd(uploads, uploadEndMsg, send, uploadManager),
       onPing: async (pingMsg) => send({ type: "pong", id: pingMsg.id }),
-      onDeviceMessage: deps.deviceBridgeService
-        ? (() => {
-            const bridge = deps.deviceBridgeService;
-            return async (emulatorMsg: RemoteClientMessage) => {
-              switch (emulatorMsg.type) {
-                case "device_stream_start":
-                  deviceSessions?.add(emulatorMsg.sessionId);
-                  await bridge.startStream(emulatorMsg, send);
-                  break;
-                case "device_stream_stop":
-                  deviceSessions?.delete(emulatorMsg.sessionId);
-                  bridge.stopStream(emulatorMsg);
-                  break;
-                case "device_webrtc_answer":
-                  bridge.handleAnswer(emulatorMsg);
-                  break;
-                case "device_ice_candidate":
-                  bridge.handleICE(emulatorMsg);
-                  break;
-              }
-            };
-          })()
-        : undefined,
       onTerminalMessage:
         deps.terminalService && terminalAttachId
           ? (() => {
@@ -1047,30 +1027,6 @@ export async function handleMessage(
   }
 
   await routeClientMessage(parsed as RemoteClientMessage);
-}
-
-/**
- * Clean up emulator streaming sessions on connection close.
- */
-export function cleanupDeviceSessions(
-  deviceSessions: Set<string>,
-  deviceBridgeService?: DeviceBridgeService,
-): void {
-  if (!deviceBridgeService || deviceSessions.size === 0) return;
-  for (const sessionId of deviceSessions) {
-    try {
-      deviceBridgeService.stopStream({
-        type: "device_stream_stop",
-        sessionId,
-      });
-    } catch (err) {
-      console.error(
-        `[WS] Error cleaning up emulator session ${sessionId}:`,
-        err,
-      );
-    }
-  }
-  deviceSessions.clear();
 }
 
 /**

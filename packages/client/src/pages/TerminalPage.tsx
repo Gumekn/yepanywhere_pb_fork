@@ -2,6 +2,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
+import "../styles/terminal-font.css";
 import {
   type PointerEvent,
   useCallback,
@@ -12,6 +13,7 @@ import {
 } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { PageHeader } from "../components/PageHeader";
+import { useHideSplashOnReady } from "../hooks/useHideSplashOnReady";
 import { useRemoteTerminal } from "../hooks/useRemoteTerminal";
 import { useNavigationLayout } from "../layouts";
 import { generateUUID } from "../lib/uuid";
@@ -264,8 +266,8 @@ export function TerminalPage() {
   const params = useParams<{ terminalId?: string }>();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
-  const { openSidebar, isWideScreen, toggleSidebar, isSidebarCollapsed } =
-    useNavigationLayout();
+  const { openSidebar, isWideScreen } = useNavigationLayout();
+  useHideSplashOnReady(true);
 
   // Stable terminal id for the lifetime of this page mount. Either taken
   // from the URL (attach to existing) or freshly generated (new shell).
@@ -281,6 +283,7 @@ export function TerminalPage() {
   const repeatTimeoutRef = useRef<number | null>(null);
   const repeatIntervalRef = useRef<number | null>(null);
   const modifiersRef = useRef<MobileModifiers>(INITIAL_MODIFIERS);
+  const pageRef = useRef<HTMLDivElement | null>(null);
 
   const [connectionInfo, setConnectionInfo] = useState<{
     pid?: number;
@@ -343,6 +346,28 @@ export function TerminalPage() {
     } catch {
       // Resize events can fire while xterm is between layouts.
     }
+  }, []);
+
+  // Keep the terminal layout inside the visual viewport when the soft keyboard
+  // overlays the fixed app shell on mobile WebViews.
+  const syncViewportBounds = useCallback(() => {
+    const page = pageRef.current;
+    if (!page) return;
+
+    const viewport = window.visualViewport;
+    const visualBottom =
+      (viewport?.offsetTop ?? 0) + (viewport?.height ?? window.innerHeight);
+    const pageTop = page.getBoundingClientRect().top;
+    // Respect the parent safe area as well as the visual viewport. In the APK,
+    // native IME padding already resizes the iframe; do not subtract it again.
+    const parentBottom = page.parentElement?.getBoundingClientRect().bottom;
+    const bottom = Math.min(visualBottom, parentBottom ?? visualBottom);
+    const availableHeight = Math.max(1, Math.floor(bottom - pageTop));
+
+    page.style.setProperty(
+      "--terminal-available-height",
+      `${availableHeight}px`,
+    );
   }, []);
 
   const focusTerminal = useCallback(() => {
@@ -446,10 +471,25 @@ export function TerminalPage() {
     termRef.current = term;
     fitRef.current = fit;
 
-    requestAnimationFrame(() => {
+    const initialFrame = requestAnimationFrame(() => {
       fitTerminal();
       term.focus();
     });
+
+    // Start with a usable fallback, then remeasure after the bundled font loads.
+    // Setting a different family invalidates xterm's cached character metrics.
+    let disposed = false;
+    document.fonts?.load('13px "Yep Terminal"').then(
+      (fonts) => {
+        if (disposed || fonts.length === 0) return;
+        term.options.fontFamily = '"Yep Terminal", monospace';
+        fitTerminal();
+        term.refresh(0, term.rows - 1);
+      },
+      () => {
+        // Keep the terminal usable if the font request fails; never lose output.
+      },
+    );
 
     const dataDisposable = term.onData(handleTerminalData);
 
@@ -458,28 +498,45 @@ export function TerminalPage() {
     });
     observer.observe(containerRef.current);
 
-    const refitAfterViewportChange = () => {
-      requestAnimationFrame(fitTerminal);
-    };
-    window.visualViewport?.addEventListener("resize", refitAfterViewportChange);
-    window.visualViewport?.addEventListener("scroll", refitAfterViewportChange);
-
     return () => {
+      disposed = true;
+      cancelAnimationFrame(initialFrame);
       observer.disconnect();
-      window.visualViewport?.removeEventListener(
-        "resize",
-        refitAfterViewportChange,
-      );
-      window.visualViewport?.removeEventListener(
-        "scroll",
-        refitAfterViewportChange,
-      );
       dataDisposable.dispose();
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
     };
   }, [fitTerminal, handleTerminalData]);
+
+  useEffect(() => {
+    let frame = 0;
+    const syncAndFit = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        syncViewportBounds();
+        fitTerminal();
+      });
+    };
+    const parent = pageRef.current?.parentElement;
+    const observer = new ResizeObserver(syncAndFit);
+    if (parent) observer.observe(parent);
+
+    syncAndFit();
+    window.addEventListener("resize", syncAndFit);
+    window.addEventListener("orientationchange", syncAndFit);
+    window.visualViewport?.addEventListener("resize", syncAndFit);
+    window.visualViewport?.addEventListener("scroll", syncAndFit);
+
+    return () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+      window.removeEventListener("resize", syncAndFit);
+      window.removeEventListener("orientationchange", syncAndFit);
+      window.visualViewport?.removeEventListener("resize", syncAndFit);
+      window.visualViewport?.removeEventListener("scroll", syncAndFit);
+    };
+  }, [fitTerminal, syncViewportBounds]);
 
   const stateColor =
     result.state === "connected"
@@ -496,14 +553,12 @@ export function TerminalPage() {
       : null;
 
   return (
-    <div className="main-content-wrapper">
+    <div ref={pageRef} className="main-content-wrapper terminal-page-wrapper">
       <div className="main-content-constrained terminal-page">
         <PageHeader
           title="Terminal"
           onOpenSidebar={openSidebar}
-          onToggleSidebar={toggleSidebar}
           isWideScreen={isWideScreen}
-          isSidebarCollapsed={isSidebarCollapsed}
         />
         <div className="terminal-status-bar">
           <span

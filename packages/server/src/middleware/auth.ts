@@ -1,7 +1,9 @@
 /**
  * Authentication middleware for API routes.
  *
- * Validates session cookies and returns 401 for unauthenticated requests.
+ * Validates the session credential (HttpOnly cookie, or the bearer/query
+ * token used by clients that cannot keep the cookie) and returns 401 for
+ * unauthenticated requests.
  * Skips auth for /api/auth/* paths (login, setup, etc).
  *
  * Auth is only enforced when:
@@ -17,9 +19,12 @@
 
 import * as crypto from "node:crypto";
 import type { MiddlewareHandler } from "hono";
-import { getCookie } from "hono/cookie";
 import type { AuthService } from "../auth/AuthService.js";
-import { SESSION_COOKIE_NAME } from "../auth/routes.js";
+import {
+  getClientRateLimitKey,
+  getRequestSessionCredential,
+  setSessionCookie,
+} from "../auth/routes.js";
 import { WS_INTERNAL_AUTHENTICATED } from "./internal-auth.js";
 
 export interface AuthMiddlewareOptions {
@@ -28,6 +33,28 @@ export interface AuthMiddlewareOptions {
   authDisabled?: boolean;
   /** Desktop auth token from Tauri app. Acts as minimum auth floor when no other auth is configured. */
   desktopAuthToken?: string;
+  /**
+   * Reverse-proxy prefix the app is mounted under (e.g. `/yep`). `c.req.path`
+   * keeps the prefix, so path exemptions are matched after stripping it.
+   */
+  basePath?: string;
+  /** Whether to trust reverse-proxy forwarding headers when refreshing cookies. */
+  trustProxy?: boolean;
+}
+
+/**
+ * Routes that are reachable without logging in. Each one must authorize the
+ * request itself — the share-link routes treat their unguessable token as the
+ * credential and expose only the frozen snapshot behind it.
+ */
+export const PUBLIC_API_PREFIX = "/api/public/";
+
+function stripBasePath(path: string, basePath: string | undefined): string {
+  const prefix = (basePath ?? "").replace(/\/$/, "");
+  if (!prefix || !path.startsWith(prefix)) return path;
+  const rest = path.slice(prefix.length);
+  if (rest === "") return "/";
+  return rest.startsWith("/") ? rest : path;
 }
 
 /**
@@ -66,13 +93,26 @@ function hasValidDesktopToken(
 export function createAuthMiddleware(
   options: AuthMiddlewareOptions,
 ): MiddlewareHandler {
-  const { authService, authDisabled = false, desktopAuthToken } = options;
+  const {
+    authService,
+    authDisabled = false,
+    desktopAuthToken,
+    basePath,
+    trustProxy = false,
+  } = options;
 
   return async (c, next) => {
-    const path = c.req.path;
+    const path = stripBasePath(c.req.path, basePath);
 
     // Skip auth for health check (always open for readiness probes)
     if (path === "/health") {
+      await next();
+      return;
+    }
+
+    // Token-addressed public routes authorize themselves; never ask them for
+    // a session cookie or the desktop token.
+    if (path.startsWith(PUBLIC_API_PREFIX)) {
       await next();
       return;
     }
@@ -135,15 +175,39 @@ export function createAuthMiddleware(
       );
     }
 
-    // Validate session cookie
-    const sessionId = getCookie(c, SESSION_COOKIE_NAME);
-    if (!sessionId) {
+    // Validate session credential: the HttpOnly cookie for browsers, or the
+    // bearer/query token for clients embedded in a cross-site frame (Android
+    // shell) that never receive the cookie. Extend the sliding window when due.
+    const credential = getRequestSessionCredential(c);
+    if (!credential) {
       return c.json({ error: "Authentication required" }, 401);
     }
+    const { sessionId } = credential;
 
-    const valid = await authService.validateSession(sessionId);
-    if (!valid) {
+    const validation =
+      typeof authService.validateSessionWithRefresh === "function"
+        ? await authService.validateSessionWithRefresh(sessionId, {
+            ip: getClientRateLimitKey(c, trustProxy),
+          })
+        : {
+            valid: await authService.validateSession(sessionId),
+            shouldRefreshCookie: false,
+          };
+
+    if (!validation.valid) {
       return c.json({ error: "Session expired" }, 401);
+    }
+
+    if (
+      credential.source === "cookie" &&
+      validation.shouldRefreshCookie &&
+      validation.cookieMaxAgeSec
+    ) {
+      setSessionCookie(c, sessionId, {
+        basePath,
+        trustProxy,
+        maxAgeSec: validation.cookieMaxAgeSec,
+      });
     }
 
     // Mark request as authenticated (for downstream handlers if needed)

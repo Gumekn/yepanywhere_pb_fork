@@ -4,7 +4,8 @@ export type SessionKind = typeof SLASH_COMMAND_SESSION_KIND;
 export const COMMAND_MESSAGE_SESSION_TITLE = "<command-message>";
 
 const COMMAND_MESSAGE_TAG_PATTERN = /^<command-message(?:\s|>)/i;
-const COMMAND_TITLE_PATTERN = /^[$/][A-Za-z][A-Za-z0-9_-]*(?:\s|$)/;
+const COMMAND_TITLE_PATTERN = /^\/[A-Za-z][A-Za-z0-9_-]*(?:\s|$)/;
+const GOAL_WORKFLOW_PATTERN = /^\/goal(?:\s|$)/i;
 
 interface SessionTitleSource {
   title?: string | null;
@@ -22,6 +23,12 @@ export function isSlashCommandSessionTitle(
 ): boolean {
   const trimmedTitle = title?.trim();
   if (!trimmedTitle) return false;
+
+  // Keep /goal workflows in the regular session library. Dollar-prefixed skill
+  // invocations are regular sessions too, so only slash commands match below.
+  if (GOAL_WORKFLOW_PATTERN.test(trimmedTitle)) {
+    return false;
+  }
 
   return (
     COMMAND_MESSAGE_TAG_PATTERN.test(trimmedTitle) ||

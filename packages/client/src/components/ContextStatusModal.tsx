@@ -1,4 +1,5 @@
 import type {
+  ContextCategoryEntry,
   ContextCumulativeUsage,
   ContextStatusResponse,
 } from "@yep-anywhere/shared";
@@ -87,8 +88,40 @@ export function ContextStatusModal({
 function ContextStatusContent({ data }: { data: ContextStatusResponse }) {
   const { t } = useI18n();
 
+  if (data.source === "native") {
+    const usage = data.contextUsage;
+    return (
+      <div className="context-status-body">
+        <SourceBadge source="native" />
+        {usage?.contextWindow ? (
+          <>
+            <HeroMeter
+              percentage={usage.percentage}
+              used={usage.inputTokens}
+              total={usage.contextWindow}
+              model={data.model}
+              modelLabel={t("processInfoLabelModel")}
+            />
+            <CursorCategories
+              categories={usage.categories}
+              maxTokens={usage.contextWindow}
+            />
+            <p className="context-status-hint">
+              {t("contextBreakdownCursorHint")}
+            </p>
+          </>
+        ) : (
+          <p className="context-status-hint">
+            {t("contextBreakdownCursorUnavailable")}
+          </p>
+        )}
+      </div>
+    );
+  }
+
   if (data.source === "jsonl") {
     const used = data.contextUsage?.inputTokens ?? 0;
+    const unknown = data.contextUsage?.unknown === true;
     const cw = data.contextWindow;
     const pct = cw > 0 ? Math.round((used / cw) * 100) : 0;
     return (
@@ -100,7 +133,11 @@ function ContextStatusContent({ data }: { data: ContextStatusResponse }) {
           total={cw}
           model={data.model}
           modelLabel={t("processInfoLabelModel")}
+          unknown={unknown}
         />
+        {unknown && (
+          <p className="context-status-hint">{t("contextTooltipUnknown")}</p>
+        )}
         <CumulativeUsageSection usage={data.cumulativeUsage} />
         {!data.contextWindowFromCache && (
           <p className="context-status-hint">
@@ -150,18 +187,20 @@ function ContextStatusContent({ data }: { data: ContextStatusResponse }) {
 
       <CumulativeUsageSection usage={data.cumulativeUsage} />
 
-      <Section heading={t("contextCategoryHeading")}>
-        <TokenRowList
-          rows={sortedCategories.map((c) => ({
-            key: c.name,
-            label: c.name,
-            tokens: c.tokens,
-            color: c.color || undefined,
-          }))}
-          maxTokens={data.maxTokens}
-          showBar
-        />
-      </Section>
+      {sortedCategories.length > 0 && (
+        <Section heading={t("contextCategoryHeading")}>
+          <TokenRowList
+            rows={sortedCategories.map((c) => ({
+              key: c.name,
+              label: c.name,
+              tokens: c.tokens,
+              color: c.color || undefined,
+            }))}
+            maxTokens={data.maxTokens}
+            showBar
+          />
+        </Section>
+      )}
 
       {data.mcpTools.length > 0 && (
         <Section heading={t("contextMcpHeading")}>
@@ -236,6 +275,19 @@ interface HeroMeterProps {
   modelLabel: string;
   rawMax?: number;
   rawMaxLabel?: string;
+  /** Fill level not known yet (after compaction); show `?` instead of 0. */
+  unknown?: boolean;
+}
+
+/**
+ * Providers disagree on percentage precision: Claude/Codex round server-side,
+ * while Pi forwards the raw float from `get_session_stats` (e.g. 50.2158).
+ * Render at most one decimal so the hero number stays readable, and drop a
+ * trailing `.0` so already-rounded providers look unchanged.
+ */
+function formatPercent(value: number): string {
+  const rounded = Math.round(value * 10) / 10;
+  return Number.isInteger(rounded) ? `${rounded}` : rounded.toFixed(1);
 }
 
 function HeroMeter({
@@ -246,17 +298,18 @@ function HeroMeter({
   modelLabel,
   rawMax,
   rawMaxLabel,
+  unknown = false,
 }: HeroMeterProps) {
-  const clamped = Math.max(0, Math.min(100, percentage));
+  const clamped = unknown ? 0 : Math.max(0, Math.min(100, percentage));
   const severity = clamped >= 90 ? "danger" : clamped >= 75 ? "warn" : "normal";
   return (
     <div className="context-status-hero">
       <div className="context-status-hero-numbers">
         <span className={`context-status-percent-big severity-${severity}`}>
-          {clamped}%
+          {unknown ? "?" : `${formatPercent(Math.max(0, percentage))}%`}
         </span>
         <span className="context-status-fraction">
-          {formatTokens(used)} / {formatTokens(total)}
+          {unknown ? "?" : formatTokens(used)} / {formatTokens(total)}
         </span>
       </div>
       <div className="context-status-hero-bar" aria-hidden="true">
@@ -423,13 +476,58 @@ function CumulativeUsageSection({
   );
 }
 
-function SourceBadge({ source }: { source: "sdk" | "jsonl" }) {
+const CURSOR_CATEGORY_KEYS = {
+  system_prompt: "contextCursorSystemPrompt",
+  tools: "contextCursorTools",
+  rules: "contextCursorRules",
+  skills: "contextCursorSkills",
+  mcp: "contextCursorMcp",
+  subagents: "contextCursorSubagents",
+  summarized_conversation: "contextCursorSummarizedConversation",
+  conversation: "contextCursorConversation",
+} as const;
+
+function CursorCategories({
+  categories,
+  maxTokens,
+}: {
+  categories?: ContextCategoryEntry[];
+  maxTokens: number;
+}) {
+  const { t } = useI18n();
+  if (!categories?.length) return null;
+  return (
+    <Section heading={t("contextCategoryHeading")}>
+      <TokenRowList
+        rows={categories.map((category) => {
+          const key =
+            category.id && Object.hasOwn(CURSOR_CATEGORY_KEYS, category.id)
+              ? CURSOR_CATEGORY_KEYS[
+                  category.id as keyof typeof CURSOR_CATEGORY_KEYS
+                ]
+              : undefined;
+          return {
+            key: category.id ?? category.name,
+            label: key ? t(key) : category.name,
+            tokens: category.tokens,
+          };
+        })}
+        maxTokens={maxTokens}
+        showBar
+      />
+    </Section>
+  );
+}
+
+function SourceBadge({ source }: { source: ContextStatusResponse["source"] }) {
   const { t } = useI18n();
   return (
     <span className={`context-status-source-badge source-${source}`}>
       {source === "sdk"
         ? t("contextBreakdownSourceSDK")
-        : t("contextBreakdownSourceEstimate")}
+        : source === "native"
+          ? t("contextBreakdownSourceNative")
+          : t("contextBreakdownSourceEstimate")}
     </span>
   );
 }

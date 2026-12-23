@@ -1,62 +1,42 @@
-import { readFile, realpath, stat } from "node:fs/promises";
-import { extname, sep } from "node:path";
-import { parseLineColumn } from "@yep-anywhere/shared";
+import { isTextFilePath } from "@yep-anywhere/shared";
 import { Hono } from "hono";
-import { renderMarkdownToHtml } from "../augments/markdown-augments.js";
+import {
+  FilePreviewError,
+  MAX_INLINE_TEXT_BYTES,
+  buildFilePreview,
+  openPreviewFile,
+  resolvePreviewPath,
+} from "../file-preview/index.js";
 
 interface LocalFileDeps {
-  allowedPaths: string[];
   maxInlineSizeBytes?: number;
+  /** Optional reverse-proxy URL prefix (e.g. "/yep") for browser viewer redirects. */
+  basePath?: string;
 }
 
-const MAX_INLINE_SIZE = 1024 * 1024;
-
-const TEXT_FILE_MIME_TYPES: Record<string, string> = {
-  ".md": "text/markdown",
-  ".markdown": "text/markdown",
-  ".txt": "text/plain",
-};
-
-function isMarkdownPath(path: string): boolean {
-  const ext = extname(path).toLowerCase();
-  return ext === ".md" || ext === ".markdown";
-}
-
-function isWithinAllowedPath(filePath: string, allowedPath: string): boolean {
-  const prefix =
-    allowedPath.endsWith(sep) && allowedPath !== sep
-      ? allowedPath.slice(0, -1)
-      : allowedPath;
-  return filePath === prefix || filePath.startsWith(`${prefix}${sep}`);
+function isBrowserHtmlNavigation(
+  acceptHeader: string | undefined,
+  secFetchMode: string | undefined,
+): boolean {
+  if (secFetchMode === "navigate") return true;
+  if (!acceptHeader) return false;
+  const lower = acceptHeader.toLowerCase();
+  return lower.includes("text/html") && !lower.startsWith("application/json");
 }
 
 /**
- * Create routes for serving small local text files from explicit safe roots.
+ * Serve small local text files readable by the server, regardless of project
+ * or session. This route uses the application's normal API authentication.
  *
- * Security: This route intentionally supports only .md/.markdown/.txt files,
- * requires an absolute path under an allowed directory, resolves symlinks, and
- * refuses large files. Project-local source files should continue to use the
- * project file API, which is scoped by project id.
+ * Kept for URLs embedded in rendered markdown (`.local-file-link`); new code
+ * should use `/api/fs/preview`. Direct browser navigations redirect to the
+ * standalone `/file` viewer so PDFs, Office docs, media, and text all open
+ * cleanly; programmatic JSON requests keep the legacy JSON payload.
  */
-export function createLocalFileRoutes(deps: LocalFileDeps) {
+export function createLocalFileRoutes(deps: LocalFileDeps = {}) {
   const routes = new Hono();
-  const maxInlineSizeBytes = deps.maxInlineSizeBytes ?? MAX_INLINE_SIZE;
-
-  let resolvedAllowedPaths: string[] | null = null;
-  async function getAllowedPaths(): Promise<string[]> {
-    if (!resolvedAllowedPaths) {
-      resolvedAllowedPaths = await Promise.all(
-        deps.allowedPaths.map(async (p) => {
-          try {
-            return await realpath(p);
-          } catch {
-            return p;
-          }
-        }),
-      );
-    }
-    return resolvedAllowedPaths;
-  }
+  const maxInlineSizeBytes = deps.maxInlineSizeBytes ?? MAX_INLINE_TEXT_BYTES;
+  const basePath = (deps.basePath ?? "").replace(/\/$/, "");
 
   routes.get("/", async (c) => {
     const rawPath = c.req.query("path");
@@ -64,71 +44,63 @@ export function createLocalFileRoutes(deps: LocalFileDeps) {
       return c.json({ error: "Missing path parameter" }, 400);
     }
 
-    const parsed = parseLineColumn(rawPath);
-    const filePath = parsed.path;
-    if (!filePath.startsWith("/")) {
-      return c.json({ error: "Path must be absolute" }, 400);
-    }
-
-    const mimeType = TEXT_FILE_MIME_TYPES[extname(filePath).toLowerCase()];
-    if (!mimeType) {
-      return c.json({ error: "Not a supported local text file type" }, 400);
-    }
-
-    let resolvedPath: string;
-    try {
-      resolvedPath = await realpath(filePath);
-    } catch {
-      return c.json({ error: "File not found" }, 404);
-    }
-
-    const allowed = await getAllowedPaths();
     if (
-      !allowed.some((allowedPath) =>
-        isWithinAllowedPath(resolvedPath, allowedPath),
+      isBrowserHtmlNavigation(
+        c.req.header("accept"),
+        c.req.header("sec-fetch-mode"),
       )
     ) {
-      return c.json({ error: "Path not in allowed directories" }, 403);
+      const params = new URLSearchParams({ path: rawPath });
+      const line = c.req.query("line");
+      if (line) params.set("line", line);
+      const lineEnd = c.req.query("lineEnd");
+      if (lineEnd) params.set("lineEnd", lineEnd);
+      return c.redirect(`${basePath}/file?${params.toString()}`, 302);
     }
 
-    const stats = await stat(resolvedPath);
-    if (!stats.isFile()) {
-      return c.json({ error: "Not a file" }, 404);
-    }
-
-    if (stats.size > maxInlineSizeBytes) {
-      return c.json({ error: "File too large" }, 413);
-    }
-
-    let content: string;
     try {
-      content = await readFile(resolvedPath, "utf-8");
-    } catch {
-      return c.json({ error: "Failed to read file" }, 500);
-    }
-
-    let renderedMarkdownHtml: string | undefined;
-    if (isMarkdownPath(resolvedPath)) {
-      try {
-        renderedMarkdownHtml = await renderMarkdownToHtml(content);
-      } catch {
-        // Plain text still renders if markdown rendering fails.
+      if (!rawPath.trim().startsWith("/")) {
+        return c.json({ error: "Path must be absolute" }, 400);
       }
-    }
+      const resolved = await resolvePreviewPath(rawPath);
+      const filePath = resolved.absolutePath;
+      if (!isTextFilePath(filePath)) {
+        return c.json({ error: "Not a supported local text file type" }, 400);
+      }
 
-    return c.json({
-      metadata: {
-        path: filePath,
-        size: stats.size,
-        mimeType,
-        isText: true,
-      },
-      content,
-      rawUrl: `/api/local-file?path=${encodeURIComponent(filePath)}`,
-      renderedMarkdownHtml,
-      lineNumber: parsed.line,
-      columnNumber: parsed.column,
-    });
+      let file: Awaited<ReturnType<typeof openPreviewFile>>;
+      try {
+        file = await openPreviewFile(filePath);
+      } catch (error) {
+        if (error instanceof FilePreviewError && error.status === 400) {
+          return c.json({ error: "Not a file" }, 404);
+        }
+        return c.json({ error: "File not found" }, 404);
+      }
+      if (file.stats.size > maxInlineSizeBytes) {
+        return c.json({ error: "File too large" }, 413);
+      }
+
+      const preview = await buildFilePreview(file, {
+        displayPath: filePath,
+        rawUrl: `/api/fs/raw?path=${encodeURIComponent(filePath)}`,
+        renderMarkdown: true,
+      });
+      if (preview.content === undefined) {
+        return c.json({ error: "Failed to read file" }, 500);
+      }
+
+      return c.json({
+        ...preview,
+        lineNumber: resolved.line,
+        columnNumber: resolved.column,
+      });
+    } catch (error) {
+      if (error instanceof FilePreviewError) {
+        return c.json(error.toJSON(), error.status);
+      }
+      return c.json({ error: "Internal error" }, 500);
+    }
   });
 
   return routes;

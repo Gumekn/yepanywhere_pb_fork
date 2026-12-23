@@ -1,82 +1,142 @@
-# Install a Windows Scheduled Task that starts Yep Anywhere at user logon.
-#
-# Windows counterpart of scripts/install-launchagents.sh (macOS LaunchAgent).
-# The LaunchAgent runs with RunAtLoad + KeepAlive in the user's gui domain; here
-# we use a logon-triggered Scheduled Task scoped to the current user, with
-# "restart on failure" to approximate launchd's KeepAlive.
-#
-# Usage:
-#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-task-scheduler.ps1
-#   (optionally with --no-start to register without starting immediately)
+﻿# 为 Yep Anywhere 注册当前用户的生产计划任务。
+# 默认启用登录自启动；--manual-only 只保留可人工启动的任务动作。
 
 $ErrorActionPreference = "Stop"
 
-$TaskName = "YepAnywhereServer"
+$TaskName = if ($env:YEP_TASK_NAME) { $env:YEP_TASK_NAME } else { "YepAnywhereServer" }
+if ([Management.Automation.WildcardPattern]::ContainsWildcardCharacters($TaskName)) {
+  throw "YEP_TASK_NAME 不能包含通配符"
+}
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $RepoRoot = Resolve-Path (Join-Path $ScriptDir "..")
+$WatchdogScript = Join-Path $ScriptDir "watch-yepanywhere.ps1"
 $CliJs = Join-Path $RepoRoot "dist/npm-package/dist/cli.js"
-$ServerPort = if ($env:YEP_DEPLOY_PORT) { $env:YEP_DEPLOY_PORT } else { "8022" }
-$StartNow = $true
+. (Join-Path $ScriptDir "service-config.ps1")
+$ServiceConfigPath = if ($env:YEP_SERVICE_CONFIG_PATH) {
+  $env:YEP_SERVICE_CONFIG_PATH
+} else {
+  Join-Path $env:USERPROFILE ".yep-anywhere/service-config.json"
+}
+$EnableAutostart = $true
 
-foreach ($a in $args) {
-  if ($a -eq "--no-start") { $StartNow = $false }
-  elseif ($a -eq "-h" -or $a -eq "--help") {
-    Write-Host "Install Yep Anywhere logon Scheduled Task.`nOptions:`n  --no-start   Register without starting the task immediately"
-    exit 0
+foreach ($arg in $args) {
+  switch ($arg) {
+    "--manual-only" { $EnableAutostart = $false }
+    "--enable-autostart" { $EnableAutostart = $true }
+    "--no-start" { } # 兼容旧参数；注册任务从不隐式启动当前实例。
+    "-h" {
+      Write-Host "用法：install-task-scheduler.ps1 [--manual-only|--enable-autostart]"
+      exit 0
+    }
+    "--help" {
+      Write-Host "用法：install-task-scheduler.ps1 [--manual-only|--enable-autostart]"
+      exit 0
+    }
+    default {
+      Write-Host "错误：未知参数 $arg" -ForegroundColor Red
+      exit 2
+    }
   }
 }
 
 if (-not (Test-Path $CliJs)) {
-  Write-Host "ERROR: bundled CLI not found at $CliJs" -ForegroundColor Red
-  Write-Host "Run 'pnpm build:bundle' (or 'pnpm deploy --server-only') once to build dist/npm-package, then retry." -ForegroundColor Red
+  Write-Host "错误：未找到生产 Bundle：$CliJs" -ForegroundColor Red
+  Write-Host "请先执行重构建，再配置生产计划任务。" -ForegroundColor Red
+  exit 1
+}
+if (-not (Test-Path $WatchdogScript)) {
+  Write-Host "错误：未找到生产 watchdog：$WatchdogScript" -ForegroundColor Red
   exit 1
 }
 
-# Resolve node.exe. The S4U task runs without the user's PATH, so we must bake
-# an absolute path resolved at install time into the task action.
-$nodeExe = $env:YEP_NODE_EXE
-if (-not $nodeExe -or -not (Test-Path $nodeExe)) {
-  $nodeExe = (Get-Command node -ErrorAction SilentlyContinue).Source
+$existingConfig = $null
+if (Test-Path $ServiceConfigPath) {
+  try {
+    $existingConfig = Get-Content -LiteralPath $ServiceConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-ServiceConfigSchema $existingConfig $ServiceConfigPath
+  } catch {
+    Write-Host "错误：生产服务配置损坏或字段无效：$ServiceConfigPath" -ForegroundColor Red
+    exit 1
+  }
 }
-if (-not $nodeExe -or -not (Test-Path $nodeExe)) {
-  $wbNode = "C:\Users\Administrator\.workbuddy\binaries\node\versions\22.22.2\node.exe"
-  if (Test-Path $wbNode) { $nodeExe = $wbNode }
+
+function Get-ConfiguredValue($environmentValue, $propertyName, $defaultValue) {
+  if ($null -ne $environmentValue -and [string]$environmentValue -ne "") {
+    return [string]$environmentValue
+  }
+  if ($existingConfig -and $null -ne $existingConfig.$propertyName -and [string]$existingConfig.$propertyName -ne "") {
+    return [string]$existingConfig.$propertyName
+  }
+  return $defaultValue
 }
-if (-not $nodeExe -or -not (Test-Path $nodeExe)) {
-  Write-Host "ERROR: node.exe not found. Set `$env:YEP_NODE_EXE or install node." -ForegroundColor Red
+
+$serviceConfig = [pscustomobject][ordered]@{
+  Version = 1
+  ServerPort = Get-ConfiguredValue $env:YEP_DEPLOY_PORT "ServerPort" "8022"
+  BasePath = Get-ConfiguredValue $env:YEP_DEPLOY_BASE_PATH "BasePath" "/"
+  Profile = Get-ConfiguredValue $env:YEP_ANYWHERE_PROFILE "Profile" $null
+  DataDir = Get-ConfiguredValue $env:YEP_ANYWHERE_DATA_DIR "DataDir" $null
+  AllowedImagePaths = Get-ConfiguredValue $env:ALLOWED_IMAGE_PATHS "AllowedImagePaths" $null
+  ReportsDir = Get-ConfiguredValue $env:YEP_REPORTS_DIR "ReportsDir" $null
+  CodexPort = Get-ConfiguredValue $env:YEP_CODEX_BRIDGE_PORT "CodexPort" "4510"
+  ClaudePort = Get-ConfiguredValue $env:YEP_CLAUDE_BRIDGE_PORT "ClaudePort" "4520"
+}
+try {
+  Assert-ServiceConfigSchema $serviceConfig $ServiceConfigPath
+} catch {
+  Write-Host "错误：生产服务配置字段无效：$_" -ForegroundColor Red
   exit 1
 }
+$configParent = Split-Path -Parent $ServiceConfigPath
+New-Item -ItemType Directory -Force -Path $configParent | Out-Null
+$configTemp = "$ServiceConfigPath.tmp.$([guid]::NewGuid().ToString('N'))"
+try {
+  $configJson = $serviceConfig | ConvertTo-Json -Depth 4
+  [IO.File]::WriteAllText($configTemp, $configJson, (New-Object Text.UTF8Encoding($false)))
+  Move-Item -LiteralPath $configTemp -Destination $ServiceConfigPath -Force
+} finally {
+  if (Test-Path $configTemp) { Remove-Item -LiteralPath $configTemp -Force -ErrorAction SilentlyContinue }
+}
 
-# Runtime env vars must live at Machine scope: an S4U task does not load the
-# user profile, so user-level env (and the spawning shell's env) is invisible.
-[Environment]::SetEnvironmentVariable("NODE_ENV", "production", "Machine")
-[Environment]::SetEnvironmentVariable("NODE_OPTIONS", "--use-system-ca", "Machine")
-[Environment]::SetEnvironmentVariable("LOG_TO_FILE", "true", "Machine")
-[Environment]::SetEnvironmentVariable("LOG_LEVEL", "info", "Machine")
+if ($ServiceConfigPath.Contains('"')) {
+  throw "服务配置路径不能包含双引号：$ServiceConfigPath"
+}
 
-$action = New-ScheduledTaskAction -Execute $nodeExe -Argument "`"$CliJs`" --port $ServerPort --host 0.0.0.0" -WorkingDirectory $RepoRoot
-$logonTrig = New-ScheduledTaskTrigger -AtLogOn
-$selfHeal = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 10) -RepetitionDuration (New-TimeSpan -Days 365)
+$powershellExe = (Get-Command powershell.exe).Source
+$argument = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$WatchdogScript`" -ConfigPath `"$ServiceConfigPath`""
+$action = New-ScheduledTaskAction `
+  -Execute $powershellExe `
+  -Argument $argument `
+  -WorkingDirectory $RepoRoot
 $settings = New-ScheduledTaskSettingsSet `
-  -Hidden `
   -AllowStartIfOnBatteries `
   -DontStopIfGoingOnBatteries `
-  -RestartCount 3 `
+  -MultipleInstances IgnoreNew `
+  -RestartCount 999 `
   -RestartInterval (New-TimeSpan -Minutes 1) `
-  -ExecutionTimeLimit (New-TimeSpan -Hours 0) `
-  -MultipleInstances IgnoreNew
+  -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+$principal = New-ScheduledTaskPrincipal `
+  -UserId "$env:USERDOMAIN\$env:USERNAME" `
+  -LogonType Interactive `
+  -RunLevel Limited
 
-# S4U: run whether or not the user is logged on, with no console window to close.
-$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType S4U -RunLevel Limited
-
-Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($logonTrig, $selfHeal) -Settings $settings -Principal $principal -Force | Out-Null
-
-Write-Host "==> Installed Scheduled Task '$TaskName' (logon + 10-min self-heal, S4U, hidden)." -ForegroundColor Green
-Write-Host "    launches: $nodeExe $CliJs --port $ServerPort --host 0.0.0.0" -ForegroundColor DarkGray
-Write-Host "    logs:     $env:USERPROFILE\.yep-anywhere\logs\*.log" -ForegroundColor DarkGray
-
-if ($StartNow) {
-  Write-Host "==> Starting task now ..." -ForegroundColor Green
-  Start-ScheduledTask -TaskName $TaskName
-  Write-Host "    Task started. The server will launch in the background." -ForegroundColor DarkGray
+$register = @{
+  TaskName = $TaskName
+  Action = $action
+  Settings = $settings
+  Principal = $principal
+  Force = $true
 }
+if ($EnableAutostart) {
+  $register.Trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+}
+
+Register-ScheduledTask @register | Out-Null
+
+if ($EnableAutostart) {
+  Write-Host "已启用生产模式登录自启动：$TaskName" -ForegroundColor Green
+} else {
+  Write-Host "已注册生产任务（登录自启动关闭）：$TaskName" -ForegroundColor Green
+}
+Write-Host "任务动作：$WatchdogScript" -ForegroundColor DarkGray
+Write-Host "注册操作不会启动或停止当前生产实例。" -ForegroundColor DarkGray

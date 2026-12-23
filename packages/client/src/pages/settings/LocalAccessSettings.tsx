@@ -1,7 +1,12 @@
-import { useState } from "react";
-import { api } from "../../api/client";
-import { AllowedHostsManager } from "../../components/AllowedHostsManager";
+import { useCallback, useEffect, useState } from "react";
+import {
+  type AuthSessionInfo,
+  type PairingTokenResponse,
+  api,
+} from "../../api/client";
 import { FilterDropdown } from "../../components/FilterDropdown";
+import { QRCode } from "../../components/QRCode";
+import { SettingsFormSkeleton } from "../../components/SettingsSkeleton";
 import { useOptionalAuth } from "../../contexts/AuthContext";
 import {
   MOBILE_SHELL_NODES,
@@ -16,8 +21,14 @@ import { useI18n } from "../../i18n";
 
 function MobileShellChannelSettings() {
   const { t } = useI18n();
-  const { isMobileShell, channel, nodeOrigin, setChannel, setNode } =
-    useMobileShellChannel();
+  const {
+    isMobileShell,
+    channel,
+    nodeOrigin,
+    setChannel,
+    setNode,
+    openConnectionSettings,
+  } = useMobileShellChannel();
 
   if (!isMobileShell) return null;
 
@@ -29,6 +40,13 @@ function MobileShellChannelSettings() {
             <strong>{t("localAccessMobileNodeTitle")}</strong>
             <p>{t("localAccessMobileNodeDescription")}</p>
           </div>
+          <button
+            type="button"
+            className="settings-button"
+            onClick={openConnectionSettings}
+          >
+            {t("localAccessMobileShellSettings")}
+          </button>
         </div>
         <div
           className="settings-mobile-node-options"
@@ -74,6 +92,321 @@ function MobileShellChannelSettings() {
   );
 }
 
+function summarizeUserAgent(userAgent?: string): string {
+  if (!userAgent) return "Unknown device";
+  const isAndroid = /Android/i.test(userAgent);
+  const isIphone = /iPhone/i.test(userAgent);
+  const isIpad = /iPad/i.test(userAgent);
+  const isMac = /Macintosh|Mac OS X/i.test(userAgent);
+  const isWin = /Windows/i.test(userAgent);
+  const isLinux = /Linux/i.test(userAgent) && !isAndroid;
+
+  const osLabel = isIphone
+    ? "iPhone"
+    : isIpad
+      ? "iPad"
+      : isAndroid
+        ? "Android"
+        : isMac
+          ? "macOS"
+          : isWin
+            ? "Windows"
+            : isLinux
+              ? "Linux"
+              : "Device";
+
+  const browserLabel = /; wv\)/i.test(userAgent)
+    ? "App WebView"
+    : /Edg\//i.test(userAgent)
+      ? "Edge"
+      : /Chrome\//i.test(userAgent) && !/Edg\//i.test(userAgent)
+        ? "Chrome"
+        : /Firefox\//i.test(userAgent)
+          ? "Firefox"
+          : /Safari\//i.test(userAgent)
+            ? "Safari"
+            : "Browser";
+
+  return `${osLabel} · ${browserLabel}`;
+}
+
+function formatSessionTimestamp(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function DevicePairingAndSessions({
+  onSignedOutAll,
+}: {
+  onSignedOutAll: () => void;
+}) {
+  const { t } = useI18n();
+  const [pairing, setPairing] = useState<PairingTokenResponse | null>(null);
+  const [pairingSecondsLeft, setPairingSecondsLeft] = useState(0);
+  const [pairingLoading, setPairingLoading] = useState(false);
+  const [pairingCopied, setPairingCopied] = useState(false);
+  const [pairingError, setPairingError] = useState<string | null>(null);
+
+  const [sessions, setSessions] = useState<AuthSessionInfo[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState(true);
+  const [sessionsError, setSessionsError] = useState<string | null>(null);
+  const [busySessionId, setBusySessionId] = useState<string | null>(null);
+  const [signingOutOthers, setSigningOutOthers] = useState(false);
+
+  const loadSessions = useCallback(async () => {
+    setSessionsLoading(true);
+    setSessionsError(null);
+    try {
+      const res = await api.listAuthSessions();
+      setSessions(res.sessions);
+    } catch (err) {
+      setSessionsError(
+        err instanceof Error ? err.message : t("localAccessSessionsLoadError"),
+      );
+    } finally {
+      setSessionsLoading(false);
+    }
+  }, [t]);
+
+  useEffect(() => {
+    void loadSessions();
+  }, [loadSessions]);
+
+  useEffect(() => {
+    if (!pairing) {
+      setPairingSecondsLeft(0);
+      return;
+    }
+    const updateRemaining = () => {
+      const remaining = Math.max(
+        0,
+        Math.ceil((new Date(pairing.expiresAt).getTime() - Date.now()) / 1000),
+      );
+      setPairingSecondsLeft(remaining);
+      if (remaining === 0) {
+        setPairing(null);
+      }
+    };
+    updateRemaining();
+    const timer = window.setInterval(updateRemaining, 1000);
+    return () => window.clearInterval(timer);
+  }, [pairing]);
+
+  const handleGeneratePairing = async () => {
+    setPairingLoading(true);
+    setPairingError(null);
+    setPairingCopied(false);
+    try {
+      const result = await api.createPairingToken();
+      setPairing(result);
+    } catch (err) {
+      setPairingError(
+        err instanceof Error
+          ? err.message
+          : t("localAccessPairingCreateFailed"),
+      );
+    } finally {
+      setPairingLoading(false);
+    }
+  };
+
+  const pairingUrl = pairing
+    ? `${window.location.origin}${pairing.loginPath}`
+    : null;
+
+  const handleCopyPairingUrl = async () => {
+    if (!pairingUrl) return;
+    try {
+      await navigator.clipboard.writeText(pairingUrl);
+      setPairingCopied(true);
+      window.setTimeout(() => setPairingCopied(false), 2000);
+    } catch {
+      setPairingError(t("localAccessPairingCopyFailed"));
+    }
+  };
+
+  const handleRevokeSession = async (id: string, isCurrent: boolean) => {
+    setBusySessionId(id);
+    setSessionsError(null);
+    try {
+      await api.revokeAuthSession(id);
+      if (isCurrent) {
+        onSignedOutAll();
+        return;
+      }
+      setSessions((prev) => prev.filter((item) => item.id !== id));
+    } catch (err) {
+      setSessionsError(
+        err instanceof Error
+          ? err.message
+          : t("localAccessSessionRevokeFailed"),
+      );
+    } finally {
+      setBusySessionId(null);
+    }
+  };
+
+  const handleSignOutOthers = async () => {
+    setSigningOutOthers(true);
+    setSessionsError(null);
+    try {
+      await api.logoutAllAuthSessions(false);
+      await loadSessions();
+    } catch (err) {
+      setSessionsError(
+        err instanceof Error
+          ? err.message
+          : t("localAccessSessionRevokeFailed"),
+      );
+    } finally {
+      setSigningOutOthers(false);
+    }
+  };
+
+  const hasOtherSessions = sessions.some((item) => !item.isCurrent);
+
+  return (
+    <>
+      <div className="settings-group">
+        <div className="settings-item settings-item-stacked">
+          <div className="settings-item-row">
+            <div className="settings-item-info">
+              <strong>{t("localAccessPairingTitle")}</strong>
+              <p>{t("localAccessPairingDescription")}</p>
+            </div>
+            <button
+              type="button"
+              className="settings-button"
+              disabled={pairingLoading}
+              onClick={() => void handleGeneratePairing()}
+            >
+              {pairingLoading
+                ? t("localAccessPairingGenerating")
+                : pairing
+                  ? t("localAccessPairingRegenerate")
+                  : t("localAccessPairingGenerate")}
+            </button>
+          </div>
+
+          {pairingError && <p className="form-error">{pairingError}</p>}
+
+          {pairing && pairingUrl && (
+            <div className="pairing-qr-card">
+              <div className="pairing-qr-frame">
+                <QRCode value={pairingUrl} size={180} />
+              </div>
+              <div className="pairing-qr-details">
+                <p className="pairing-qr-countdown">
+                  {t("localAccessPairingCountdown", {
+                    seconds: pairingSecondsLeft,
+                  })}
+                </p>
+                <p className="pairing-qr-hint">
+                  {t("localAccessPairingSingleUseHint")}
+                </p>
+                <div className="pairing-qr-actions">
+                  <button
+                    type="button"
+                    className="settings-button"
+                    onClick={() => void handleCopyPairingUrl()}
+                  >
+                    {pairingCopied
+                      ? t("localAccessPairingCopied")
+                      : t("localAccessPairingCopyLink")}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="settings-group">
+        <div className="settings-item settings-item-stacked">
+          <div className="settings-item-row">
+            <div className="settings-item-info">
+              <strong>{t("localAccessSessionsTitle")}</strong>
+              <p>{t("localAccessSessionsDescription")}</p>
+            </div>
+            {hasOtherSessions && (
+              <button
+                type="button"
+                className="settings-button settings-button-danger"
+                disabled={signingOutOthers}
+                onClick={() => void handleSignOutOthers()}
+              >
+                {signingOutOthers
+                  ? t("localAccessSessionsSigningOut")
+                  : t("localAccessSessionsSignOutOthers")}
+              </button>
+            )}
+          </div>
+
+          {sessionsError && <p className="form-error">{sessionsError}</p>}
+
+          {sessionsLoading ? (
+            <p className="form-hint">{t("localAccessLoading")}</p>
+          ) : sessions.length === 0 ? (
+            <p className="form-hint">{t("localAccessSessionsEmpty")}</p>
+          ) : (
+            <div className="auth-sessions-list">
+              {sessions.map((session) => (
+                <div key={session.id} className="auth-session-row">
+                  <div className="auth-session-meta">
+                    <div className="auth-session-title">
+                      <span>
+                        {session.deviceLabel ||
+                          summarizeUserAgent(session.userAgent)}
+                      </span>
+                      {session.isCurrent && (
+                        <span className="settings-status-badge settings-status-detected">
+                          {t("localAccessSessionCurrentBadge")}
+                        </span>
+                      )}
+                      <span className="auth-session-method-badge">
+                        {session.authMethod === "pairing"
+                          ? t("localAccessSessionMethodPairing")
+                          : t("localAccessSessionMethodPassword")}
+                      </span>
+                    </div>
+                    <p className="auth-session-dates">
+                      {t("localAccessSessionLastActive", {
+                        time: formatSessionTimestamp(session.lastActiveAt),
+                      })}{" "}
+                      ·{" "}
+                      {t("localAccessSessionExpires", {
+                        time: formatSessionTimestamp(session.expiresAt),
+                      })}
+                    </p>
+                  </div>
+                  {!session.isCurrent && (
+                    <button
+                      type="button"
+                      className="settings-button settings-button-danger"
+                      disabled={busySessionId === session.id}
+                      onClick={() =>
+                        void handleRevokeSession(session.id, session.isCurrent)
+                      }
+                    >
+                      {t("localAccessSessionRevoke")}
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </>
+  );
+}
+
 export function LocalAccessSettings() {
   const { t } = useI18n();
   const auth = useOptionalAuth();
@@ -102,7 +435,7 @@ export function LocalAccessSettings() {
 
   // Allowed hosts form state
   const [allowAllHostsToggle, setAllowAllHostsToggle] = useState(false);
-  const [customHosts, setCustomHosts] = useState<string[]>([]);
+  const [allowedHostsText, setAllowedHostsText] = useState("");
 
   // Form state
   const [formError, setFormError] = useState<string | null>(null);
@@ -121,17 +454,10 @@ export function LocalAccessSettings() {
     const ah = serverSettings.allowedHosts;
     if (ah === "*") {
       setAllowAllHostsToggle(true);
-      setCustomHosts([]);
+      setAllowedHostsText("");
     } else {
       setAllowAllHostsToggle(false);
-      // 将逗号分隔的字符串转换为数组
-      const hosts = ah
-        ? ah
-            .split(",")
-            .map((h) => h.trim())
-            .filter(Boolean)
-        : [];
-      setCustomHosts(hosts);
+      setAllowedHostsText(ah ?? "");
     }
     setFormInitialized(true);
   }
@@ -139,11 +465,11 @@ export function LocalAccessSettings() {
   // Compute the effective allowedHosts value for comparison/saving
   const getAllowedHostsValue = (
     toggle: boolean,
-    hosts: string[],
+    text: string,
   ): string | undefined => {
     if (toggle) return "*";
-    const hostsString = hosts.join(",");
-    return hostsString || undefined;
+    const trimmed = text.trim();
+    return trimmed || undefined;
   };
 
   // Track changes - includes auth and allowed hosts changes
@@ -154,7 +480,7 @@ export function LocalAccessSettings() {
     newRequirePassword: boolean,
     newPassword: string,
     newAllowAllHosts: boolean,
-    newCustomHosts: string[],
+    newAllowedHostsText: string,
     newLocalhostOpen: boolean,
   ) => {
     if (!binding || !auth || !serverSettings) return false;
@@ -164,7 +490,10 @@ export function LocalAccessSettings() {
     const authChanged = newRequirePassword !== auth.authEnabled;
     const passwordEntered = newPassword.length > 0;
     const localhostOpenChanged = newLocalhostOpen !== auth.localhostOpen;
-    const newValue = getAllowedHostsValue(newAllowAllHosts, newCustomHosts);
+    const newValue = getAllowedHostsValue(
+      newAllowAllHosts,
+      newAllowedHostsText,
+    );
     const oldValue = serverSettings.allowedHosts;
     const allowedHostsChanged = (newValue ?? "") !== (oldValue ?? "");
     return (
@@ -186,7 +515,7 @@ export function LocalAccessSettings() {
     requirePw?: boolean;
     password?: string;
     allowAll?: boolean;
-    customHosts?: string[];
+    hostsText?: string;
     localhostOpen?: boolean;
   }) => {
     setHasChanges(
@@ -197,7 +526,7 @@ export function LocalAccessSettings() {
         overrides.requirePw ?? requirePassword,
         overrides.password ?? authPassword,
         overrides.allowAll ?? allowAllHostsToggle,
-        overrides.customHosts ?? customHosts,
+        overrides.hostsText ?? allowedHostsText,
         overrides.localhostOpen ?? localhostOpenToggle,
       ),
     );
@@ -268,7 +597,7 @@ export function LocalAccessSettings() {
       // Apply allowed hosts changes
       const newAllowedHosts = getAllowedHostsValue(
         allowAllHostsToggle,
-        customHosts,
+        allowedHostsText,
       );
       await api.updateServerSettings({
         allowedHosts: newAllowedHosts ?? "",
@@ -307,8 +636,42 @@ export function LocalAccessSettings() {
         <section className="settings-section">
           <h2>{t("settingsLocalAccessTitle")}</h2>
           <p className="settings-section-description">
-            {t("localAccessLoading")}
+            {t("localAccessDescription")}
           </p>
+          <MobileShellChannelSettings />
+          <SettingsFormSkeleton
+            label={t("localAccessLoading")}
+            fields={[{ title: t("localAccessStatusTitle") }]}
+          />
+          <SettingsFormSkeleton
+            label={t("localAccessLoading")}
+            fields={[
+              {
+                title: t("localAccessListeningPortTitle"),
+                description: t("localAccessListeningPortDescription"),
+              },
+              {
+                title: t("localAccessNetworkTitle"),
+                description: t("localAccessNetworkDescription"),
+                control: "toggle",
+              },
+              {
+                title: t("localAccessAllowAllHostsTitle"),
+                description: t("localAccessAllowAllHostsDescription"),
+                control: "toggle",
+              },
+              ...(!auth.authDisabledByEnv
+                ? [
+                    {
+                      title: t("localAccessRequirePasswordTitle"),
+                      description: t("localAccessRequirePasswordDescription"),
+                      control: "toggle" as const,
+                    },
+                  ]
+                : []),
+            ]}
+            actions
+          />
         </section>
       );
     }
@@ -428,232 +791,201 @@ export function LocalAccessSettings() {
             )}
           </div>
 
-          {/* Network binding - consolidated into one card */}
-          <div className="settings-item settings-item-stacked">
-            <div className="settings-item-row">
-              <div className="settings-item-info">
-                <strong>{t("localAccessNetworkTitle")}</strong>
-                <p>{t("localAccessNetworkDescription")}</p>
-              </div>
-              {binding?.network.overriddenByCli ? (
-                <span className="settings-value-readonly">
-                  {binding.network.host}:{binding.network.port}{" "}
-                  <span className="settings-hint">
-                    {t("localAccessSetViaHost")}
-                  </span>
-                </span>
-              ) : (
-                <label className="toggle-switch">
-                  <input
-                    type="checkbox"
-                    checked={networkEnabled}
-                    onChange={(e) => {
-                      setNetworkEnabled(e.target.checked);
-                      updateHasChanges({ networkEnabled: e.target.checked });
-                    }}
-                  />
-                  <span className="toggle-slider" />
-                </label>
-              )}
+          <div className="settings-item">
+            <div className="settings-item-info">
+              <strong>{t("localAccessNetworkTitle")}</strong>
+              <p>{t("localAccessNetworkDescription")}</p>
             </div>
+            {binding?.network.overriddenByCli ? (
+              <span className="settings-value-readonly">
+                {binding.network.host}:{binding.network.port}{" "}
+                <span className="settings-hint">
+                  {t("localAccessSetViaHost")}
+                </span>
+              </span>
+            ) : (
+              <label className="toggle-switch">
+                <input
+                  type="checkbox"
+                  checked={networkEnabled}
+                  onChange={(e) => {
+                    setNetworkEnabled(e.target.checked);
+                    updateHasChanges({ networkEnabled: e.target.checked });
+                  }}
+                />
+                <span className="toggle-slider" />
+              </label>
+            )}
+          </div>
 
-            {/* Network interface selector - shown when network is enabled */}
-            {networkEnabled && !binding?.network.overriddenByCli && binding && (
-              <div className="settings-nested-content">
+          {networkEnabled && !binding?.network.overriddenByCli && binding && (
+            <div className="settings-item">
+              <div className="settings-item-info">
+                <strong>{t("localAccessInterfaceTitle")}</strong>
+                <p>{t("localAccessInterfaceDescription")}</p>
+              </div>
+              <FilterDropdown
+                label={t("localAccessInterfaceTitle")}
+                placeholder={t("localAccessInterfacePlaceholder")}
+                multiSelect={false}
+                align="right"
+                options={[
+                  ...binding.interfaces.map((iface) => ({
+                    value: iface.address,
+                    label: iface.displayName,
+                  })),
+                  {
+                    value: "0.0.0.0",
+                    label: t("localAccessInterfaceAll"),
+                  },
+                  { value: "custom", label: t("localAccessInterfaceCustom") },
+                ]}
+                selected={selectedInterface ? [selectedInterface] : []}
+                onChange={(values) => {
+                  const newInterface = values[0] ?? "";
+                  setSelectedInterface(newInterface);
+                  updateHasChanges({ iface: newInterface });
+                }}
+              />
+            </div>
+          )}
+
+          {networkEnabled &&
+            !binding?.network.overriddenByCli &&
+            selectedInterface === "custom" && (
+              <div className="settings-item">
+                <div className="settings-item-info">
+                  <strong>{t("localAccessCustomIpTitle")}</strong>
+                  <p>{t("localAccessCustomIpDescription")}</p>
+                </div>
+                <input
+                  type="text"
+                  className="settings-input"
+                  placeholder="192.168.1.100"
+                  value={customIp}
+                  onChange={(e) => setCustomIp(e.target.value)}
+                />
+              </div>
+            )}
+
+          {/* Allowed Hosts — applies even on localhost (reverse proxy may use different hostname) */}
+          <div className="settings-item">
+            <div className="settings-item-info">
+              <strong>{t("localAccessAllowAllHostsTitle")}</strong>
+              <p>{t("localAccessAllowAllHostsDescription")}</p>
+            </div>
+            <label className="toggle-switch">
+              <input
+                type="checkbox"
+                checked={allowAllHostsToggle}
+                onChange={(e) => {
+                  setAllowAllHostsToggle(e.target.checked);
+                  updateHasChanges({ allowAll: e.target.checked });
+                }}
+              />
+              <span className="toggle-slider" />
+            </label>
+          </div>
+          {!allowAllHostsToggle && (
+            <div className="settings-item">
+              <div className="settings-item-info">
+                <strong>{t("localAccessAllowedHostsTitle")}</strong>
+                <p>{t("localAccessAllowedHostsDescription")}</p>
+              </div>
+              <input
+                type="text"
+                className="settings-input"
+                placeholder={t("localAccessAllowedHostsPlaceholder")}
+                value={allowedHostsText}
+                onChange={(e) => {
+                  setAllowedHostsText(e.target.value);
+                  updateHasChanges({ hostsText: e.target.value });
+                }}
+              />
+            </div>
+          )}
+          <p className="form-hint">{t("localAccessAllowedHostsHint")}</p>
+
+          {/* Require Password toggle */}
+          {!auth.authDisabledByEnv && (
+            <div className="settings-item">
+              <div className="settings-item-info">
+                <strong>{t("localAccessRequirePasswordTitle")}</strong>
+                <p>{t("localAccessRequirePasswordDescription")}</p>
+              </div>
+              <label className="toggle-switch">
+                <input
+                  type="checkbox"
+                  checked={requirePassword}
+                  onChange={(e) => {
+                    setRequirePassword(e.target.checked);
+                    updateHasChanges({ requirePw: e.target.checked });
+                  }}
+                />
+                <span className="toggle-slider" />
+              </label>
+            </div>
+          )}
+
+          {/* Password fields - shown when auth is on */}
+          {showPasswordFields && (
+            <>
+              {/* Hidden username field to prevent Chrome from using port as username */}
+              <input
+                type="text"
+                name="username"
+                autoComplete="username"
+                style={{
+                  position: "absolute",
+                  visibility: "hidden",
+                  pointerEvents: "none",
+                }}
+                tabIndex={-1}
+              />
+              <div className="settings-item">
+                <div className="settings-item-info">
+                  <strong>{t("localAccessPasswordTitle")}</strong>
+                  <p>
+                    {auth.authEnabled
+                      ? t("localAccessPasswordKeepCurrent")
+                      : t("localAccessPasswordMinLength")}
+                  </p>
+                </div>
+                <input
+                  type="password"
+                  className="settings-input"
+                  value={authPassword}
+                  onChange={(e) => {
+                    setAuthPassword(e.target.value);
+                    updateHasChanges({ password: e.target.value });
+                  }}
+                  autoComplete="new-password"
+                  placeholder={
+                    auth.authEnabled
+                      ? t("localAccessPasswordNewPlaceholder")
+                      : t("localAccessPasswordPlaceholder")
+                  }
+                />
+              </div>
+              {authPassword.length > 0 && (
                 <div className="settings-item">
                   <div className="settings-item-info">
-                    <strong>{t("localAccessInterfaceTitle")}</strong>
-                    <p>{t("localAccessInterfaceDescription")}</p>
+                    <strong>{t("localAccessConfirmPasswordTitle")}</strong>
                   </div>
-                  <FilterDropdown
-                    label={t("localAccessInterfaceTitle")}
-                    placeholder={t("localAccessInterfacePlaceholder")}
-                    multiSelect={false}
-                    align="right"
-                    options={[
-                      ...binding.interfaces.map((iface) => ({
-                        value: iface.address,
-                        label: iface.displayName,
-                      })),
-                      {
-                        value: "0.0.0.0",
-                        label: t("localAccessInterfaceAll"),
-                      },
-                      {
-                        value: "custom",
-                        label: t("localAccessInterfaceCustom"),
-                      },
-                    ]}
-                    selected={selectedInterface ? [selectedInterface] : []}
-                    onChange={(values) => {
-                      const newInterface = values[0] ?? "";
-                      setSelectedInterface(newInterface);
-                      updateHasChanges({ iface: newInterface });
-                    }}
-                  />
-                </div>
-
-                {/* Custom IP input - shown when custom interface is selected */}
-                {selectedInterface === "custom" && (
-                  <div className="settings-item">
-                    <div className="settings-item-info">
-                      <strong>{t("localAccessCustomIpTitle")}</strong>
-                      <p>{t("localAccessCustomIpDescription")}</p>
-                    </div>
-                    <input
-                      type="text"
-                      className="settings-input"
-                      placeholder="192.168.1.100"
-                      value={customIp}
-                      onChange={(e) => setCustomIp(e.target.value)}
-                    />
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Allowed Hosts — consolidated into one card with radio selection */}
-          <div className="settings-item settings-item-stacked">
-            <div className="settings-item-info">
-              <strong>{t("localAccessAllowedHostsTitle")}</strong>
-              <p>{t("localAccessAllowedHostsDescription")}</p>
-            </div>
-
-            {/* Host access mode selector */}
-            <div className="settings-radio-group">
-              <label className="settings-radio-option">
-                <input
-                  type="radio"
-                  name="hostAccessMode"
-                  checked={!allowAllHostsToggle}
-                  onChange={() => {
-                    setAllowAllHostsToggle(false);
-                    updateHasChanges({ allowAll: false });
-                  }}
-                />
-                <div className="settings-radio-label">
-                  <strong>{t("localAccessModeCustom")}</strong>
-                  <span>{t("localAccessModeCustomDescription")}</span>
-                </div>
-              </label>
-
-              <label className="settings-radio-option">
-                <input
-                  type="radio"
-                  name="hostAccessMode"
-                  checked={allowAllHostsToggle}
-                  onChange={() => {
-                    setAllowAllHostsToggle(true);
-                    updateHasChanges({ allowAll: true });
-                  }}
-                />
-                <div className="settings-radio-label">
-                  <strong>{t("localAccessModeAllowAll")}</strong>
-                  <span>{t("localAccessModeAllowAllDescription")}</span>
-                </div>
-              </label>
-            </div>
-
-            {/* Custom hosts manager - shown when custom mode is selected */}
-            {!allowAllHostsToggle && (
-              <div className="settings-nested-content">
-                <AllowedHostsManager
-                  customHosts={customHosts}
-                  onChange={(newHosts) => {
-                    setCustomHosts(newHosts);
-                    updateHasChanges({ customHosts: newHosts });
-                  }}
-                  disabled={isApplying || applying}
-                />
-              </div>
-            )}
-          </div>
-
-          {/* Authentication - consolidated into one card */}
-          {!auth.authDisabledByEnv && (
-            <div className="settings-item settings-item-stacked">
-              <div className="settings-item-row">
-                <div className="settings-item-info">
-                  <strong>{t("localAccessRequirePasswordTitle")}</strong>
-                  <p>{t("localAccessRequirePasswordDescription")}</p>
-                </div>
-                <label className="toggle-switch">
                   <input
-                    type="checkbox"
-                    checked={requirePassword}
-                    onChange={(e) => {
-                      setRequirePassword(e.target.checked);
-                      updateHasChanges({ requirePw: e.target.checked });
-                    }}
+                    type="password"
+                    className="settings-input"
+                    value={authPasswordConfirm}
+                    onChange={(e) => setAuthPasswordConfirm(e.target.value)}
+                    autoComplete="new-password"
+                    placeholder={t("localAccessConfirmPasswordPlaceholder")}
                   />
-                  <span className="toggle-slider" />
-                </label>
-              </div>
-
-              {/* Password fields - shown when auth is on */}
-              {showPasswordFields && (
-                <div className="settings-nested-content">
-                  {/* Hidden username field to prevent Chrome from using port as username */}
-                  <input
-                    type="text"
-                    name="username"
-                    autoComplete="username"
-                    style={{
-                      position: "absolute",
-                      visibility: "hidden",
-                      pointerEvents: "none",
-                    }}
-                    tabIndex={-1}
-                  />
-                  <div className="settings-item">
-                    <div className="settings-item-info">
-                      <strong>{t("localAccessPasswordTitle")}</strong>
-                      <p>
-                        {auth.authEnabled
-                          ? t("localAccessPasswordKeepCurrent")
-                          : t("localAccessPasswordMinLength")}
-                      </p>
-                    </div>
-                    <input
-                      type="password"
-                      className="settings-input"
-                      value={authPassword}
-                      onChange={(e) => {
-                        setAuthPassword(e.target.value);
-                        updateHasChanges({ password: e.target.value });
-                      }}
-                      autoComplete="new-password"
-                      placeholder={
-                        auth.authEnabled
-                          ? t("localAccessPasswordNewPlaceholder")
-                          : t("localAccessPasswordPlaceholder")
-                      }
-                    />
-                  </div>
-                  {authPassword.length > 0 && (
-                    <div className="settings-item">
-                      <div className="settings-item-info">
-                        <strong>{t("localAccessConfirmPasswordTitle")}</strong>
-                      </div>
-                      <input
-                        type="password"
-                        className="settings-input"
-                        value={authPasswordConfirm}
-                        onChange={(e) => setAuthPasswordConfirm(e.target.value)}
-                        autoComplete="new-password"
-                        placeholder={t("localAccessConfirmPasswordPlaceholder")}
-                      />
-                    </div>
-                  )}
-                  {!auth.authEnabled && (
-                    <p className="form-hint">
-                      {t("localAccessPasswordResetHint")}
-                    </p>
-                  )}
                 </div>
               )}
-            </div>
+              {!auth.authEnabled && (
+                <p className="form-hint">{t("localAccessPasswordResetHint")}</p>
+              )}
+            </>
           )}
 
           {/* Allow Localhost Access - shown in desktop mode when password auth is off */}
@@ -698,23 +1030,26 @@ export function LocalAccessSettings() {
           </div>
         </form>
 
-        {/* Logout - shown when auth is enabled */}
+        {/* Device pairing + active sessions + logout - shown when auth is enabled */}
         {auth.authEnabled && auth.isAuthenticated && (
-          <div className="settings-group">
-            <div className="settings-item">
-              <div className="settings-item-info">
-                <strong>{t("remoteAccessLogoutTitle")}</strong>
-                <p>{t("localAccessLogoutDescription")}</p>
+          <>
+            <DevicePairingAndSessions onSignedOutAll={auth.logout} />
+            <div className="settings-group">
+              <div className="settings-item">
+                <div className="settings-item-info">
+                  <strong>{t("remoteAccessLogoutTitle")}</strong>
+                  <p>{t("localAccessLogoutDescription")}</p>
+                </div>
+                <button
+                  type="button"
+                  className="settings-button settings-button-danger"
+                  onClick={auth.logout}
+                >
+                  {t("remoteAccessLogout")}
+                </button>
               </div>
-              <button
-                type="button"
-                className="settings-button settings-button-danger"
-                onClick={auth.logout}
-              >
-                {t("remoteAccessLogout")}
-              </button>
             </div>
-          </div>
+          </>
         )}
       </section>
     );

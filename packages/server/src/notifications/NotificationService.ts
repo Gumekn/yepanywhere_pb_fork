@@ -5,8 +5,10 @@
  * State is persisted to a JSON file for durability across server restarts.
  */
 
+import { type FSWatcher, watch } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { RecentEntry } from "../recents/index.js";
 import type { EventBus, SessionSeenEvent } from "../watcher/EventBus.js";
 
 export type { SessionSeenEvent };
@@ -50,6 +52,8 @@ export class NotificationService {
   private eventBus?: EventBus;
   private savePromise: Promise<void> | null = null;
   private pendingSave = false;
+  private diskMtimeMs = 0;
+  private watcher: FSWatcher | null = null;
 
   constructor(options: NotificationServiceOptions = {}) {
     this.dataDir =
@@ -77,7 +81,11 @@ export class NotificationService {
       await fs.mkdir(this.dataDir, { recursive: true });
 
       // Try to load existing state
-      const content = await fs.readFile(this.filePath, "utf-8");
+      const [content, info] = await Promise.all([
+        fs.readFile(this.filePath, "utf-8"),
+        fs.stat(this.filePath),
+      ]);
+      this.diskMtimeMs = info.mtimeMs;
       const parsed = JSON.parse(content) as NotificationState;
 
       // Validate and migrate if needed
@@ -110,6 +118,112 @@ export class NotificationService {
         version: CURRENT_VERSION,
       };
     }
+
+    await this.consumePendingPatch();
+    this.startDiskWatcher();
+  }
+
+  private async consumePendingPatch(): Promise<void> {
+    const pendingPath = path.join(this.dataDir, "notifications.pending.json");
+    try {
+      const raw = await fs.readFile(pendingPath, "utf-8");
+      const parsed = JSON.parse(raw) as Partial<NotificationState>;
+      let changed = false;
+      for (const [sessionId, entry] of Object.entries(parsed.lastSeen ?? {})) {
+        if (!entry?.timestamp) continue;
+        if (
+          this.recordSeenInMemory(sessionId, entry.timestamp, {
+            messageId: entry.messageId,
+            clearNeedsReview: true,
+          })
+        ) {
+          changed = true;
+        }
+      }
+      await fs.unlink(pendingPath).catch(() => undefined);
+      if (changed) {
+        await this.save();
+      }
+    } catch {
+      // Optional one-shot patch file absent or unreadable.
+    }
+  }
+
+  private startDiskWatcher(): void {
+    this.watcher?.close();
+    this.watcher = null;
+    try {
+      const targetName = path.basename(this.filePath);
+      const watcher = watch(this.dataDir, (_eventType, filename) => {
+        if (filename && filename.toString() !== targetName) return;
+        if (this.savePromise) return;
+        void this.syncFromDiskIfChanged();
+      });
+      watcher.on("error", () => {
+        if (this.watcher === watcher) {
+          this.watcher = null;
+        }
+        watcher.close();
+      });
+      watcher.unref();
+      this.watcher = watcher;
+    } catch {
+      // Best-effort live sync for external administrative updates.
+    }
+  }
+
+  dispose(): void {
+    this.watcher?.close();
+    this.watcher = null;
+  }
+
+  /**
+   * Merge newer read markers written externally to notifications.json so CLI
+   * maintenance scripts take effect live and are not overwritten on save().
+   */
+  async syncFromDiskIfChanged(): Promise<boolean> {
+    try {
+      const info = await fs.stat(this.filePath);
+      if (info.mtimeMs <= this.diskMtimeMs) return false;
+      const raw = await fs.readFile(this.filePath, "utf-8");
+      const parsed = JSON.parse(raw) as Partial<NotificationState>;
+      this.diskMtimeMs = info.mtimeMs;
+      let changed = false;
+      const emitted: Array<{
+        sessionId: string;
+        timestamp: string;
+        messageId?: string;
+      }> = [];
+      for (const [sessionId, entry] of Object.entries(parsed.lastSeen ?? {})) {
+        if (!entry?.timestamp) continue;
+        if (
+          this.recordSeenInMemory(sessionId, entry.timestamp, {
+            messageId: entry.messageId,
+            clearNeedsReview: false,
+          })
+        ) {
+          changed = true;
+          emitted.push({
+            sessionId,
+            timestamp: entry.timestamp,
+            messageId: entry.messageId,
+          });
+        }
+      }
+      if (this.eventBus) {
+        for (const item of emitted) {
+          this.eventBus.emit({
+            type: "session-seen",
+            sessionId: item.sessionId,
+            timestamp: item.timestamp,
+            messageId: item.messageId,
+          });
+        }
+      }
+      return changed;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -132,36 +246,44 @@ export class NotificationService {
     const provided = timestamp ?? now;
     const ts = provided > now ? provided : now;
 
-    // Only update if this is newer than existing entry.
-    const existing = this.state.lastSeen[sessionId];
-    const shouldUpdateLastSeen = !existing || existing.timestamp < ts;
-    const hadNeedsReview = !!this.state.needsReview[sessionId];
-    if (!shouldUpdateLastSeen && !hadNeedsReview) {
-      return;
-    }
+    await this.recordSeen(sessionId, ts, messageId, {
+      clearNeedsReview: true,
+      emitEvent: true,
+    });
+  }
 
-    if (shouldUpdateLastSeen) {
-      this.state.lastSeen[sessionId] = {
-        timestamp: ts,
-        messageId,
-      };
-    }
+  /**
+   * Backfill read markers from the persisted recents list.
+   *
+   * A session visit means the user navigated to the session, so it is a valid
+   * lower-bound read marker. Unlike markSeen(), this must preserve visitedAt
+   * exactly instead of flooring to server "now"; otherwise every restart would
+   * hide genuinely new content that arrived after the visit.
+   */
+  async importLastSeenFromRecents(visits: RecentEntry[]): Promise<number> {
+    let changed = false;
+    let imported = 0;
 
-    if (hadNeedsReview) {
-      delete this.state.needsReview[sessionId];
-    }
+    for (const visit of visits) {
+      const timestamp = visit.visitedAt;
+      if (!timestamp || Number.isNaN(Date.parse(timestamp))) {
+        continue;
+      }
 
-    // Emit event for other tabs/clients
-    if (shouldUpdateLastSeen && this.eventBus) {
-      this.eventBus.emit({
-        type: "session-seen",
-        sessionId,
-        timestamp: ts,
-        messageId,
+      const updated = this.recordSeenInMemory(visit.sessionId, timestamp, {
+        clearNeedsReview: false,
       });
+      if (updated) {
+        changed = true;
+        imported += 1;
+      }
     }
 
-    await this.save();
+    if (changed) {
+      await this.save();
+    }
+
+    return imported;
   }
 
   /**
@@ -247,6 +369,99 @@ export class NotificationService {
   }
 
   /**
+   * Move read and review state from a provider's temporary session ID to its
+   * durable ID. A page opened under the temporary ID marks that ID as seen; the
+   * durable session must inherit it or it stays unread after being viewed.
+   */
+  async remapSessionId(
+    oldSessionId: string,
+    newSessionId: string,
+  ): Promise<void> {
+    if (!oldSessionId || !newSessionId || oldSessionId === newSessionId) {
+      return;
+    }
+    const oldSeen = this.state.lastSeen[oldSessionId];
+    const oldReview = this.state.needsReview[oldSessionId];
+    if (!oldSeen && !oldReview) return;
+
+    delete this.state.lastSeen[oldSessionId];
+    delete this.state.needsReview[oldSessionId];
+    if (oldSeen) {
+      const current = this.state.lastSeen[newSessionId];
+      if (!current || current.timestamp < oldSeen.timestamp) {
+        this.state.lastSeen[newSessionId] = oldSeen;
+      }
+    }
+    if (oldReview) {
+      const current = this.state.needsReview[newSessionId];
+      const seen = this.state.lastSeen[newSessionId];
+      if (
+        (!current || current.timestamp < oldReview.timestamp) &&
+        !(seen && seen.timestamp >= oldReview.timestamp)
+      ) {
+        this.state.needsReview[newSessionId] = oldReview;
+      }
+    }
+    await this.save();
+  }
+
+  private async recordSeen(
+    sessionId: string,
+    timestamp: string,
+    messageId: string | undefined,
+    options: { clearNeedsReview: boolean; emitEvent: boolean },
+  ): Promise<void> {
+    const changed = this.recordSeenInMemory(sessionId, timestamp, {
+      messageId,
+      clearNeedsReview: options.clearNeedsReview,
+    });
+    if (!changed) {
+      return;
+    }
+
+    if (options.emitEvent && this.eventBus) {
+      this.eventBus.emit({
+        type: "session-seen",
+        sessionId,
+        timestamp,
+        messageId,
+      });
+    }
+
+    await this.save();
+  }
+
+  private recordSeenInMemory(
+    sessionId: string,
+    timestamp: string,
+    options: { messageId?: string; clearNeedsReview: boolean },
+  ): boolean {
+    const existing = this.state.lastSeen[sessionId];
+    const shouldUpdateLastSeen = !existing || existing.timestamp < timestamp;
+    const needsReview = this.state.needsReview[sessionId];
+    const shouldClearNeedsReview =
+      options.clearNeedsReview ||
+      (needsReview ? timestamp >= needsReview.timestamp : false);
+
+    if (!shouldUpdateLastSeen && (!needsReview || !shouldClearNeedsReview)) {
+      return false;
+    }
+
+    if (shouldUpdateLastSeen) {
+      this.state.lastSeen[sessionId] = {
+        timestamp,
+        messageId: options.messageId,
+      };
+    }
+
+    if (needsReview && shouldClearNeedsReview) {
+      delete this.state.needsReview[sessionId];
+    }
+
+    return true;
+  }
+
+  /**
    * Save state to disk with debouncing to prevent excessive writes.
    */
   private async save(): Promise<void> {
@@ -275,8 +490,13 @@ export class NotificationService {
 
   private async doSave(): Promise<void> {
     try {
+      await this.syncFromDiskIfChanged();
       const content = JSON.stringify(this.state, null, 2);
       await fs.writeFile(this.filePath, content, "utf-8");
+      const info = await fs.stat(this.filePath).catch(() => null);
+      if (info) {
+        this.diskMtimeMs = info.mtimeMs;
+      }
     } catch (error) {
       console.error("[NotificationService] Failed to save state:", error);
       throw error;

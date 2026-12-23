@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   type ApkBuildType,
@@ -16,12 +16,16 @@ import { useSchemaValidation } from "../../hooks/useSchemaValidation";
 import { useServerSettings } from "../../hooks/useServerSettings";
 import { useVersion } from "../../hooks/useVersion";
 import { useI18n } from "../../i18n";
+import {
+  isMobileShellDocument,
+  uploadNativeLogs,
+} from "../../lib/nativePushBridge";
 
 const LAST_DEPLOY_JOB_KEY = "yepanywhere:lastDeployJobId";
 const DEFAULT_RESTART_TARGETS: Required<DeploymentRestartTargets> = {
   server: true,
   codexBridge: false,
-  claudeBridge: false,
+  runtime: false,
 };
 
 function getErrorMessage(err: unknown): string {
@@ -57,6 +61,7 @@ function saveBlob(blob: Blob, fileName: string): void {
 
 export function DevelopmentSettings() {
   const { t } = useI18n();
+  const runtimeHintId = useId();
   const {
     isManualReloadMode,
     pendingReloads,
@@ -64,12 +69,37 @@ export function DevelopmentSettings() {
     reloadBackend,
     unsafeToRestart,
     workerActivity,
+    runtimeMode,
   } = useReloadNotifications();
   const { settings: validationSettings, setEnabled: setValidationEnabled } =
     useSchemaValidation();
   const activeAgentsCount = useGlobalActiveAgents();
   const { holdModeEnabled, setHoldModeEnabled } = useDeveloperMode();
   const { ignoredTools, clearIgnoredTools } = useSchemaValidationContext();
+  const [uploadingNativeLogs, setUploadingNativeLogs] = useState(false);
+  const [nativeLogUploadStatus, setNativeLogUploadStatus] = useState<
+    string | null
+  >(null);
+  const isMobileShell = isMobileShellDocument();
+
+  const handleUploadNativeLogs = useCallback(async () => {
+    setUploadingNativeLogs(true);
+    setNativeLogUploadStatus(null);
+    try {
+      const result = await uploadNativeLogs();
+      setNativeLogUploadStatus(
+        t("developmentNativeLogsUploaded", { count: result.uploaded }),
+      );
+    } catch (err) {
+      setNativeLogUploadStatus(
+        t("developmentNativeLogsUploadFailed", {
+          message: getErrorMessage(err),
+        }),
+      );
+    } finally {
+      setUploadingNativeLogs(false);
+    }
+  }, [t]);
   const { settings: serverSettings, updateSetting: updateServerSetting } =
     useServerSettings();
   const {
@@ -105,9 +135,14 @@ export function DevelopmentSettings() {
   }, [restarting, connected]);
 
   const handleRestartServer = async () => {
+    if (unsafeToRestart) return;
     setRestarting(true);
     await reloadBackend();
   };
+
+  const deployJobRef = useRef(deployJob);
+  deployJobRef.current = deployJob;
+  const refetchedSucceededJobIdsRef = useRef<Set<string>>(new Set());
 
   const refreshDeployment = useCallback(async () => {
     try {
@@ -118,14 +153,19 @@ export function DevelopmentSettings() {
         typeof localStorage !== "undefined"
           ? localStorage.getItem(LAST_DEPLOY_JOB_KEY)
           : null;
-      const jobId = status.currentJob?.id ?? deployJob?.id ?? rememberedJobId;
+      const currentJob = deployJobRef.current;
+      const jobId = status.currentJob?.id ?? currentJob?.id ?? rememberedJobId;
       if (jobId) {
         try {
           const { job } = await api.getDeploymentJob(jobId);
           setDeployJob(job);
           if (isTerminalDeployJob(job)) {
             localStorage.removeItem(LAST_DEPLOY_JOB_KEY);
-            if (job.status === "succeeded") {
+            if (
+              job.status === "succeeded" &&
+              !refetchedSucceededJobIdsRef.current.has(job.id)
+            ) {
+              refetchedSucceededJobIdsRef.current.add(job.id);
               void refetchVersionFresh();
             }
           }
@@ -138,11 +178,11 @@ export function DevelopmentSettings() {
 
       setDeployError(null);
     } catch (err) {
-      if (deployJob?.status !== "running") {
+      if (deployJobRef.current?.status !== "running") {
         setDeployError(getErrorMessage(err));
       }
     }
-  }, [deployJob?.id, deployJob?.status, refetchVersionFresh]);
+  }, [refetchVersionFresh]);
 
   useEffect(() => {
     if (!shouldProbeDeployment) return;
@@ -150,16 +190,31 @@ export function DevelopmentSettings() {
   }, [refreshDeployment, shouldProbeDeployment]);
 
   useEffect(() => {
-    if (deployJob?.status !== "running") return;
+    if (deployJob?.status !== "running" || !deployJob.id) return;
     const interval = window.setInterval(() => {
-      void refreshDeployment();
+      void api
+        .getDeploymentJob(deployJob.id)
+        .then(({ job }) => {
+          setDeployJob(job);
+          if (isTerminalDeployJob(job)) {
+            localStorage.removeItem(LAST_DEPLOY_JOB_KEY);
+            void refreshDeployment();
+          }
+        })
+        .catch(() => {
+          // A server deploy temporarily makes the API unavailable. Keep the
+          // running job visible and retry the lightweight job endpoint.
+        });
     }, 2500);
     return () => window.clearInterval(interval);
-  }, [deployJob?.status, refreshDeployment]);
+  }, [deployJob?.id, deployJob?.status, refreshDeployment]);
 
   const handleStartDeployment = async (
     action: DeploymentActionId,
-    options?: { restartTargets?: DeploymentRestartTargets },
+    options?: {
+      allowSessionInterrupt?: boolean;
+      restartTargets?: DeploymentRestartTargets;
+    },
   ) => {
     setStartingAction(action);
     setDeployError(null);
@@ -170,6 +225,7 @@ export function DevelopmentSettings() {
         install: apkInstall,
         deviceId: apkDeviceId || undefined,
         skipChecks,
+        allowSessionInterrupt: options?.allowSessionInterrupt,
         restartTargets: options?.restartTargets,
       });
       setDeployJob(job);
@@ -202,10 +258,10 @@ export function DevelopmentSettings() {
   const runningBuildId = versionInfo?.build?.buildId?.slice(0, 12);
   const stagedBuildId = deployStatus?.stagedBuild?.buildId?.slice(0, 12);
   const latestApk = deployStatus?.apk.latest ?? null;
+  const externalRuntime = runtimeMode === "external";
+  const restartRuntime = externalRuntime && restartTargets.runtime;
   const hasSelectedRestartTarget =
-    restartTargets.server ||
-    restartTargets.codexBridge ||
-    restartTargets.claudeBridge;
+    restartTargets.server || restartTargets.codexBridge || restartRuntime;
 
   const setRestartTarget = (
     target: keyof Required<DeploymentRestartTargets>,
@@ -289,6 +345,17 @@ export function DevelopmentSettings() {
               <div className="settings-item-info">
                 <strong>{t("deploymentServerTitle")}</strong>
                 <p>{t("deploymentServerDescription")}</p>
+                <p className="settings-hint">
+                  {t("deploymentDevServerDescription")}
+                </p>
+                {unsafeToRestart && (
+                  <p className="settings-warning">
+                    {t("deploymentWaitForIdleWarning", {
+                      count: workerActivity.activeWorkers,
+                      suffix: workerActivity.activeWorkers !== 1 ? "s " : " ",
+                    })}
+                  </p>
+                )}
                 <label className="settings-checkbox-row">
                   <input
                     type="checkbox"
@@ -302,12 +369,30 @@ export function DevelopmentSettings() {
                 <button
                   type="button"
                   className="settings-button"
-                  onClick={() => void handleStartDeployment("server")}
+                  onClick={() =>
+                    void handleStartDeployment("server", {
+                      // All selected services load the same newly built bundle.
+                      restartTargets: {
+                        codexBridge: restartTargets.codexBridge,
+                        runtime: restartRuntime,
+                      },
+                    })
+                  }
                   disabled={!deployStatus?.available || deployRunning}
                 >
                   {startingAction === "server"
                     ? t("deploymentStarting")
                     : t("deploymentRedeployServer")}
+                </button>
+                <button
+                  type="button"
+                  className="settings-button settings-button-secondary"
+                  onClick={() => void handleStartDeployment("server-dev")}
+                  disabled={!deployStatus?.available || deployRunning}
+                >
+                  {startingAction === "server-dev"
+                    ? t("deploymentStarting")
+                    : t("deploymentStartDevServer")}
                 </button>
               </div>
             </div>
@@ -332,23 +417,29 @@ export function DevelopmentSettings() {
                 />
                 <span>{t("deploymentRestartTargetCodexBridge")}</span>
               </label>
-              <label className="settings-checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={restartTargets.claudeBridge}
-                  onChange={(e) =>
-                    setRestartTarget("claudeBridge", e.target.checked)
-                  }
-                  disabled={deployRunning}
-                />
-                <span>{t("deploymentRestartTargetClaudeBridge")}</span>
-              </label>
+              {externalRuntime && (
+                <label className="settings-checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={restartTargets.runtime}
+                    onChange={(e) =>
+                      setRestartTarget("runtime", e.target.checked)
+                    }
+                    disabled={deployRunning}
+                    aria-describedby={runtimeHintId}
+                  />
+                  <span>{t("deploymentRestartTargetRuntime")}</span>
+                </label>
+              )}
               <button
                 type="button"
                 className="settings-button settings-button-secondary"
                 onClick={() =>
                   void handleStartDeployment("services-restart", {
-                    restartTargets,
+                    restartTargets: {
+                      ...restartTargets,
+                      runtime: restartRuntime,
+                    },
                   })
                 }
                 disabled={
@@ -362,6 +453,21 @@ export function DevelopmentSettings() {
                   : t("deploymentRestartSelected")}
               </button>
             </div>
+            {externalRuntime && (
+              <p
+                id={runtimeHintId}
+                className={
+                  restartRuntime ? "settings-warning" : "settings-hint"
+                }
+                role={restartRuntime ? "status" : undefined}
+              >
+                {t(
+                  restartRuntime
+                    ? "deploymentRuntimeRestartWarning"
+                    : "deploymentRuntimeRestartDescription",
+                )}
+              </p>
+            )}
             {!hasSelectedRestartTarget && (
               <p className="settings-warning">
                 {t("deploymentRestartSelectTarget")}
@@ -497,6 +603,30 @@ export function DevelopmentSettings() {
         </div>
       )}
 
+      {isMobileShell && (
+        <div className="settings-group">
+          <div className="settings-item">
+            <div className="settings-item-info">
+              <strong>{t("developmentNativeLogsTitle")}</strong>
+              <p>{t("developmentNativeLogsDescription")}</p>
+              {nativeLogUploadStatus && (
+                <p className="settings-pending">{nativeLogUploadStatus}</p>
+              )}
+            </div>
+            <button
+              type="button"
+              className="settings-button"
+              onClick={handleUploadNativeLogs}
+              disabled={uploadingNativeLogs}
+            >
+              {uploadingNativeLogs
+                ? t("developmentNativeLogsUploading")
+                : t("developmentNativeLogsUpload")}
+            </button>
+          </div>
+        </div>
+      )}
+
       {isManualReloadMode && (
         <>
           <div className="settings-group">
@@ -586,7 +716,7 @@ export function DevelopmentSettings() {
                 </p>
                 {unsafeToRestart && (
                   <p className="settings-warning">
-                    {t("developmentInterruptedWarning", {
+                    {t("developmentRestartBlockedWarning", {
                       count: workerActivity.activeWorkers,
                       suffix: workerActivity.activeWorkers !== 1 ? "s " : " ",
                     })}
@@ -595,15 +725,13 @@ export function DevelopmentSettings() {
               </div>
               <button
                 type="button"
-                className={`settings-button ${unsafeToRestart ? "settings-button-danger" : ""}`}
+                className="settings-button"
                 onClick={handleRestartServer}
-                disabled={restarting}
+                disabled={restarting || unsafeToRestart}
               >
                 {restarting
                   ? t("developmentRestarting")
-                  : unsafeToRestart
-                    ? t("developmentRestartAnyway")
-                    : t("developmentRestart")}
+                  : t("developmentRestart")}
               </button>
             </div>
           </div>

@@ -56,13 +56,51 @@ export function useProject(projectId: string | undefined) {
 
 const REFETCH_DEBOUNCE_MS = 500;
 
+/**
+ * Module-level single-flight for `GET /api/projects`.
+ *
+ * A page typically mounts several `useProjects()` consumers (page shell,
+ * project selector, FAB, ...) and every one of them also reacts to session
+ * status events. Each instance debounces on its own, so they fire near
+ * simultaneously and used to issue one `/api/projects` request each - the
+ * server then repeated the whole project + bridge snapshot per request.
+ * Sharing the in-flight promise collapses that burst into one request without
+ * introducing a stale cache: as soon as it settles the next call refetches.
+ *
+ * This is only the second line of defence; the server-side fix (bulk bridge
+ * snapshots instead of per-session probes) is what bounds the cost per
+ * request.
+ */
+let projectsRequest: Promise<{ projects: Project[] }> | null = null;
+
+/**
+ * @param fresh Start a new request instead of joining one already in flight,
+ *   e.g. after a server-side change the in-flight response may predate.
+ */
+function fetchProjectsShared(fresh = false): Promise<{ projects: Project[] }> {
+  if (!projectsRequest || fresh) {
+    const request = api.getProjects().finally(() => {
+      if (projectsRequest === request) projectsRequest = null;
+    });
+    projectsRequest = request;
+  }
+  return projectsRequest;
+}
+
+export interface ProjectsRefetchOptions {
+  /** Do not join a projects request that is already in flight. */
+  fresh?: boolean;
+}
+
 export interface UseProjectsOptions {
   /** Skip project fetches while the consuming UI is hidden. */
   enabled?: boolean;
+  /** Refresh project-wide activity counts on session ownership changes. */
+  liveUpdates?: boolean;
 }
 
 export function useProjects(options: UseProjectsOptions = {}) {
-  const { enabled = true } = options;
+  const { enabled = true, liveUpdates = true } = options;
   const [projects, setProjects] = useState<Project[]>([]);
   const [loading, setLoading] = useState(enabled);
   const [error, setError] = useState<Error | null>(null);
@@ -70,27 +108,30 @@ export function useProjects(options: UseProjectsOptions = {}) {
   const hasFetchedRef = useRef(false);
   const hasResolvedInitialFetchRef = useRef(false);
 
-  const fetch = useCallback(async () => {
-    if (!enabled) {
-      setLoading(false);
-      setError(null);
-      return;
-    }
+  const fetch = useCallback(
+    async (options?: ProjectsRefetchOptions) => {
+      if (!enabled) {
+        setLoading(false);
+        setError(null);
+        return;
+      }
 
-    // Preserve existing UI during background refetches triggered by activity
-    // events so pages don't bounce back to their initial loading state.
-    setLoading(!hasResolvedInitialFetchRef.current);
-    setError(null);
-    try {
-      const data = await api.getProjects();
-      setProjects(data.projects);
-    } catch (err) {
-      setError(err instanceof Error ? err : new Error(String(err)));
-    } finally {
-      hasResolvedInitialFetchRef.current = true;
-      setLoading(false);
-    }
-  }, [enabled]);
+      // Preserve existing UI during background refetches triggered by activity
+      // events so pages don't bounce back to their initial loading state.
+      setLoading(!hasResolvedInitialFetchRef.current);
+      setError(null);
+      try {
+        const data = await fetchProjectsShared(options?.fresh === true);
+        setProjects(data.projects);
+      } catch (err) {
+        setError(err instanceof Error ? err : new Error(String(err)));
+      } finally {
+        hasResolvedInitialFetchRef.current = true;
+        setLoading(false);
+      }
+    },
+    [enabled],
+  );
 
   // Initial fetch - only once (avoid StrictMode double-fetch)
   useEffect(() => {
@@ -125,11 +166,11 @@ export function useProjects(options: UseProjectsOptions = {}) {
 
   // Subscribe to session status changes
   useFileActivity(
-    enabled
+    enabled && liveUpdates
       ? {
           onSessionStatusChange: handleSessionStatusChange,
         }
-      : {},
+      : { enabled: false },
   );
 
   // Cleanup debounce timer

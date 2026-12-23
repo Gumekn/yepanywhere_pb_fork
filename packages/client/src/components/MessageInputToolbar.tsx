@@ -1,13 +1,21 @@
-import type { UploadedFile } from "@yep-anywhere/shared";
+import type { ProviderName, UploadedFile } from "@yep-anywhere/shared";
 import { type RefObject, useState } from "react";
+import { useModelSettings } from "../hooks/useModelSettings";
 import { useI18n } from "../i18n";
 import type { AgentCommandConfig } from "../lib/agentCommands";
+import type { ClipboardUserInputCopyResult } from "../lib/clipboard";
 import type { ContextUsage, PermissionMode } from "../types";
+import { ComposerToolbar } from "./ComposerToolbar";
 import { ContextStatusModal } from "./ContextStatusModal";
 import { ContextUsageIndicator } from "./ContextUsageIndicator";
 import { ModeSelector } from "./ModeSelector";
-import { SlashCommandButton } from "./SlashCommandButton";
-import { VoiceInputButton, type VoiceInputButtonRef } from "./VoiceInputButton";
+import {
+  SessionModelPicker,
+  type SessionModelPickerProps,
+} from "./SessionModelPicker";
+import { SideConversationButton } from "./SideConversationButton";
+import { ThinkingToggleButton } from "./ThinkingToggleButton";
+import type { VoiceInputButtonRef } from "./VoiceInputButton";
 
 export interface MessageInputToolbarProps {
   // Mode selector
@@ -19,11 +27,16 @@ export interface MessageInputToolbarProps {
   // Provider capability flags (default to true for backwards compatibility)
   supportsPermissionMode?: boolean;
   supportsThinkingToggle?: boolean;
+  provider?: ProviderName;
+  permissionModes?: readonly PermissionMode[];
 
   // Attachments
   canAttach?: boolean;
   attachmentCount?: number;
   onAttachClick?: () => void;
+  /** Copy the whole draft, attachments included. */
+  onCopyInput?: () => Promise<ClipboardUserInputCopyResult>;
+  canCopy?: boolean;
 
   // Voice input
   voiceButtonRef?: RefObject<VoiceInputButtonRef | null>;
@@ -40,6 +53,9 @@ export interface MessageInputToolbarProps {
   commandButtons?: AgentCommandConfig[];
   onSelectCommand?: (command: string) => void;
 
+  /** Model/effort for the next send (session composer only). */
+  modelPicker?: SessionModelPickerProps;
+
   // Context usage
   contextUsage?: ContextUsage;
   /** When provided, the ContextUsageIndicator becomes clickable and opens
@@ -52,8 +68,11 @@ export interface MessageInputToolbarProps {
   isThinking?: boolean;
   onStop?: () => void;
   onSend?: () => void;
+  onInterruptSend?: () => void;
   /** Queue a deferred message. Only provided when agent is running. */
   onQueue?: () => void;
+  onOpenSideConversation?: () => void;
+  sideConversationOpen?: boolean;
   canSend?: boolean;
   disabled?: boolean;
 
@@ -70,9 +89,14 @@ export function MessageInputToolbar({
   isHeld,
   onHoldChange,
   supportsPermissionMode = true,
+  supportsThinkingToggle = true,
+  provider,
+  permissionModes,
   canAttach,
   attachmentCount = 0,
   onAttachClick,
+  onCopyInput,
+  canCopy,
   voiceButtonRef,
   onVoiceTranscript,
   onInterimTranscript,
@@ -84,6 +108,7 @@ export function MessageInputToolbar({
   showCommandButton = commands.length > 0,
   commandButtons,
   onSelectCommand,
+  modelPicker,
   contextUsage,
   projectId,
   sessionId,
@@ -91,13 +116,25 @@ export function MessageInputToolbar({
   isThinking,
   onStop,
   onSend,
+  onInterruptSend,
   onQueue,
+  onOpenSideConversation,
+  sideConversationOpen,
   canSend,
   disabled,
   pendingApproval,
 }: MessageInputToolbarProps) {
   const { t } = useI18n();
+  const { thinkingMode, cycleThinkingMode, thinkingLevel } = useModelSettings();
   const [isContextModalOpen, setIsContextModalOpen] = useState(false);
+  const showStop = isRunning && onStop && isThinking;
+  const replyOnSend = provider === "codex";
+  const activeSendLabel = t(
+    replyOnSend ? "toolbarReplyContinueLabel" : "toolbarInsertLabel",
+  );
+  const activeSendTitle = t(
+    replyOnSend ? "toolbarReplyContinueTitle" : "toolbarInsertTitle",
+  );
   const visibleCommandButtons =
     commandButtons?.filter((button) => button.showButton) ??
     (showCommandButton
@@ -112,143 +149,195 @@ export function MessageInputToolbar({
       : []);
 
   return (
-    <div className="message-input-toolbar">
-      <div className="message-input-left">
-        {onModeChange && supportsPermissionMode && (
+    <ComposerToolbar
+      variant="session"
+      className={onQueue ? "message-input-toolbar-send-options" : undefined}
+      leading={
+        onModeChange && supportsPermissionMode ? (
           <ModeSelector
             mode={mode}
             onModeChange={onModeChange}
             isHeld={isHeld}
             onHoldChange={onHoldChange}
+            provider={provider}
+            permissionModes={permissionModes}
           />
-        )}
-        <button
-          type="button"
-          className="attach-button"
-          onClick={onAttachClick}
-          disabled={!canAttach}
-          title={
-            canAttach ? t("toolbarAttachFiles") : t("toolbarAttachDisabled")
-          }
-        >
-          <svg
-            width="16"
-            height="16"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            aria-hidden="true"
-          >
-            <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-          </svg>
-          {attachmentCount > 0 && (
-            <span className="attach-count">{attachmentCount}</span>
-          )}
-        </button>
-        {voiceButtonRef && onVoiceTranscript && onInterimTranscript && (
-          <VoiceInputButton
-            ref={voiceButtonRef}
-            onTranscript={onVoiceTranscript}
-            onInterimTranscript={onInterimTranscript}
-            onListeningStart={onListeningStart}
-            disabled={voiceDisabled}
+        ) : undefined
+      }
+      attach={{
+        onClick: () => onAttachClick?.(),
+        disabled: !canAttach,
+        title: canAttach ? t("toolbarAttachFiles") : t("toolbarAttachDisabled"),
+        count: attachmentCount,
+      }}
+      copy={onCopyInput ? { onCopy: onCopyInput, disabled: !canCopy } : null}
+      thinking={
+        supportsThinkingToggle ? (
+          <ThinkingToggleButton
+            mode={thinkingMode}
+            levelLabel={thinkingLevel}
+            onCycle={cycleThinkingMode}
           />
-        )}
-        {onSelectCommand &&
-          visibleCommandButtons.map((button) => (
-            <SlashCommandButton
-              key={button.prefix}
-              commands={button.commands}
-              onSelectCommand={onSelectCommand}
-              disabled={voiceDisabled}
-              prefix={button.prefix}
-              label={button.label}
-            />
-          ))}
-      </div>
-      <div className="message-input-actions">
-        {/* Pending approval indicator */}
-        {pendingApproval && (
-          <button
-            type="button"
-            className={`pending-approval-indicator ${pendingApproval.type}`}
-            onClick={pendingApproval.onExpand}
-            title={
-              pendingApproval.type === "tool-approval"
-                ? t("toolbarPendingApprovalExpand")
-                : t("toolbarPendingQuestionExpand")
+        ) : undefined
+      }
+      voice={
+        voiceButtonRef && onVoiceTranscript && onInterimTranscript
+          ? {
+              ref: voiceButtonRef,
+              onTranscript: onVoiceTranscript,
+              onInterimTranscript,
+              onListeningStart,
+              disabled: voiceDisabled,
             }
-          >
-            <span className="pending-approval-dot" />
-            <span className="pending-approval-text">
-              {pendingApproval.type === "tool-approval"
-                ? t("toolbarApproval")
-                : t("toolbarQuestion")}
-            </span>
-          </button>
-        )}
-        <ContextUsageIndicator
-          usage={contextUsage}
-          size={16}
-          onClick={
-            projectId && sessionId
-              ? () => setIsContextModalOpen(true)
-              : undefined
-          }
-          ariaLabel={t("contextBreakdownTitle")}
-        />
-        {/* Queue button - shown when agent is running and there's content to queue */}
-        {onQueue && canSend && (
-          <button
-            type="button"
-            onClick={onQueue}
-            className="queue-button"
-            title={t("toolbarQueueTitle")}
-            aria-label={t("toolbarQueueLabel")}
-          >
-            <svg
-              width="16"
-              height="16"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
+          : null
+      }
+      commands={
+        onSelectCommand
+          ? {
+              buttons: visibleCommandButtons,
+              onSelect: onSelectCommand,
+              disabled: voiceDisabled,
+            }
+          : null
+      }
+      trailing={
+        <>
+          {modelPicker && <SessionModelPicker {...modelPicker} />}
+          {onOpenSideConversation && (
+            <SideConversationButton
+              onClick={onOpenSideConversation}
+              expanded={sideConversationOpen}
+            />
+          )}
+          <ContextUsageIndicator
+            usage={contextUsage}
+            size={16}
+            labelMode="tokens"
+            onClick={
+              projectId && sessionId
+                ? () => setIsContextModalOpen(true)
+                : undefined
+            }
+            ariaLabel={t("contextBreakdownTitle")}
+          />
+        </>
+      }
+      actionsClassName="message-input-actions"
+      actions={
+        <>
+          {/* Pending approval indicator */}
+          {pendingApproval && (
+            <button
+              type="button"
+              className={`pending-approval-indicator ${pendingApproval.type}`}
+              onClick={pendingApproval.onExpand}
+              title={
+                pendingApproval.type === "tool-approval"
+                  ? t("toolbarPendingApprovalExpand")
+                  : t("toolbarPendingQuestionExpand")
+              }
             >
-              <line x1="8" y1="6" x2="21" y2="6" />
-              <line x1="8" y1="12" x2="21" y2="12" />
-              <line x1="8" y1="18" x2="21" y2="18" />
-              <line x1="3" y1="6" x2="3.01" y2="6" />
-              <line x1="3" y1="12" x2="3.01" y2="12" />
-              <line x1="3" y1="18" x2="3.01" y2="18" />
-            </svg>
-          </button>
-        )}
-        {/* Show stop button when thinking and nothing to send, otherwise show send */}
-        {isRunning && onStop && isThinking && !canSend ? (
-          <button
-            type="button"
-            onClick={onStop}
-            className="stop-button"
-            aria-label={t("toolbarStop")}
-          >
-            <span className="stop-icon" />
-          </button>
-        ) : onSend ? (
-          <button
-            type="button"
-            onClick={onSend}
-            disabled={disabled || !canSend}
-            className="send-button"
-            aria-label={t("toolbarSend")}
-          >
-            <span className="send-icon">↑</span>
-          </button>
-        ) : null}
-      </div>
+              <span className="pending-approval-dot" />
+              <span className="pending-approval-text">
+                {pendingApproval.type === "tool-approval"
+                  ? t("toolbarApproval")
+                  : t("toolbarQuestion")}
+              </span>
+            </button>
+          )}
+          {/* Keep both submission choices visible while the agent is running. */}
+          {onQueue && (
+            <button
+              type="button"
+              onClick={onQueue}
+              disabled={disabled || !canSend}
+              className="queue-button message-submit-choice"
+              title={t("toolbarQueueTitle")}
+              aria-label={t("toolbarQueueLabel")}
+            >
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <line x1="8" y1="6" x2="21" y2="6" />
+                <line x1="8" y1="12" x2="21" y2="12" />
+                <line x1="8" y1="18" x2="21" y2="18" />
+                <line x1="3" y1="6" x2="3.01" y2="6" />
+                <line x1="3" y1="12" x2="3.01" y2="12" />
+                <line x1="3" y1="18" x2="3.01" y2="18" />
+              </svg>
+              <span>{t("toolbarQueueLabel")}</span>
+            </button>
+          )}
+          {onInterruptSend && (
+            <button
+              type="button"
+              onClick={onInterruptSend}
+              disabled={disabled || !canSend}
+              className="queue-button message-submit-choice"
+              title={t("toolbarInterruptTitle")}
+              aria-label={t("toolbarInterruptLabel")}
+            >
+              <span className="message-submit-label-full">
+                {t("toolbarInterruptLabel")}
+              </span>
+              <span className="message-submit-label-compact" aria-hidden="true">
+                {t("toolbarInterruptCompact")}
+              </span>
+            </button>
+          )}
+          {onSend && (onQueue || !showStop || canSend) && (
+            <button
+              type="button"
+              onClick={onSend}
+              disabled={disabled || !canSend}
+              className={`send-button${onQueue ? " message-submit-choice" : ""}`}
+              title={onQueue ? activeSendTitle : undefined}
+              aria-label={onQueue ? activeSendLabel : t("toolbarSend")}
+            >
+              <span className="send-icon" aria-hidden="true">
+                ↑
+              </span>
+              {onQueue && (
+                <>
+                  <span className="message-submit-label-full">
+                    {activeSendLabel}
+                  </span>
+                  <span
+                    className="message-submit-label-compact"
+                    aria-hidden="true"
+                  >
+                    {t(
+                      replyOnSend
+                        ? "toolbarReplyContinueCompact"
+                        : "toolbarInsertCompact",
+                    )}
+                  </span>
+                </>
+              )}
+            </button>
+          )}
+          {showStop && (onQueue || !canSend) && (
+            <button
+              type="button"
+              onClick={onStop}
+              className="stop-button"
+              title={t("toolbarStop")}
+              aria-label={t("toolbarStop")}
+            >
+              <span className="stop-icon" />
+            </button>
+          )}
+        </>
+      }
+    >
       {isContextModalOpen && projectId && sessionId && (
         <ContextStatusModal
           projectId={projectId}
@@ -256,6 +345,6 @@ export function MessageInputToolbar({
           onClose={() => setIsContextModalOpen(false)}
         />
       )}
-    </div>
+    </ComposerToolbar>
   );
 }

@@ -321,6 +321,58 @@ describe("NotificationService", () => {
     });
   });
 
+  describe("importLastSeenFromRecents", () => {
+    it("imports visit timestamps without flooring to server now", async () => {
+      await service.initialize();
+
+      const imported = await service.importLastSeenFromRecents([
+        {
+          sessionId: "session-1",
+          projectId: "project-1",
+          visitedAt: "2023-12-31T23:00:00.000Z",
+        },
+      ]);
+
+      expect(imported).toBe(1);
+      expect(service.getLastSeen("session-1")).toEqual({
+        timestamp: "2023-12-31T23:00:00.000Z",
+      });
+    });
+
+    it("keeps newer explicit read markers", async () => {
+      await service.initialize();
+
+      await service.markSeen("session-1", "2024-06-15T12:00:00Z");
+      const imported = await service.importLastSeenFromRecents([
+        {
+          sessionId: "session-1",
+          projectId: "project-1",
+          visitedAt: "2024-06-15T11:00:00Z",
+        },
+      ]);
+
+      expect(imported).toBe(0);
+      expect(service.getLastSeen("session-1")).toEqual({
+        timestamp: "2024-06-15T12:00:00Z",
+      });
+    });
+
+    it("does not clear newer needs-review state from an older visit", async () => {
+      await service.initialize();
+
+      await service.markSessionNeedsReview("session-1", "2024-06-15T12:00:00Z");
+      await service.importLastSeenFromRecents([
+        {
+          sessionId: "session-1",
+          projectId: "project-1",
+          visitedAt: "2024-06-15T11:00:00Z",
+        },
+      ]);
+
+      expect(service.getSessionsNeedingReview()).toEqual(["session-1"]);
+    });
+  });
+
   describe("event emission", () => {
     it("emits session-seen event when marking seen", async () => {
       const eventBus = new EventBus();
@@ -462,6 +514,79 @@ describe("NotificationService", () => {
       expect(persisted.lastSeen["session-2"]).toEqual({
         timestamp: "2024-06-15T12:00:00Z",
       });
+    });
+  });
+  describe("remapSessionId", () => {
+    it("moves read and review state from a temporary ID to the durable ID", async () => {
+      await service.initialize();
+      await service.markSessionNeedsReview(
+        "temporary-id",
+        "2024-06-15T11:00:00Z",
+      );
+      await service.markSeen("temporary-id", "2024-06-15T12:00:00Z");
+      await service.markSessionNeedsReview(
+        "temporary-id",
+        "2024-06-15T13:00:00Z",
+      );
+
+      await service.remapSessionId("temporary-id", "durable-id");
+
+      expect(service.getLastSeen("temporary-id")).toBeUndefined();
+      expect(service.getLastSeen("durable-id")).toEqual({
+        timestamp: "2024-06-15T12:00:00Z",
+      });
+      expect(service.getSessionsNeedingReview()).toEqual(["durable-id"]);
+      expect(service.hasUnread("durable-id", "2024-06-15T11:30:00Z")).toBe(
+        false,
+      );
+    });
+
+    it("keeps a newer read marker already stored under the durable ID", async () => {
+      await service.initialize();
+      await service.markSeen("temporary-id", "2024-06-15T12:00:00Z");
+      await service.markSeen("durable-id", "2024-06-15T14:00:00Z");
+
+      await service.remapSessionId("temporary-id", "durable-id");
+
+      expect(service.getLastSeen("durable-id")?.timestamp).toBe(
+        "2024-06-15T14:00:00Z",
+      );
+      expect(service.getAllLastSeen()).not.toHaveProperty("temporary-id");
+    });
+  });
+
+  describe("external disk sync", () => {
+    it("merges newer external notifications.json updates instead of overwriting them on save", async () => {
+      await service.initialize();
+      await service.markSeen("session-live", "2099-01-01T00:00:00.000Z");
+
+      const externalState = {
+        version: 2,
+        lastSeen: {
+          "session-live": { timestamp: "2099-01-01T00:00:00.000Z" },
+          "session-bulk-read": { timestamp: "2099-01-02T00:00:00.000Z" },
+        },
+        needsReview: {},
+      };
+      const filePath = join(testDir, "notifications.json");
+      await fs.writeFile(filePath, JSON.stringify(externalState, null, 2));
+      const future = new Date((await fs.stat(filePath)).mtimeMs + 2000);
+      await fs.utimes(filePath, future, future);
+
+      await service.markSeen("session-next", "2099-01-03T00:00:00.000Z");
+
+      expect(service.getLastSeen("session-bulk-read")).toEqual({
+        timestamp: "2099-01-02T00:00:00.000Z",
+      });
+      const persisted = JSON.parse(await fs.readFile(filePath, "utf-8")) as {
+        lastSeen: Record<string, { timestamp: string }>;
+      };
+      expect(persisted.lastSeen["session-bulk-read"]?.timestamp).toBe(
+        "2099-01-02T00:00:00.000Z",
+      );
+      expect(persisted.lastSeen["session-next"]?.timestamp).toBe(
+        "2099-01-03T00:00:00.000Z",
+      );
     });
   });
 });

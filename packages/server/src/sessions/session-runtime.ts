@@ -1,134 +1,112 @@
 import type {
   AgentActivity,
-  SessionArchiveBlockCode,
+  PendingInputType,
+  SessionLastTurnStatus,
   SessionRuntime,
 } from "@yep-anywhere/shared";
-import type { PermissionMode } from "../sdk/types.js";
-import type { Process } from "../supervisor/Process.js";
 import type { SessionOwnership } from "../supervisor/types.js";
+import {
+  LAST_TURN_OUTCOME_GRACE_MS,
+  type SessionLifecycleTurnOutcome,
+  type SessionRuntimeProcess,
+  resolveSessionLifecycle,
+} from "./session-lifecycle.js";
 
-export function getProcessActivity(process: Process): AgentActivity {
-  switch (process.state.type) {
-    case "in-turn":
-    case "idle":
-    case "waiting-input":
-    case "hold":
-    case "terminated":
-      return process.state.type;
-  }
-}
-
-export function isBusyActivity(activity: AgentActivity | undefined): boolean {
-  return (
-    activity === "in-turn" ||
-    activity === "waiting-input" ||
-    activity === "hold"
-  );
-}
-
-function buildSelfOwnership(process: Process): SessionOwnership {
-  return {
-    owner: "self",
-    processId: process.id,
-    permissionMode: process.permissionMode as PermissionMode,
-    modeVersion: process.modeVersion,
-  };
-}
-
-function getArchiveBlock(
-  ownership: SessionOwnership,
-  activity: AgentActivity | undefined,
-): {
-  archiveBlockCode?: SessionArchiveBlockCode;
-  archiveBlockReason?: string;
-} {
-  if (activity === "waiting-input") {
-    return {
-      archiveBlockCode: "waiting_input",
-      archiveBlockReason:
-        "This session is waiting for input. Respond or stop it before archiving.",
-    };
-  }
-
-  if (activity === "hold") {
-    return {
-      archiveBlockCode: "agent_on_hold",
-      archiveBlockReason:
-        "This session is on hold. Resume or stop it before archiving.",
-    };
-  }
-
-  if (activity === "in-turn") {
-    return {
-      archiveBlockCode: "agent_in_turn",
-      archiveBlockReason:
-        "This session is currently running. Wait for it to finish or stop it before archiving.",
-    };
-  }
-
-  if (ownership.owner === "external") {
-    return {
-      archiveBlockCode: "external_active",
-      archiveBlockReason:
-        "This session is controlled by an active external process. Wait for it to finish before archiving.",
-    };
-  }
-
-  return {};
-}
+export {
+  getProcessActivity,
+  isBusyActivity,
+  type SessionRuntimeProcess,
+} from "./session-lifecycle.js";
 
 export interface DeriveSessionRuntimeOptions {
-  process?: Process | null;
+  process?: SessionRuntimeProcess | null;
   externalActive?: boolean;
   externalActivity?: AgentActivity;
   fallbackOwnership?: SessionOwnership;
 }
 
-export function deriveSessionRuntime({
-  process,
-  externalActive = false,
-  externalActivity,
-  fallbackOwnership,
-}: DeriveSessionRuntimeOptions): SessionRuntime {
-  const ownership = process
-    ? buildSelfOwnership(process)
-    : externalActive
-      ? ({ owner: "external" } as const)
-      : (fallbackOwnership ?? { owner: "none" as const });
+/** Runtime half of {@link resolveSessionLifecycle}, for callers without history. */
+export function deriveSessionRuntime(
+  options: DeriveSessionRuntimeOptions,
+): SessionRuntime {
+  return resolveSessionLifecycle(options).runtime;
+}
 
-  const activity = process
-    ? getProcessActivity(process)
-    : externalActive
-      ? externalActivity
-      : undefined;
-
-  const isBusy =
-    isBusyActivity(activity) ||
-    (ownership.owner === "external" && externalActive);
-  const hasResidentWorker = Boolean(process && activity === "idle");
-  const block = isBusy ? getArchiveBlock(ownership, activity) : {};
-
-  return {
-    ownership,
-    activity,
-    isBusy,
-    hasResidentWorker,
-    canArchive: !isBusy,
-    ...block,
-  };
+export function pendingInputTypeFromRequest(
+  request: { type: string } | null | undefined,
+): PendingInputType | undefined {
+  if (!request) return undefined;
+  return request.type === "tool-approval" ? "tool-approval" : "user-question";
 }
 
 export function pendingInputTypeFromProcess(
-  process: Process | undefined | null,
-): "tool-approval" | "user-question" | undefined {
-  const getPendingInputRequest = (
-    process as
-      | { getPendingInputRequest?: () => { type: string } | null }
-      | undefined
-      | null
-  )?.getPendingInputRequest;
-  if (!getPendingInputRequest) return undefined;
-  const request = getPendingInputRequest.call(process);
-  if (!request) return undefined;
-  return request.type === "tool-approval" ? "tool-approval" : "user-question";
+  process: SessionRuntimeProcess | undefined | null,
+): PendingInputType | undefined {
+  const request =
+    process?.pendingInputRequest ?? process?.getPendingInputRequest?.() ?? null;
+  return pendingInputTypeFromRequest(request);
+}
+
+/** Request id of the pending input, for notification action round-trips. */
+export function pendingInputRequestIdFromProcess(
+  process: SessionRuntimeProcess | undefined | null,
+): string | undefined {
+  const request =
+    process?.pendingInputRequest ?? process?.getPendingInputRequest?.() ?? null;
+  return request?.id || undefined;
+}
+
+/**
+ * The persisted last-turn status as the user should see it.
+ *
+ * `incomplete` is read off the transcript's shape: the history stops
+ * mid-turn. A live writer (an owned process in a turn, on hold, waiting for
+ * input or holding background work, or an external agent) writes exactly that
+ * shape while it works, so it is hidden then. An owned process that is idle
+ * has finished its turn: its own observed outcome wins briefly while the
+ * transcript flushes, after which a mid-turn history is shown as incomplete.
+ * Explicit outcomes always pass. Prefer {@link resolveSessionLifecycle},
+ * which applies the same rule together with the runtime verdict.
+ */
+export function presentLastTurnStatus(
+  status: SessionLastTurnStatus | undefined,
+  liveness: {
+    owner: SessionOwnership["owner"];
+    activity?: AgentActivity;
+    hasPendingBackgroundWork?: boolean;
+    lastTurnOutcome?: SessionLifecycleTurnOutcome;
+    now?: number;
+  },
+): SessionLastTurnStatus | undefined {
+  if (status !== "incomplete") return status;
+  if (liveness.owner === "none") return status;
+  if (liveness.owner === "external") return undefined;
+  // Owned: only an idle process without background work has settled.
+  if (
+    liveness.activity !== "idle" ||
+    liveness.hasPendingBackgroundWork === true
+  )
+    return undefined;
+  const outcome = liveness.lastTurnOutcome;
+  const now = liveness.now ?? Date.now();
+  if (outcome && now - outcome.endedAt < LAST_TURN_OUTCOME_GRACE_MS)
+    return outcome.status;
+  return status;
+}
+
+/**
+ * {@link presentLastTurnStatus} for a runtime already resolved by
+ * {@link deriveSessionRuntime}, with the owned process' own turn outcome.
+ */
+export function presentRuntimeLastTurnStatus(
+  status: SessionLastTurnStatus | undefined,
+  runtime: SessionRuntime,
+  process?: Pick<SessionRuntimeProcess, "lastTurnOutcome"> | null,
+): SessionLastTurnStatus | undefined {
+  return presentLastTurnStatus(status, {
+    owner: runtime.ownership.owner,
+    activity: runtime.activity,
+    hasPendingBackgroundWork: runtime.hasPendingBackgroundWork,
+    lastTurnOutcome: process?.lastTurnOutcome,
+  });
 }

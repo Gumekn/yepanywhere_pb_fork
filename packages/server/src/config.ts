@@ -8,13 +8,19 @@ import {
 } from "@yep-anywhere/shared";
 import type { Level as LogLevel } from "pino";
 import {
+  type CodexBridgeJournalMode,
+  resolveCodexBridgeJournalMode,
+} from "./codex-bridge/journal-policy.js";
+import {
   CODEX_CLEAR_MCP_APP_SERVER_ARGS,
+  CODEX_FULL_MCP_APP_SERVER_ARGS,
   CODEX_STANDARD_MCP_APP_SERVER_ARGS,
 } from "./codex/mcp-profile.js";
 import {
-  getDefaultCodexHomeDir,
-  getDefaultCodexSessionsDir,
-} from "./projects/codex-scanner.js";
+  DEFAULT_LLM_GATEWAY_API_BASE,
+  defaultSubModuleForApiBase,
+} from "./llm-gateways/index.js";
+import { getDefaultCodexSessionsDir } from "./projects/codex-scanner.js";
 
 /**
  * Get the data directory for yep-anywhere state files.
@@ -50,12 +56,14 @@ export interface Config {
   geminiSessionsDir: string;
   /** Codex sessions directory (~/.codex/sessions) */
   codexSessionsDir: string;
-  /** AI title generation for completed first-turn sessions. */
+  /** User-triggered AI session title generation. */
   sessionTitleGeneration: SessionTitleGenerationConfig;
   /** Whether to run the local Codex CLI bridge for `codex --remote ws://...`. */
   codexBridgeEnabled: boolean;
   /** How the Codex CLI bridge is hosted. */
   codexBridgeMode: "embedded" | "external" | "disabled";
+  /** Bridge-local persistence policy. Defaults to compact lifecycle mode. */
+  codexBridgeJournalMode: CodexBridgeJournalMode;
   /** Host/interface for the Codex bridge. Defaults to localhost for safety. */
   codexBridgeHost: string;
   /** Port for the Codex bridge WebSocket listener. */
@@ -72,14 +80,6 @@ export interface Config {
   codexBridgeClearUpstreamArgs: string[];
   /** Extra args passed to the managed full `codex app-server` upstream. */
   codexBridgeFullUpstreamArgs: string[];
-  /** Host/interface for the Claude terminal bridge. Defaults to localhost for safety. */
-  claudeBridgeHost: string;
-  /** Port for the Claude terminal bridge HTTP listener. */
-  claudeBridgePort: number;
-  /** HTTP control URL for the Claude terminal bridge sidecar. */
-  claudeBridgeControlUrl: string;
-  /** Yep server URL that the Claude bridge sidecar forwards requests to. */
-  claudeBridgeServerUrl: string;
   /**
    * Periodic full-tree rescan interval for codex session watcher (ms).
    * Helps recover from missed fs.watch events on macOS. 0 disables it.
@@ -90,6 +90,8 @@ export interface Config {
    * 0 = validate every request (legacy behavior).
    */
   sessionIndexFullValidationMs: number;
+  sessionIndexFullValidationMinMs: number;
+  sessionIndexMaxConcurrentFullValidations: number;
   /** Session index write lock timeout (ms) for cross-process coordination. */
   sessionIndexWriteLockTimeoutMs: number;
   /** Session index lock staleness threshold (ms). */
@@ -100,6 +102,14 @@ export interface Config {
   idleTimeoutMs: number;
   /** Default permission mode for new sessions */
   defaultPermissionMode: PermissionMode;
+  /** Whether live agent processes are embedded in this server or external. */
+  runtimeMode: "embedded" | "external";
+  /** Loopback control URL for the external agent runtime. */
+  runtimeControlUrl: string;
+  /** External agent runtime control port. */
+  runtimePort: number;
+  /** Bearer token file shared with the external agent runtime. */
+  runtimeTokenFile: string;
   /** Server port */
   port: number;
   /** File to write the actual port to after binding (for test harnesses) */
@@ -116,6 +126,8 @@ export interface Config {
   maxWorkers: number;
   /** Idle threshold in milliseconds for preemption. Workers idle longer than this can be preempted. */
   idlePreemptThresholdMs: number;
+  /** Release live provider processes idle longer than this. 0 = never. */
+  residentIdleTtlMs: number;
   /** Whether to serve frontend (proxy in dev, static in prod) */
   serveFrontend: boolean;
   /** Vite dev server port for frontend proxy */
@@ -144,17 +156,24 @@ export interface Config {
   enabledProviders: string[];
   /** Whether voice input is enabled. Default: true */
   voiceInputEnabled: boolean;
-  /** Allowed directory prefixes for serving local images (e.g., ["/tmp"]). Empty = disabled. */
-  allowedImagePaths: string[];
-  /** Allowed directory prefixes for serving local markdown/text files. Empty = disabled. */
-  allowedLocalFilePaths: string[];
 
   /** Whether cookie-based auth is disabled by env var (--auth-disable or AUTH_DISABLED=true). Used for recovery. */
   authDisabled: boolean;
   /** Cookie signing secret. Auto-generated if not provided. */
   authCookieSecret?: string;
-  /** Session TTL in milliseconds. Default: 30 days */
+  /** Session TTL in milliseconds (sliding window). Default: 30 days */
   authSessionTtlMs: number;
+  /** Maximum absolute session lifetime in milliseconds. Default: 90 days */
+  authSessionMaxTtlMs: number;
+  /** Whether to trust reverse-proxy forwarding headers (X-Forwarded-Proto, X-Real-IP). */
+  trustProxy: boolean;
+  /**
+   * Accept an optional PROXY protocol header (v1/v2) from loopback peers such
+   * as a local frpc with `transport.proxyProtocolVersion`, so rate limits and
+   * session records see the real client address. `PROXY_PROTOCOL=off`
+   * disables it. Default: "auto".
+   */
+  proxyProtocol: "auto" | "off";
   /** Whether port was explicitly set via CLI (prevents runtime changes) */
   cliPortOverride: boolean;
   /** Whether host was explicitly set via CLI (prevents runtime changes) */
@@ -163,6 +182,14 @@ export interface Config {
   openBrowser: boolean;
   /** Enable HTTPS with an auto-generated self-signed certificate. */
   httpsSelfSigned: boolean;
+  /** Optional dedicated HTTPS listener port (runs alongside the main HTTP port). 0 = disabled. */
+  tlsPort: number;
+  /** Interface for the dedicated HTTPS listener (default: 127.0.0.1). */
+  tlsHost: string;
+  /** Path to PEM certificate chain for the dedicated HTTPS listener (TLS_CERT_PATH). */
+  tlsCertPath?: string;
+  /** Path to PEM private key for the dedicated HTTPS listener (TLS_KEY_PATH). */
+  tlsKeyPath?: string;
   /** Desktop auth token for Tauri app. Requests with matching X-Desktop-Token header bypass auth. */
   desktopAuthToken?: string;
   /**
@@ -186,6 +213,12 @@ export interface SessionTitleGenerationConfig {
   subModule?: string;
   /** Request timeout in milliseconds. */
   requestTimeoutMs: number;
+  /** Total model attempts for a recoverable title failure. */
+  retryMaxAttempts: number;
+  /** Initial retry delay; subsequent attempts use exponential backoff. */
+  retryBaseDelayMs: number;
+  /** Upper bound for retry backoff and Retry-After delays. */
+  retryMaxDelayMs: number;
 }
 
 /**
@@ -198,6 +231,15 @@ export function loadConfig(): Config {
 
   // Get data directory (supports profiles for multiple instances)
   const dataDir = getDataDir();
+  const serverPort = parseIntOrDefault(process.env.PORT, 3400);
+  const runtimeMode =
+    process.env.YEP_RUNTIME_MODE?.trim().toLowerCase() === "external"
+      ? "external"
+      : "embedded";
+  const runtimePort = parseIntOrDefault(
+    process.env.YEP_RUNTIME_PORT,
+    serverPort + 3,
+  );
 
   // Session directories can be overridden via env vars for test isolation
   const claudeSessionsDir =
@@ -215,15 +257,14 @@ export function loadConfig(): Config {
     process.env.YEP_CODEX_BRIDGE_PORT ?? process.env.CODEX_BRIDGE_PORT,
     4510,
   );
-  const claudeBridgePort = parseIntOrDefault(
-    process.env.YEP_CLAUDE_BRIDGE_PORT ?? process.env.CLAUDE_BRIDGE_PORT,
-    4520,
-  );
   const codexBridgeMode = parseCodexBridgeMode(
     process.env.YEP_CODEX_BRIDGE_MODE ??
       process.env.CODEX_BRIDGE_MODE ??
       process.env.YEP_CODEX_BRIDGE ??
       process.env.CODEX_BRIDGE,
+  );
+  const codexBridgeJournalMode = resolveCodexBridgeJournalMode(
+    process.env.YEP_CODEX_BRIDGE_JOURNAL_MODE,
   );
   const legacyCodexBridgeUpstreamArgs =
     process.env.YEP_CODEX_BRIDGE_UPSTREAM_ARGS ??
@@ -243,6 +284,20 @@ export function loadConfig(): Config {
     0,
     parseIntOrDefault(process.env.SESSION_INDEX_FULL_VALIDATION_MS, 30000),
   );
+  // Watcher events for non-Claude providers mark every scope of that provider
+  // dirty, which used to force a full validation per scope per event. This is
+  // the floor between dir-dirty-driven full passes for one scope.
+  const sessionIndexFullValidationMinMs = Math.max(
+    0,
+    parseIntOrDefault(process.env.SESSION_INDEX_FULL_VALIDATION_MIN_MS, 5000),
+  );
+  const sessionIndexMaxConcurrentFullValidations = Math.max(
+    1,
+    parseIntOrDefault(
+      process.env.SESSION_INDEX_MAX_CONCURRENT_FULL_VALIDATIONS,
+      1,
+    ),
+  );
   const sessionIndexWriteLockTimeoutMs = Math.max(
     0,
     parseIntOrDefault(process.env.SESSION_INDEX_WRITE_LOCK_TIMEOUT_MS, 2000),
@@ -255,30 +310,12 @@ export function loadConfig(): Config {
     0,
     parseIntOrDefault(process.env.PROJECT_SCAN_CACHE_TTL_MS, 5000),
   );
-  const managedUploadsDir = path.join(dataDir, "uploads");
-  const extraAllowedImagePaths =
-    process.env.ALLOWED_IMAGE_PATHS !== undefined
-      ? process.env.ALLOWED_IMAGE_PATHS.split(",")
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : ["/tmp"];
-  const codexGeneratedImagesDir = path.join(
-    getDefaultCodexHomeDir(),
-    "generated_images",
-  );
-  const codexHomeDir = getDefaultCodexHomeDir();
-  const extraAllowedLocalFilePaths =
-    process.env.ALLOWED_LOCAL_FILE_PATHS !== undefined
-      ? process.env.ALLOWED_LOCAL_FILE_PATHS.split(",")
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : [];
   const sessionTitleApiKey =
     process.env.SESSION_TITLE_LLM_API_KEY ?? process.env.LLM_API_KEY;
   const sessionTitleApiBase =
     process.env.SESSION_TITLE_LLM_API_BASE ??
     process.env.LLM_API_BASE ??
-    "https://api.ohmyrouter.com";
+    DEFAULT_LLM_GATEWAY_API_BASE;
   const sessionTitleGenerationRequested = parseBooleanOrDefault(
     process.env.SESSION_TITLE_GENERATION,
     Boolean(sessionTitleApiKey),
@@ -287,14 +324,26 @@ export function loadConfig(): Config {
     enabled: sessionTitleGenerationRequested && Boolean(sessionTitleApiKey),
     apiBase: sessionTitleApiBase,
     apiKey: sessionTitleApiKey,
-    model: process.env.SESSION_TITLE_MODEL ?? "deepseek-v4-pro",
+    model: process.env.SESSION_TITLE_MODEL ?? "deepseek-v4-flash",
     subModule:
       process.env.SESSION_TITLE_SUB_MODULE ??
       process.env.LLM_SUB_MODULE ??
-      getDefaultSessionTitleSubModule(sessionTitleApiBase),
+      defaultSubModuleForApiBase(sessionTitleApiBase),
     requestTimeoutMs: Math.max(
       1000,
       parseIntOrDefault(process.env.SESSION_TITLE_TIMEOUT_MS, 120000),
+    ),
+    retryMaxAttempts: Math.max(
+      1,
+      parseIntOrDefault(process.env.SESSION_TITLE_RETRY_MAX_ATTEMPTS, 3),
+    ),
+    retryBaseDelayMs: Math.max(
+      0,
+      parseIntOrDefault(process.env.SESSION_TITLE_RETRY_BASE_DELAY_MS, 5000),
+    ),
+    retryMaxDelayMs: Math.max(
+      0,
+      parseIntOrDefault(process.env.SESSION_TITLE_RETRY_MAX_DELAY_MS, 60000),
     ),
   };
 
@@ -307,6 +356,7 @@ export function loadConfig(): Config {
     sessionTitleGeneration,
     codexBridgeEnabled: codexBridgeMode !== "disabled",
     codexBridgeMode,
+    codexBridgeJournalMode,
     codexBridgeHost:
       process.env.YEP_CODEX_BRIDGE_HOST ??
       process.env.CODEX_BRIDGE_HOST ??
@@ -335,38 +385,25 @@ export function loadConfig(): Config {
     ),
     codexBridgeFullUpstreamArgs: parseCodexBridgeUpstreamArgs(
       process.env.YEP_CODEX_BRIDGE_FULL_UPSTREAM_ARGS,
-      [],
+      DEFAULT_CODEX_BRIDGE_FULL_UPSTREAM_ARGS,
     ),
-    claudeBridgeHost:
-      process.env.YEP_CLAUDE_BRIDGE_HOST ??
-      process.env.CLAUDE_BRIDGE_HOST ??
-      "127.0.0.1",
-    claudeBridgePort,
-    claudeBridgeControlUrl:
-      process.env.YEP_CLAUDE_BRIDGE_CONTROL_URL ??
-      process.env.CLAUDE_BRIDGE_CONTROL_URL ??
-      `http://127.0.0.1:${claudeBridgePort}`,
-    claudeBridgeServerUrl:
-      process.env.YEP_SERVER_URL ??
-      process.env.YEP_ANYWHERE_SERVER_URL ??
-      `http://127.0.0.1:${parseIntOrDefault(
-        process.env.PORT,
-        process.env.NODE_ENV === "production" ? 8022 : 3400,
-      )}`,
     codexWatchPeriodicRescanMs,
     sessionIndexFullValidationMs,
+    sessionIndexFullValidationMinMs,
+    sessionIndexMaxConcurrentFullValidations,
     sessionIndexWriteLockTimeoutMs,
     sessionIndexWriteLockStaleMs,
     projectScanCacheTtlMs,
     idleTimeoutMs: parseIntOrDefault(process.env.IDLE_TIMEOUT, 5 * 60) * 1000,
     defaultPermissionMode: parsePermissionMode(process.env.PERMISSION_MODE),
-    // Port defaults based on NODE_ENV:
-    // - Development: 3400 (hot reload, source code)
-    // - Production: 8022 (bundled package)
-    port: parseIntOrDefault(
-      process.env.PORT,
-      process.env.NODE_ENV === "production" ? 8022 : 3400,
-    ),
+    runtimeMode,
+    runtimeControlUrl:
+      process.env.YEP_RUNTIME_CONTROL_URL ?? `http://127.0.0.1:${runtimePort}`,
+    runtimePort,
+    runtimeTokenFile:
+      process.env.YEP_RUNTIME_TOKEN_FILE ??
+      path.join(dataDir, "runtime", "token"),
+    port: serverPort,
     portFile: process.env.PORT_FILE ?? null,
     // Host defaults to 127.0.0.1 for security and consistency (avoids IPv6 ambiguity with "localhost")
     host: process.env.HOST ?? "127.0.0.1",
@@ -377,15 +414,14 @@ export function loadConfig(): Config {
     maxWorkers: parseIntOrDefault(process.env.MAX_WORKERS, 0),
     idlePreemptThresholdMs:
       parseIntOrDefault(process.env.IDLE_PREEMPT_THRESHOLD, 10) * 1000,
+    // Seconds; 0 keeps idle resident provider processes forever.
+    residentIdleTtlMs:
+      parseIntOrDefault(process.env.RESIDENT_IDLE_TTL, 60 * 60) * 1000,
     serveFrontend,
     // Vite port defaults to main port + 2, keeping all ports sequential
-    // Vite is only used in development, so always base on dev default (3400)
     vitePort: parseIntOrDefault(
       process.env.VITE_PORT,
-      parseIntOrDefault(
-        process.env.PORT,
-        process.env.NODE_ENV === "production" ? 8022 : 3400,
-      ) + 2,
+      parseIntOrDefault(process.env.PORT, 3400) + 2,
     ),
     // Client dist path: Check bundled location first (npm package), then monorepo (dev)
     clientDistPath:
@@ -425,18 +461,6 @@ export function loadConfig(): Config {
       : [],
     // Voice input (default: true, set VOICE_INPUT=false to disable)
     voiceInputEnabled: process.env.VOICE_INPUT !== "false",
-    // Always allow yep-managed uploads. ALLOWED_IMAGE_PATHS adds external paths
-    // like /tmp; an empty value disables only those extras.
-    allowedImagePaths: Array.from(
-      new Set([
-        managedUploadsDir,
-        codexGeneratedImagesDir,
-        ...extraAllowedImagePaths,
-      ]),
-    ),
-    allowedLocalFilePaths: Array.from(
-      new Set([codexHomeDir, ...extraAllowedLocalFilePaths]),
-    ),
     // Auth disabled override (for recovery if user forgets password)
     authDisabled: process.env.AUTH_DISABLED === "true",
     authCookieSecret: process.env.AUTH_COOKIE_SECRET,
@@ -446,6 +470,17 @@ export function loadConfig(): Config {
       60 *
       60 *
       1000,
+    authSessionMaxTtlMs:
+      parseIntOrDefault(process.env.AUTH_SESSION_MAX_TTL_DAYS, 90) *
+      24 *
+      60 *
+      60 *
+      1000,
+    trustProxy: process.env.TRUST_PROXY === "true",
+    proxyProtocol:
+      process.env.PROXY_PROTOCOL?.trim().toLowerCase() === "off"
+        ? "off"
+        : "auto",
     // CLI override flags (set by cli.ts when --port or --host are used)
     // Also treat PORT env var as an override when explicitly set (e.g., PORT=0 for test harnesses)
     cliPortOverride:
@@ -454,6 +489,10 @@ export function loadConfig(): Config {
     cliHostOverride: process.env.CLI_HOST_OVERRIDE === "true",
     openBrowser: process.env.OPEN_BROWSER === "true",
     httpsSelfSigned: process.env.HTTPS_SELF_SIGNED === "true",
+    tlsPort: Math.max(0, parseIntOrDefault(process.env.TLS_PORT, 0)),
+    tlsHost: process.env.TLS_HOST?.trim() || "127.0.0.1",
+    tlsCertPath: process.env.TLS_CERT_PATH?.trim() || undefined,
+    tlsKeyPath: process.env.TLS_KEY_PATH?.trim() || undefined,
     desktopAuthToken:
       process.env.YEP_DESKTOP_AUTH_TOKEN ??
       process.env.DESKTOP_AUTH_TOKEN ??
@@ -463,18 +502,6 @@ export function loadConfig(): Config {
     // `${basePath}/api/...`. Empty string keeps the legacy "no prefix" mode.
     basePath: normalizeBasePath(process.env.BASE_PATH),
   };
-}
-
-function getDefaultSessionTitleSubModule(apiBase: string): string | undefined {
-  try {
-    const hostname = new URL(apiBase).hostname;
-    if (hostname === "api.ohmyrouter.com") {
-      return "claude-code-internal";
-    }
-  } catch {
-    // Invalid API bases are handled by fetch at request time.
-  }
-  return undefined;
 }
 
 function normalizeBasePath(raw: string | undefined): string {
@@ -565,6 +592,10 @@ const DEFAULT_CODEX_BRIDGE_LIGHT_UPSTREAM_ARGS = [
 
 const DEFAULT_CODEX_BRIDGE_CLEAR_UPSTREAM_ARGS = [
   ...CODEX_CLEAR_MCP_APP_SERVER_ARGS,
+];
+
+const DEFAULT_CODEX_BRIDGE_FULL_UPSTREAM_ARGS = [
+  ...CODEX_FULL_MCP_APP_SERVER_ARGS,
 ];
 
 function parseCodexBridgeUpstreamArgs(

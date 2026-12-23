@@ -12,13 +12,77 @@ const themeLabels: Record<Theme, string> = {
 
 export const THEMES: Theme[] = ["auto", "light", "dark", "verydark"];
 
+const MOBILE_SHELL_THEME_MESSAGE = "yep-anywhere:mobile-shell-theme";
+let themeListenerInstalled = false;
+
 export function getThemeLabel(theme: Theme): string {
   return themeLabels[theme];
+}
+
+function isMobileShellFrame(): boolean {
+  return (
+    document.documentElement.dataset.mobileShell === "true" &&
+    window.parent !== window
+  );
+}
+
+function resolveTheme(theme: Theme): "light" | "dark" {
+  if (theme !== "auto") return theme === "light" ? "light" : "dark";
+  return typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-color-scheme: light)").matches
+    ? "light"
+    : "dark";
+}
+
+function syncMobileShellTheme(theme: Theme): void {
+  if (!isMobileShellFrame()) return;
+
+  window.parent.postMessage(
+    {
+      type: MOBILE_SHELL_THEME_MESSAGE,
+      theme,
+      resolvedTheme: resolveTheme(theme),
+    },
+    "*",
+  );
+}
+
+function syncThemeColor(): void {
+  const root = document.documentElement;
+  const styles = getComputedStyle(root);
+  const color =
+    styles.getPropertyValue("--bg-surface").trim() ||
+    styles.getPropertyValue("--boot-bg").trim();
+  const meta = document.querySelector<HTMLMetaElement>(
+    'meta[name="theme-color"]',
+  );
+  if (meta && color) meta.content = color;
+}
+
+function installThemeListener(): void {
+  if (themeListenerInstalled) return;
+  themeListenerInstalled = true;
+
+  const mediaQuery = window.matchMedia("(prefers-color-scheme: light)");
+  const handleChange = () => {
+    const theme = loadTheme();
+    if (theme === "auto") {
+      syncThemeColor();
+      syncMobileShellTheme(theme);
+    }
+  };
+  if (typeof mediaQuery.addEventListener === "function") {
+    mediaQuery.addEventListener("change", handleChange);
+  } else {
+    mediaQuery.addListener(handleChange);
+  }
 }
 
 function applyTheme(theme: Theme) {
   const root = document.documentElement;
   root.setAttribute("data-theme", theme);
+  syncThemeColor();
+  syncMobileShellTheme(theme);
 }
 
 function loadTheme(): Theme {
@@ -58,6 +122,7 @@ export function useTheme() {
  */
 export function initializeTheme() {
   const theme = loadTheme();
+  installThemeListener();
   applyTheme(theme);
 }
 
@@ -66,13 +131,7 @@ export function initializeTheme() {
  * to know if we're actually in light or dark mode when auto)
  */
 export function getResolvedTheme(): "light" | "dark" {
-  const stored = loadTheme();
-  if (stored === "auto") {
-    return window.matchMedia("(prefers-color-scheme: light)").matches
-      ? "light"
-      : "dark";
-  }
-  return stored === "light" ? "light" : "dark";
+  return resolveTheme(loadTheme());
 }
 
 /**

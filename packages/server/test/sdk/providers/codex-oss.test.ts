@@ -1,77 +1,170 @@
-import {
-  chmodSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { type ChildProcess, spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { SessionDisplayReducer } from "../../../src/display/SessionDisplayReducer.js";
 import { CodexOSSProvider } from "../../../src/sdk/providers/codex-oss.js";
-import { setOllamaUrl } from "../../../src/sdk/providers/ollama-client.js";
+import type { AgentSession } from "../../../src/sdk/providers/types.js";
+import type { SDKMessage } from "../../../src/sdk/types.js";
 
-describe("CodexOSSProvider", () => {
-  afterEach(() => {
-    setOllamaUrl();
+vi.mock("node:child_process", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:child_process")>()),
+  spawn: vi.fn(),
+}));
+
+// Only the process boundary is simulated. Real readline, provider conversion
+// and the display reducer consume the CLI's JSONL events.
+function cliTurn(events: unknown[], exitCode: number | null): ChildProcess {
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(),
+    stdout,
+    stderr,
+    pid: 12345,
+    killed: false,
+    kill: vi.fn(() => true),
+  });
+  setImmediate(() => {
+    stdout.end(`${events.map((event) => JSON.stringify(event)).join("\n")}\n`);
+    stderr.end();
+    setImmediate(() => child.emit("close", exitCode));
+  });
+  return child as unknown as ChildProcess;
+}
+
+const started = { type: "thread.started", thread_id: "session" };
+const failed = { type: "turn.failed", error: { message: "Backend failed" } };
+const completed = {
+  type: "turn.completed",
+  usage: { input_tokens: 1, output_tokens: 1 },
+};
+
+async function runTurns(
+  turns: { events: unknown[]; exitCode: number | null }[],
+  onMessage?: (message: SDKMessage, session: AgentSession) => Promise<void>,
+) {
+  for (const turn of turns) {
+    vi.mocked(spawn).mockImplementationOnce(() =>
+      cliTurn(turn.events, turn.exitCode),
+    );
+  }
+  const provider = new CodexOSSProvider({ codexPath: process.execPath });
+  const session = await provider.startSession({
+    cwd: process.cwd(),
+    initialMessage: { text: "first" },
+  });
+  for (let i = 1; i < turns.length; i++)
+    session.queue.push({ text: `turn ${i + 1}` });
+  const display = new SessionDisplayReducer(
+    { sessionId: "session", branchScopeId: "active", epoch: "test" },
+    "codex-oss",
+  );
+  const results: SDKMessage[] = [];
+  const states: string[] = [];
+  try {
+    for await (const message of session.iterator) {
+      display.message(message);
+      await onMessage?.(message, session);
+      if (message.type === "result") {
+        results.push(message);
+        states.push(display.snapshot().activity.state);
+        if (results.length === turns.length) session.queue.close();
+      }
+    }
+  } finally {
+    session.queue.close();
+    session.abort();
+  }
+  return { results, states };
+}
+
+afterEach(() => vi.clearAllMocks());
+
+describe("CodexOSS turn completion", () => {
+  it.each([
+    {
+      name: "turn.failed even with exit zero",
+      events: [started, failed],
+      exitCode: 0,
+    },
+    {
+      name: "terminal error",
+      events: [started, { type: "error", message: "Transport failed" }],
+      exitCode: 0,
+    },
+    {
+      name: "nonzero exit without a failure event",
+      events: [started],
+      exitCode: 1,
+    },
+    {
+      name: "signal exit without a failure event",
+      events: [started],
+      exitCode: null,
+    },
+  ])("preserves failure for $name", async ({ events, exitCode }) => {
+    const { results, states } = await runTurns([{ events, exitCode }]);
+    expect(results).toMatchObject([
+      {
+        type: "result",
+        session_id: "session",
+        turnStatus: "failed",
+        is_error: true,
+      },
+    ]);
+    expect(states).toEqual(["failed"]);
   });
 
-  it("passes the configured Ollama endpoint to first and resumed turns", async () => {
-    const tempDir = mkdtempSync(join(tmpdir(), "codex-oss-endpoint-"));
-    const capturePath = join(tempDir, "capture.jsonl");
-    const fakeCodexPath = join(tempDir, "fake-codex.js");
-    writeFileSync(
-      fakeCodexPath,
-      `#!/usr/bin/env node
-const fs = require("node:fs");
-fs.appendFileSync(process.env.CODEX_OSS_CAPTURE, JSON.stringify(process.argv.slice(2)) + "\\n");
-if (process.argv[3] === "resume") {
-  process.stdout.write("codex\\nresumed answer\\n");
-} else {
-  process.stdout.write(JSON.stringify({ type: "thread.started", thread_id: "thread-local" }) + "\\n");
-  process.stdout.write(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }) + "\\n");
-}
-`,
+  it("resets failure state for a later successful turn", async () => {
+    const { results, states } = await runTurns([
+      { events: [started, failed], exitCode: 1 },
+      { events: [completed], exitCode: 0 },
+    ]);
+    expect(results).toMatchObject([
+      { turnStatus: "failed", is_error: true },
+      { turnStatus: "completed", is_error: false },
+    ]);
+    expect(states).toEqual(["failed", "completed"]);
+  });
+
+  it("accepts an explicit completion after a recovered error", async () => {
+    const { results, states } = await runTurns([
+      {
+        events: [started, { type: "error", message: "Retrying" }, completed],
+        exitCode: 0,
+      },
+    ]);
+    expect(results).toMatchObject([
+      { turnStatus: "completed", is_error: false },
+    ]);
+    expect(states).toEqual(["completed"]);
+  });
+
+  it("reports a user abort as interrupted", async () => {
+    const { results, states } = await runTurns(
+      [{ events: [started], exitCode: null }],
+      async (message, session) => {
+        if (message.type === "system" && message.subtype === "init")
+          session.abort();
+      },
     );
-    chmodSync(fakeCodexPath, 0o755);
-    const previousCapture = process.env.CODEX_OSS_CAPTURE;
-    process.env.CODEX_OSS_CAPTURE = capturePath;
-    setOllamaUrl("https://ollama.example.test/custom/");
+    expect(results).toMatchObject([
+      { turnStatus: "interrupted", is_error: false },
+    ]);
+    expect(states).toEqual(["interrupted"]);
+  });
 
-    const provider = new CodexOSSProvider({ codexPath: fakeCodexPath });
-    const session = await provider.startSession({
-      cwd: tempDir,
-      initialMessage: { text: "first" },
-    });
-
-    try {
-      for await (const message of session.iterator) {
-        if (message.type !== "result") continue;
-        const captures = readFileSync(capturePath, "utf-8")
-          .trim()
-          .split("\n")
-          .map((line) => JSON.parse(line) as string[]);
-        if (captures.length === 1) {
-          session.queue.push({ text: "second" });
-          continue;
+  it("still emits a failed result if the CLI closes while an error is being consumed", async () => {
+    const { results, states } = await runTurns(
+      [{ events: [started, failed], exitCode: 1 }],
+      async (message) => {
+        if (message.type === "error") {
+          await new Promise((resolve) => setTimeout(resolve, 10));
         }
-
-        expect(captures[0]).toContain(
-          'model_providers.ollama.base_url="https://ollama.example.test/custom"',
-        );
-        expect(captures[1]).toContain(
-          'model_providers.ollama.base_url="https://ollama.example.test/custom"',
-        );
-        break;
-      }
-    } finally {
-      session.abort();
-      if (previousCapture === undefined) {
-        process.env.CODEX_OSS_CAPTURE = undefined;
-      } else {
-        process.env.CODEX_OSS_CAPTURE = previousCapture;
-      }
-      rmSync(tempDir, { recursive: true, force: true });
-    }
+      },
+    );
+    expect(results).toMatchObject([{ turnStatus: "failed", is_error: true }]);
+    expect(states).toEqual(["failed"]);
   });
 });

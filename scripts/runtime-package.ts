@@ -11,6 +11,16 @@ export const RUNTIME_LOCK_PATH = path.join(
   "scripts/runtime-package-lock.json",
 );
 
+export function resolveBundleOutputDir(
+  environment: Record<string, string | undefined> = process.env,
+  repoRoot = ROOT_DIR,
+): string {
+  const configuredOutput = environment.YEP_BUNDLE_OUTPUT_DIR;
+  return configuredOutput !== undefined
+    ? path.resolve(configuredOutput)
+    : path.join(repoRoot, "dist", "npm-package");
+}
+
 type Dependencies = Record<string, string>;
 
 interface PackageJson {
@@ -32,25 +42,24 @@ function readJson<T>(filePath: string): T {
 
 export function getRuntimeDependencies(): Dependencies {
   const sourcePackage = readJson<PackageJson>(SERVER_PACKAGE_JSON);
-  const dependencies = Object.fromEntries(
+  return Object.fromEntries(
     Object.entries(sourcePackage.dependencies ?? {}).filter(
       ([name]) => !name.startsWith("@yep-anywhere/"),
     ),
   );
+}
 
-  const nonExact = Object.entries(dependencies).filter(
-    ([, version]) =>
-      !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version),
+export function getRuntimeAllowScripts(): Record<string, boolean> {
+  const lock = getRuntimeLock();
+  return Object.fromEntries(
+    ["bcrypt", "node-pty"].map((name) => {
+      const version = lock.packages?.[`node_modules/${name}`]?.version;
+      if (!version) {
+        throw new Error(`Missing locked runtime dependency: ${name}`);
+      }
+      return [`${name}@${version}`, true];
+    }),
   );
-  if (nonExact.length > 0) {
-    throw new Error(
-      `Bundle 运行时依赖必须使用精确版本: ${nonExact
-        .map(([name, version]) => `${name}@${version}`)
-        .join(", ")}`,
-    );
-  }
-
-  return dependencies;
 }
 
 export function getRuntimeLock(): PackageLock {

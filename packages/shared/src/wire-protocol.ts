@@ -6,16 +6,7 @@
  */
 
 import type { OriginMetadata } from "./connection.js";
-import type {
-  DeviceICECandidate,
-  DeviceICECandidateEvent,
-  DeviceSessionState,
-  DeviceStreamProfileEvent,
-  DeviceStreamStart,
-  DeviceStreamStop,
-  DeviceWebRTCAnswer,
-  DeviceWebRTCOffer,
-} from "./devices.js";
+import type { SessionDisplaySubscriptionOptions } from "./session-display.js";
 import type {
   TerminalClose,
   TerminalError,
@@ -71,11 +62,7 @@ export interface WireResponse {
 // ============================================================================
 
 /** Subscription channel types */
-export type WireSubscriptionChannel =
-  | "session"
-  | "activity"
-  | "session-watch"
-  | "project-files";
+export type WireSubscriptionChannel = "session" | "activity" | "session-watch";
 
 /** Client -> Server: Subscribe to events */
 export interface WireSubscribe {
@@ -86,7 +73,7 @@ export interface WireSubscribe {
   channel: WireSubscriptionChannel;
   /** Required for channel: "session" */
   sessionId?: string;
-  /** Required for channels: "session-watch" and "project-files" */
+  /** Required for channel: "session-watch" */
   projectId?: string;
   /** Optional provider hint for channel: "session-watch" */
   provider?: string;
@@ -94,6 +81,8 @@ export interface WireSubscribe {
   lastEventId?: string;
   /** Last replayable session message ID received by the client */
   lastMessageId?: string;
+  /** v2 display snapshot + patches; raw transcript bodies are not subscribed. */
+  display?: SessionDisplaySubscriptionOptions;
   /** Browser profile identifier for connection tracking (stored in localStorage, shared across tabs) */
   browserProfileId?: string;
   /** Origin metadata for connection tracking */
@@ -249,11 +238,6 @@ export type RemoteClientMessage =
   | WireUploadEnd
   | ClientCapabilities
   | ClientPing
-  // Device bridge signaling
-  | DeviceStreamStart
-  | DeviceStreamStop
-  | DeviceWebRTCAnswer
-  | DeviceICECandidate
   // Remote terminal
   | TerminalOpen
   | TerminalInput
@@ -268,11 +252,6 @@ export type YepMessage =
   | WireUploadComplete
   | WireUploadError
   | ServerPong
-  // Device bridge signaling
-  | DeviceWebRTCOffer
-  | DeviceICECandidateEvent
-  | DeviceSessionState
-  | DeviceStreamProfileEvent
   // Remote terminal
   | TerminalOpened
   | TerminalOutput

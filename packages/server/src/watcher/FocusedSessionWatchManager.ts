@@ -2,9 +2,23 @@ import * as fs from "node:fs";
 import { stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import type { UrlProjectId } from "@yep-anywhere/shared";
+import { findAgySessionRecord } from "../sessions/agy-store.js";
+import { findCursorSessionLocation } from "../sessions/cursor-host-store.js";
+import { getCursorSessionFileStats } from "../sessions/cursor-store.js";
+import { findDshSessionRecord } from "../sessions/dsh-store.js";
+import { findMcodeSessionRecord } from "../sessions/mcode-store.js";
+import { normalizeProviderGroup } from "../sessions/provider-groups.js";
 import type { Project } from "../supervisor/types.js";
 
-type WatchProvider = "claude" | "codex" | "gemini";
+type WatchProvider =
+  | "claude"
+  | "codex"
+  | "gemini"
+  | "pi"
+  | "cursor"
+  | "mcode"
+  | "agy"
+  | "dsh";
 type ChangeSource = "fs-watch" | "poll";
 
 interface CodexSessionInfo {
@@ -14,6 +28,12 @@ interface CodexSessionInfo {
 
 interface GeminiSessionInfo {
   id: string;
+  filePath: string;
+}
+
+interface PiSessionInfo {
+  id?: string;
+  sessionId: string;
   filePath: string;
 }
 
@@ -63,6 +83,9 @@ export interface FocusedSessionWatchManagerOptions {
   geminiScanner: {
     getSessionsForProject(projectPath: string): Promise<GeminiSessionInfo[]>;
   };
+  piScanner?: {
+    getSessionsForProject(projectPath: string): Promise<PiSessionInfo[]>;
+  };
   pollMs?: number;
   debounceMs?: number;
 }
@@ -84,6 +107,7 @@ export class FocusedSessionWatchManager {
   private readonly scanner: FocusedSessionWatchManagerOptions["scanner"];
   private readonly codexScanner: FocusedSessionWatchManagerOptions["codexScanner"];
   private readonly geminiScanner: FocusedSessionWatchManagerOptions["geminiScanner"];
+  private readonly piScanner: FocusedSessionWatchManagerOptions["piScanner"];
   private readonly pollMs: number;
   private readonly debounceMs: number;
   private readonly targets = new Map<string, SessionWatchTarget>();
@@ -93,6 +117,7 @@ export class FocusedSessionWatchManager {
     this.scanner = options.scanner;
     this.codexScanner = options.codexScanner;
     this.geminiScanner = options.geminiScanner;
+    this.piScanner = options.piScanner;
     this.pollMs = Math.max(250, options.pollMs ?? 1500);
     this.debounceMs = Math.max(50, options.debounceMs ?? 200);
   }
@@ -211,9 +236,15 @@ export class FocusedSessionWatchManager {
     target.provider = resolved.provider;
 
     try {
-      const stats = await stat(resolved.filePath);
-      target.knownMtimeMs = stats.mtimeMs;
-      target.knownSize = stats.size;
+      const stats =
+        resolved.provider === "cursor"
+          ? await getCursorSessionFileStats(dirname(resolved.filePath))
+          : await stat(resolved.filePath).then((s) => ({
+              mtime: s.mtimeMs,
+              size: s.size,
+            }));
+      target.knownMtimeMs = stats?.mtime ?? null;
+      target.knownSize = stats?.size ?? null;
     } catch {
       target.knownMtimeMs = null;
       target.knownSize = null;
@@ -224,7 +255,11 @@ export class FocusedSessionWatchManager {
       target.watcher = fs.watch(watchDir, (_eventType, filename) => {
         if (filename) {
           const changedName = filename.toString();
-          if (changedName !== target.fileName) return;
+          const matchesCursorSidecar =
+            target.provider === "cursor" &&
+            (changedName === `${target.fileName}-wal` ||
+              changedName === "meta.json");
+          if (changedName !== target.fileName && !matchesCursorSidecar) return;
         }
         this.scheduleDebouncedCheck(target, "fs-watch");
       });
@@ -281,9 +316,18 @@ export class FocusedSessionWatchManager {
       let nextMtimeMs: number;
       let nextSize: number;
       try {
-        const stats = await stat(filePath);
-        nextMtimeMs = stats.mtimeMs;
-        nextSize = stats.size;
+        if (target.provider === "cursor") {
+          const cursorStats = await getCursorSessionFileStats(
+            dirname(filePath),
+          );
+          if (!cursorStats) throw new Error("Cursor session disappeared");
+          nextMtimeMs = cursorStats.mtime;
+          nextSize = cursorStats.size;
+        } else {
+          const stats = await stat(filePath);
+          nextMtimeMs = stats.mtimeMs;
+          nextSize = stats.size;
+        }
       } catch {
         target.knownMtimeMs = null;
         target.knownSize = null;
@@ -386,6 +430,55 @@ export class FocusedSessionWatchManager {
         if (match) {
           return { filePath: match.filePath, provider };
         }
+        continue;
+      }
+
+      if (provider === "pi") {
+        const sessions =
+          (await this.piScanner?.getSessionsForProject(project.path)) ?? [];
+        const match = sessions.find(
+          (session) =>
+            session.sessionId === target.sessionId ||
+            session.id === target.sessionId,
+        );
+        if (match) {
+          return { filePath: match.filePath, provider };
+        }
+        continue;
+      }
+
+      if (provider === "cursor") {
+        const location =
+          (await findCursorSessionLocation(target.sessionId, {
+            projectPath: project.path,
+          })) ?? (await findCursorSessionLocation(target.sessionId));
+        if (location && (await this.fileExists(location.dbPath))) {
+          return { filePath: location.dbPath, provider };
+        }
+        continue;
+      }
+
+      if (provider === "mcode") {
+        const record = await findMcodeSessionRecord(target.sessionId);
+        if (record && (await this.fileExists(record.messagesPath))) {
+          return { filePath: record.messagesPath, provider };
+        }
+        continue;
+      }
+
+      if (provider === "agy") {
+        const record = await findAgySessionRecord(target.sessionId);
+        if (record && (await this.fileExists(record.transcriptPath))) {
+          return { filePath: record.transcriptPath, provider };
+        }
+        continue;
+      }
+
+      if (provider === "dsh") {
+        const record = await findDshSessionRecord(target.sessionId);
+        if (record && (await this.fileExists(record.logPath))) {
+          return { filePath: record.logPath, provider };
+        }
       }
     }
 
@@ -407,17 +500,20 @@ export class FocusedSessionWatchManager {
     pushCandidate("claude");
     pushCandidate("codex");
     pushCandidate("gemini");
+    pushCandidate("pi");
+    pushCandidate("cursor");
+    pushCandidate("mcode");
+    pushCandidate("agy");
+    pushCandidate("dsh");
     return candidates;
   }
 
   private normalizeProvider(
     provider: string | undefined,
   ): WatchProvider | null {
-    if (!provider) return null;
-    if (provider === "codex" || provider === "codex-oss") return "codex";
-    if (provider === "gemini" || provider === "gemini-acp") return "gemini";
-    if (provider === "claude" || provider === "opencode") return "claude";
-    return null;
+    const group = normalizeProviderGroup(provider);
+    if (!group) return null;
+    return group;
   }
 
   private async fileExists(filePath: string): Promise<boolean> {

@@ -1,3 +1,4 @@
+import type { CodexAsyncMessage } from "@yep-anywhere/shared";
 // Import AgentStatus for local use in AgentSession interface
 import type {
   AgentStatus as AgentStatusType,
@@ -6,8 +7,11 @@ import type {
   CodexBranchOption,
   CodexBranchState,
   ContextUsage,
+  ProjectGitStatusSummary,
   SessionBranchOption,
   SessionBranchState,
+  SubagentDescriptor,
+  SubagentMetrics,
 } from "@yep-anywhere/shared";
 
 // Re-export shared types
@@ -43,6 +47,8 @@ export type {
   PendingInputType,
   AgentActivity,
   ContextUsage,
+  ContextCompactEvent,
+  ContextCumulativeUsage,
   SessionCreatedBy,
   SessionBranchOption,
   SessionBranchState,
@@ -50,6 +56,8 @@ export type {
   CodexBranchState,
   SessionOwnership,
   SessionRuntime,
+  SessionLastTurnStatus,
+  SessionRetryStatus,
   AppSessionSummary,
   AppSession,
   AgentStatus,
@@ -79,7 +87,7 @@ export type ContentBlock = AppContentBlock;
  *
  * This is a flexible structural type compatible with AppMessage entries.
  * Messages should have at least one of `uuid` or `id` for identification.
- * Use getMessageId(m) helper which returns `uuid ?? id` for lookups.
+ * Use getMessageId(m): non-empty uuid, then non-empty id, then a local fallback.
  *
  * Key fields:
  * - uuid: SDK message identifier (primary identifier)
@@ -126,6 +134,17 @@ export interface Message {
   orphanedToolUseIds?: string[];
   /** Source tracking: "sdk" for streaming, "jsonl" for persisted */
   _source?: "sdk" | "jsonl";
+  /**
+   * Source message ids a projected display row stands in for. Content search
+   * reports source ids, so deep links match a display row through these.
+   */
+  _contentSearchIds?: string[];
+  /** Raw detail restored only for the active display live tail. */
+  _displayLiveTail?: boolean;
+  /** User prompt that owns a body-free Session Inspector index row. */
+  inspectorNavigationMessageId?: string;
+  /** Body-free boundary used to reconnect paginated Inspector rows to a turn. */
+  inspectorQuestionBoundary?: boolean;
   /** True if this message is from a Task subagent */
   isSubagent?: boolean;
   /** True if message is still being streamed (incomplete) */
@@ -156,6 +175,7 @@ export interface Message {
   contextBefore?: ContextUsage;
   /** Codex app-server assistant message phase, when provided by Codex CLI. */
   codexMessagePhase?: "commentary" | "final_answer";
+  codexAsyncMessage?: CodexAsyncMessage;
   /** Allow any additional fields from SDK/server */
   [key: string]: unknown;
 }
@@ -163,18 +183,36 @@ export interface Message {
 // Type aliases for session types
 import type {
   AppSessionSummary,
+  ProviderName as ProviderNameType,
   SessionOwnership as SessionOwnershipType,
 } from "@yep-anywhere/shared";
 
 export type SessionStatus = SessionOwnershipType;
 export type SessionSummary = AppSessionSummary;
 
+/** Router state used while entering or deep-linking to a session page. */
+export interface SessionNavigationState {
+  initialStatus?: Extract<SessionOwnershipType, { owner: "self" }>;
+  initialTitle?: string;
+  initialProvider?: ProviderNameType;
+  initialModel?: string;
+  initialReasoningEffort?: string;
+  initialServiceTier?: string;
+  targetMessageId?: string;
+  targetBranchId?: string;
+  /** Poll the newly-created native edit fork until its sibling graph lands. */
+  refreshBranchAfterNavigation?: boolean;
+}
+
 /**
- * Full session with messages.
- * Uses Message type (AppMessage with required id).
+ * Full session metadata for the session page.
+ *
+ * Messages are intentionally NOT part of this type. The API returns them once,
+ * as a sibling `messages` field, and message state is owned by
+ * `useSessionMessages`. Keeping a `messages` array here previously invited the
+ * server to serialize a second, unread copy of the whole window.
  */
 export interface Session extends SessionSummary {
-  messages: Message[];
   /** Provider-agnostic branch state for sessions with editable DAG/rollback history. */
   branchState?: SessionBranchState;
   /** Codex-only branch state derived from thread_rolled_back markers. */
@@ -187,7 +225,17 @@ export interface Session extends SessionSummary {
  */
 export interface AgentSession {
   messages: Message[];
+  /** Inherited parent context is separate from this agent's own transcript. */
+  hasInheritedContext?: boolean;
+  /** Returned only when the inherited-context section is explicitly opened. */
+  inheritedMessages?: Message[];
   status: AgentStatusType;
+  /** Resolved subagent type/profile (e.g. `explore`), when known. */
+  agentType?: string;
+  /** Derived run metrics (usage breakdown, tool/step counts, duration). */
+  metrics?: SubagentMetrics;
+  /** Rich identity + lifecycle descriptor, when the provider supplies it. */
+  descriptor?: SubagentDescriptor;
 }
 
 /**
@@ -201,4 +249,7 @@ export interface Project {
   activeOwnedCount: number;
   activeExternalCount: number;
   lastActivity: string | null;
+  /** Working copy used through a configured remote Claude executor. */
+  isRemoteProject?: boolean;
+  gitStatus?: ProjectGitStatusSummary | null;
 }

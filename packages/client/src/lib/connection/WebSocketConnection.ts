@@ -1,5 +1,5 @@
+import type { SessionDisplaySubscriptionOptions } from "@yep-anywhere/shared";
 import type {
-  DeviceServerMessage,
   RemoteClientMessage,
   TerminalServerMessage,
   UploadedFile,
@@ -18,6 +18,11 @@ import {
 } from "@yep-anywhere/shared";
 import { getDesktopAuthToken } from "../../api/client";
 import { API_BASE } from "../apiPath";
+import {
+  AUTH_SESSION_QUERY_PARAM,
+  getAuthSessionToken,
+  redactAuthSessionQuery,
+} from "../authSessionToken";
 import { WireProtocol } from "./WireProtocol";
 import type {
   Connection,
@@ -73,6 +78,11 @@ export class WebSocketConnection implements Connection {
     if (token) {
       params.set("desktop_token", token);
     }
+    // Framed clients (Android shell) hold a session token instead of a cookie.
+    const sessionToken = getAuthSessionToken();
+    if (sessionToken) {
+      params.set(AUTH_SESSION_QUERY_PARAM, sessionToken);
+    }
     const query = params.toString();
     return query ? `${base}?${query}` : base;
   }
@@ -97,7 +107,10 @@ export class WebSocketConnection implements Connection {
   private connect(): Promise<void> {
     return new Promise((resolve, reject) => {
       const wsUrl = this.getWsUrl();
-      console.log("[WebSocketConnection] Connecting to", wsUrl);
+      console.log(
+        "[WebSocketConnection] Connecting to",
+        redactAuthSessionQuery(wsUrl),
+      );
 
       const ws = new WebSocket(wsUrl);
       ws.binaryType = "arraybuffer";
@@ -214,12 +227,14 @@ export class WebSocketConnection implements Connection {
     handlers: StreamHandlers,
     lastEventId?: string,
     lastMessageId?: string,
+    display?: SessionDisplaySubscriptionOptions,
   ): Subscription {
     return this.protocol.subscribeSession(
       sessionId,
       handlers,
       lastEventId,
       lastMessageId,
+      display,
     );
   }
 
@@ -236,13 +251,6 @@ export class WebSocketConnection implements Connection {
     },
   ): Subscription {
     return this.protocol.subscribeSessionWatch(sessionId, handlers, options);
-  }
-
-  subscribeProjectFiles(
-    projectId: string,
-    handlers: StreamHandlers,
-  ): Subscription {
-    return this.protocol.subscribeProjectFiles(projectId, handlers);
   }
 
   async upload(
@@ -291,10 +299,6 @@ export class WebSocketConnection implements Connection {
 
   sendMessage(msg: RemoteClientMessage): void {
     this.send(msg);
-  }
-
-  onDeviceMessage(handler: (msg: DeviceServerMessage) => void): () => void {
-    return this.protocol.onDeviceMessage(handler);
   }
 
   onTerminalMessage(handler: (msg: TerminalServerMessage) => void): () => void {

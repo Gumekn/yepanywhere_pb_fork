@@ -1,6 +1,7 @@
 import { getDisplayBashCommandFromInput } from "../../lib/bashCommand";
+import { getCodexWebRunOverview } from "../../lib/codexWebRun";
 import type { ToolResultData } from "../../types/renderItems";
-import { toolRegistry } from "../renderers/tools";
+import type { ToolSummaryMethods } from "./metadata";
 
 /**
  * Safely call a renderer method, falling back to undefined on error.
@@ -26,8 +27,9 @@ export function getToolSummary(
   input: unknown,
   result: ToolResultData | undefined,
   status: "pending" | "complete" | "error" | "aborted",
+  options?: { provider?: string; summaries?: ToolSummaryMethods },
 ): string {
-  const renderer = toolRegistry.get(toolName);
+  const renderer = options?.summaries ?? {};
 
   if (status === "pending" || status === "aborted") {
     // Show input summary while pending or aborted (no result available)
@@ -73,11 +75,31 @@ export function getToolSummary(
     return inputSummary;
   }
 
+  // Codex code mode's `exec` input is the useful context; its result is an
+  // orchestration envelope and otherwise collapses every row to just "done".
+  if (toolName === "CodexExec") {
+    if (status === "error" || result?.isError) {
+      return `${inputSummary} → failed`;
+    }
+    return getCodexWebRunOverview(input) && resultSummary
+      ? `${inputSummary} → ${resultSummary}`
+      : inputSummary;
+  }
+
   if (toolName === "WriteStdin") {
     if (inputSummary && inputSummary !== "waiting for output") {
       return `${inputSummary} → ${resultSummary}`;
     }
     return resultSummary;
+  }
+
+  if (
+    (toolName.toLowerCase() === "websearch" ||
+      toolName.toLowerCase() === "webfetch") &&
+    inputSummary &&
+    inputSummary !== "..."
+  ) {
+    return `${inputSummary} → ${resultSummary}`;
   }
 
   return resultSummary;

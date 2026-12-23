@@ -3,28 +3,48 @@ import {
   getDisplayBashCommandFromInput,
   isCodexLikeBashInput,
 } from "../../lib/bashCommand";
+import { getToolTiming } from "../../lib/toolTiming";
+import type { Message } from "../../types";
 import type { ToolResultData } from "../../types/renderItems";
 import { toolRegistry } from "../renderers/tools";
 import type { RenderContext } from "../renderers/types";
 import { getToolSummary } from "../tools/summaries";
+import { LiveOutputPreview } from "./LiveOutputPreview";
+import { ToolDuration } from "./ToolDuration";
+import { ToolRenderErrorBoundary } from "./ToolRenderErrorBoundary";
 
 interface Props {
   id: string;
   toolName: string;
   toolInput: unknown;
   toolResult?: ToolResultData;
+  sourceMessages?: Message[];
   status: "pending" | "complete" | "error" | "aborted";
   sessionProvider?: string;
+  /** Live streaming output preview while the tool is still running. */
+  partialOutput?: string;
+  /** Render only the full body when another row already owns disclosure. */
+  detailOnly?: boolean;
 }
 
-export const ToolCallRow = memo(function ToolCallRow({
+type ToolCallStatus = Props["status"];
+
+const ToolCallRowContent = memo(function ToolCallRowContent({
   id,
   toolName,
   toolInput,
   toolResult,
+  sourceMessages,
   status,
   sessionProvider,
+  partialOutput,
+  detailOnly,
 }: Props) {
+  const timing = useMemo(
+    () => getToolTiming(id, sourceMessages),
+    [id, sourceMessages],
+  );
+
   // Create a minimal render context for tool renderers
   const renderContext: RenderContext = useMemo(
     () => ({
@@ -39,7 +59,6 @@ export const ToolCallRow = memo(function ToolCallRow({
   // Get structured result for interactive summary
   const structuredResult = toolResult?.structured ?? toolResult?.content;
 
-  // Check if this tool renders inline (bypasses entire tool-row structure)
   const hasInlineRenderer = toolRegistry.hasInlineRenderer(toolName);
   const suppressCollapsedPreview = shouldSuppressBashCollapsedPreview(
     toolName,
@@ -98,7 +117,7 @@ export const ToolCallRow = memo(function ToolCallRow({
     collapsedPreviewContent !== undefined &&
     collapsedPreviewContent !== false;
   const hideSummaryWhenPreviewVisible =
-    toolName === "Bash" &&
+    isBashToolName(toolName) &&
     status === "pending" &&
     hasCollapsedPreview &&
     isCodexLikeBashInput(toolInput, sessionProvider);
@@ -111,8 +130,11 @@ export const ToolCallRow = memo(function ToolCallRow({
   );
 
   const summary = useMemo(() => {
-    return getToolSummary(toolName, toolInput, toolResult, status);
-  }, [toolName, toolInput, toolResult, status]);
+    return getToolSummary(toolName, toolInput, toolResult, status, {
+      provider: sessionProvider,
+      summaries: toolRegistry.get(toolName),
+    });
+  }, [toolName, toolInput, toolResult, status, sessionProvider]);
 
   const handleToggle = () => {
     if (!isNonExpandable) {
@@ -120,10 +142,41 @@ export const ToolCallRow = memo(function ToolCallRow({
     }
   };
 
+  if (detailOnly) {
+    return (
+      <div className="tool-row-detail-only">
+        {hasInlineRenderer ? (
+          toolRegistry.renderInline(
+            toolName,
+            toolInput,
+            structuredResult,
+            toolResult?.isError ?? false,
+            status,
+            renderContext,
+          )
+        ) : status === "pending" || status === "aborted" ? (
+          <ToolUseExpanded
+            toolName={toolName}
+            toolInput={toolInput}
+            context={renderContext}
+          />
+        ) : (
+          <ToolResultExpanded
+            toolName={toolName}
+            toolInput={toolInput}
+            toolResult={toolResult}
+            context={renderContext}
+          />
+        )}
+      </div>
+    );
+  }
+
   // Inline renderers bypass the entire tool-row structure
   if (hasInlineRenderer) {
     return (
       <div className="tool-inline timeline-item">
+        <ToolDuration {...timing} running={status === "pending"} />
         {toolRegistry.renderInline(
           toolName,
           toolInput,
@@ -163,7 +216,7 @@ export const ToolCallRow = memo(function ToolCallRow({
         )}
 
         <span className="tool-name">
-          {toolRegistry.getDisplayName(toolName)}
+          {toolRegistry.getDisplayName(toolName, toolInput)}
         </span>
 
         {hasInteractiveSummary && status === "complete" ? (
@@ -179,6 +232,7 @@ export const ToolCallRow = memo(function ToolCallRow({
           </span>
         ) : null}
 
+        <ToolDuration {...timing} running={status === "pending"} />
         {!isNonExpandable && (
           <span className="expand-chevron" aria-hidden="true">
             {expanded ? "▾" : "▸"}
@@ -191,6 +245,11 @@ export const ToolCallRow = memo(function ToolCallRow({
         <div className="tool-row-collapsed-preview">
           {collapsedPreviewContent}
         </div>
+      )}
+
+      {/* Live output stream while the command is still running (Codex TUI parity) */}
+      {status === "pending" && partialOutput && (
+        <LiveOutputPreview output={partialOutput} />
       )}
 
       {expanded && !isNonExpandable && (
@@ -215,13 +274,27 @@ export const ToolCallRow = memo(function ToolCallRow({
   );
 });
 
+export const ToolCallRow = memo(function ToolCallRow(props: Props) {
+  return (
+    <ToolRenderErrorBoundary
+      toolId={props.id}
+      toolName={props.toolName}
+      status={props.status}
+      input={props.toolInput}
+      result={props.toolResult}
+    >
+      <ToolCallRowContent {...props} />
+    </ToolRenderErrorBoundary>
+  );
+});
+
 function shouldSuppressBashCollapsedPreview(
   toolName: string,
   toolInput: unknown,
   sessionProvider?: string,
-  status?: "pending" | "complete" | "error" | "aborted",
+  status?: ToolCallStatus,
 ): boolean {
-  if (toolName !== "Bash") {
+  if (!isBashToolName(toolName)) {
     return false;
   }
 
@@ -246,6 +319,11 @@ function shouldSuppressBashCollapsedPreview(
   }
 
   return /^(rg|grep|sed|nl|cat)\b/.test(command.trimStart());
+}
+
+function isBashToolName(toolName: string): boolean {
+  const normalized = toolName.toLowerCase();
+  return normalized === "bash" || normalized === "shell";
 }
 
 function ToolUseExpanded({

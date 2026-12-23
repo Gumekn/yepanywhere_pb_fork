@@ -2,7 +2,6 @@ package com.yepanywhere.mobile.local
 
 import android.content.Context
 import android.util.Log
-import android.webkit.CookieManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -15,6 +14,12 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
 class YepSessionWatcher(private val context: Context) {
+  private data class PendingNotificationSnapshot(
+    val session: YepNativeNotifier.SessionNotification,
+    val badgeCount: Int,
+    val shownAtMs: Long,
+  )
+
   private val appContext = context.applicationContext
   private val executor: ScheduledExecutorService =
     Executors.newSingleThreadScheduledExecutor { runnable ->
@@ -24,14 +29,18 @@ class YepSessionWatcher(private val context: Context) {
   private val notifiedRunning = mutableSetOf<String>()
   private val notifiedUnread = mutableSetOf<String>()
   private val previouslyActive = mutableSetOf<String>()
+  private val pendingNotificationSnapshots =
+    mutableMapOf<String, PendingNotificationSnapshot>()
   private var task: ScheduledFuture<*>? = null
   private var origin: String? = null
+  private var lastBadgeCount: Int? = null
+  private var lastBadgeSyncAtMs = 0L
 
   @Synchronized
   fun start(serverOrigin: String) {
     val normalizedOrigin = normalizeOrigin(serverOrigin)
     if (normalizedOrigin == null) {
-      Log.w(TAG, "start: ignored invalid origin=$serverOrigin")
+      YepLog.w("watcher.start", "ignored invalid origin=$serverOrigin")
       return
     }
 
@@ -42,7 +51,7 @@ class YepSessionWatcher(private val context: Context) {
 
     stopLocked(cancelNotifications = origin != null && origin != normalizedOrigin)
     origin = normalizedOrigin
-    Log.i(TAG, "start: origin=$normalizedOrigin intervalMs=$POLL_INTERVAL_MS")
+    YepLog.i("watcher.start", "origin=$normalizedOrigin intervalMs=$POLL_INTERVAL_MS")
     task = executor.scheduleWithFixedDelay(
       { pollSafely(normalizedOrigin) },
       0,
@@ -72,6 +81,9 @@ class YepSessionWatcher(private val context: Context) {
     notifiedRunning.clear()
     notifiedUnread.clear()
     previouslyActive.clear()
+    pendingNotificationSnapshots.clear()
+    lastBadgeCount = null
+    lastBadgeSyncAtMs = 0L
   }
 
   private fun pollSafely(serverOrigin: String) {
@@ -80,11 +92,7 @@ class YepSessionWatcher(private val context: Context) {
     } catch (error: InterruptedException) {
       Thread.currentThread().interrupt()
     } catch (error: Throwable) {
-      Log.w(
-        TAG,
-        "poll: failed ${error.javaClass.simpleName}: ${error.message}",
-        error,
-      )
+      YepLog.e("watcher.poll", "failed", error)
     }
   }
 
@@ -107,7 +115,15 @@ class YepSessionWatcher(private val context: Context) {
     } else {
       needsAttentionIds.size
     }
-    YepNativeNotifier.syncBadge(appContext, badgeCount)
+    val nowMs = System.currentTimeMillis()
+    if (
+      lastBadgeCount != badgeCount ||
+      nowMs - lastBadgeSyncAtMs >= NOTIFICATION_REFRESH_INTERVAL_MS
+    ) {
+      YepNativeNotifier.syncBadge(appContext, badgeCount)
+      lastBadgeCount = badgeCount
+      lastBadgeSyncAtMs = nowMs
+    }
 
     val visibleNeedsAttention = needsAttention.take(MAX_NOTIFICATIONS_PER_TIER)
     val visibleNeedsAttentionIds =
@@ -123,14 +139,33 @@ class YepSessionWatcher(private val context: Context) {
       TAG,
       "poll: origin=$serverOrigin needsAttention=${needsAttention.size} active=${active.size} unread=${unreadIds.size} badge=$badgeCount visibleNeedsAttention=${visibleNeedsAttentionIds.size} visibleActive=${visibleActiveIds.size}"
     )
+    // Ring-buffer only on transitions to keep uploads readable.
+    if (visibleNeedsAttentionIds != notifiedNeedsAttention ||
+      visibleActiveIds != notifiedRunning
+    ) {
+      YepLog.i(
+        "watcher.poll",
+        "needsAttention=${visibleNeedsAttentionIds.size} active=${visibleActiveIds.size} badge=$badgeCount",
+      )
+    }
 
+    val canPostNotifications = YepNativeNotifier.canPostNotifications(appContext)
     for (session in visibleNeedsAttention) {
+      val previous = pendingNotificationSnapshots[session.sessionId]
+      val unchangedAndFresh =
+        previous?.session == session &&
+          previous.badgeCount == badgeCount &&
+          nowMs - previous.shownAtMs < NOTIFICATION_REFRESH_INTERVAL_MS
+      if (unchangedAndFresh || !canPostNotifications) continue
+
       YepNativeNotifier.cancelRunning(appContext, session.sessionId)
       YepNativeNotifier.showPendingInput(
         context = appContext,
         session = session,
         badgeCount = badgeCount,
       )
+      pendingNotificationSnapshots[session.sessionId] =
+        PendingNotificationSnapshot(session, badgeCount, nowMs)
     }
 
     for (session in visibleActive) {
@@ -178,6 +213,7 @@ class YepSessionWatcher(private val context: Context) {
     notifiedUnread.addAll(unreadIds)
     previouslyActive.clear()
     previouslyActive.addAll(activeIds + needsAttentionIds)
+    pendingNotificationSnapshots.keys.retainAll(visibleNeedsAttentionIds)
   }
 
   private fun cancelMissing(
@@ -198,8 +234,7 @@ class YepSessionWatcher(private val context: Context) {
       connectTimeout = CONNECT_TIMEOUT_MS
       readTimeout = READ_TIMEOUT_MS
       setRequestProperty("Accept", "application/json")
-      CookieManager.getInstance().getCookie(url)?.takeIf { it.isNotBlank() }
-        ?.let { setRequestProperty("Cookie", it) }
+      YepSessionTokens.authorize(this, url)
     }
 
     try {
@@ -239,7 +274,10 @@ class YepSessionWatcher(private val context: Context) {
           updatedAt = item.optString("updatedAt").takeIf { it.isNotBlank() },
           pendingInputType =
             item.optString("pendingInputType").takeIf { it.isNotBlank() },
+          summary = item.optString("summary").takeIf { it.isNotBlank() },
           hasUnread = item.optBoolean("hasUnread", false),
+          pendingRequestId =
+            item.optString("pendingRequestId").takeIf { it.isNotBlank() },
         ),
       )
     }
@@ -262,5 +300,6 @@ class YepSessionWatcher(private val context: Context) {
     private const val CONNECT_TIMEOUT_MS = 5_000
     private const val READ_TIMEOUT_MS = 8_000
     private const val MAX_NOTIFICATIONS_PER_TIER = 3
+    private const val NOTIFICATION_REFRESH_INTERVAL_MS = 5 * 60_000L
   }
 }

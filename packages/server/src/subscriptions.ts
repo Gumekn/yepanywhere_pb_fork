@@ -8,11 +8,6 @@
 import {
   type StreamAugmenter,
   createStreamAugmenter,
-  extractIdFromAssistant,
-  extractMessageIdFromStart,
-  extractTextDelta,
-  extractTextFromAssistant,
-  isStreamingComplete,
   markSubagent,
 } from "./augments/index.js";
 import { getLogger } from "./logging/logger.js";
@@ -30,12 +25,26 @@ type ReplayHistoryMessage = Record<string, unknown> & {
 };
 
 export interface SubscriptionOptions {
+  displayProjection?: boolean;
   /** Called when an internal error occurs (e.g. augmentation failure). */
   onError?: (err: unknown) => void;
   /** Optional label for debug logs (e.g., subscription id). */
   logLabel?: string;
   /** Replay only buffered session messages after this message ID. */
   replayAfterMessageId?: string;
+  /** Durable runtime events to replay before the Process short-term buffer. */
+  replayEvents?: readonly SubscriptionReplayEvent[];
+}
+
+export interface SubscriptionReplayEvent {
+  eventType: string;
+  data: unknown;
+}
+
+export interface SessionSubscription {
+  cleanup: () => void;
+  /** Resolves after all replay and catch-up work queued during subscription. */
+  ready: Promise<void>;
 }
 
 function getReplayMessageId(message: Record<string, unknown>): string | null {
@@ -98,9 +107,8 @@ export function createSessionSubscription(
   process: Process,
   emit: Emit,
   options?: SubscriptionOptions,
-): { cleanup: () => void } {
+): SessionSubscription {
   let completed = false;
-  let currentStreamingMessageId: string | null = null;
 
   // Lazy augmenter
   let augmenter: StreamAugmenter | null = null;
@@ -137,90 +145,125 @@ export function createSessionSubscription(
     }
   }, 30_000);
 
+  // Augmentation is async, so handling events concurrently would let cheap
+  // events overtake expensive ones and reorder the outbound stream. Provider
+  // returns `[message_stop, assistant(text), assistant(tool_use)]` from a single
+  // upstream event; without this queue the tool_use rows (no augmentation work)
+  // arrive before the text they follow, so the streamed commentary is dropped
+  // from its place and only reappears in the final authoritative snapshot.
+  let eventQueue: Promise<void> = Promise.resolve();
+  // Returns the queued promise so callers (and tests) can await drain; the
+  // Process listener contract ignores it.
+  const enqueue = (handler: () => Promise<void>): Promise<void> => {
+    eventQueue = eventQueue.then(handler).catch((err) => {
+      options?.onError?.(err);
+    });
+    return eventQueue;
+  };
+
+  const forwardMessage = async (
+    rawMessage: Record<string, unknown>,
+    mode: "live" | "replay",
+  ): Promise<void> => {
+    if (completed) return;
+    const message = normalizeStreamMessage(
+      mode === "replay"
+        ? {
+            ...rawMessage,
+            isReplay: true,
+          }
+        : rawMessage,
+    );
+    if (options?.displayProjection) {
+      emit("message", markSubagent(message));
+      return;
+    }
+    const aug = await getAugmenter();
+    const routedMessage = markSubagent(message);
+    await aug.processMessage(routedMessage, { mode });
+    if (completed) return;
+    emit("message", routedMessage);
+  };
+
   // IMPORTANT: Subscribe BEFORE capturing state to prevent race condition.
   // Any state change is guaranteed to either:
   // 1. Be captured in the state snapshot below (if it happened before)
   // 2. Be received by this subscriber (if it happened after)
-  const unsubscribe = process.subscribe(async (event: ProcessEvent) => {
-    if (completed) return;
+  const unsubscribe = process.subscribe((event: ProcessEvent) =>
+    enqueue(async () => {
+      if (completed) return;
 
-    try {
-      switch (event.type) {
-        case "message": {
-          const message = normalizeStreamMessage(
-            event.message as Record<string, unknown>,
-          );
-          const aug = await getAugmenter();
-          await aug.processMessage(message);
-          emit("message", markSubagent(message));
-
-          const startMessageId =
-            extractMessageIdFromStart(message) ??
-            extractIdFromAssistant(message);
-          if (startMessageId) {
-            currentStreamingMessageId = startMessageId;
-          }
-
-          const textDelta =
-            extractTextDelta(message) ?? extractTextFromAssistant(message);
-          if (textDelta && currentStreamingMessageId) {
-            process.accumulateStreamingText(
-              currentStreamingMessageId,
-              textDelta,
+      try {
+        switch (event.type) {
+          case "message": {
+            await forwardMessage(
+              event.message as Record<string, unknown>,
+              "live",
             );
+            break;
           }
 
-          if (isStreamingComplete(message)) {
-            currentStreamingMessageId = null;
-            process.clearStreamingText();
+          case "state-change":
+            emit("status", {
+              state: event.state.type,
+              ...(event.state.type === "waiting-input"
+                ? { request: event.state.request }
+                : {}),
+            });
+            break;
+
+          case "mode-change":
+            emit("mode-change", {
+              permissionMode: event.mode,
+              modeVersion: event.version,
+            });
+            break;
+
+          case "error":
+            emit("error", { message: event.error.message });
+            break;
+
+          case "session-id-changed":
+            emit("session-id-changed", {
+              oldSessionId: event.oldSessionId,
+              newSessionId: event.newSessionId,
+            });
+            break;
+
+          case "deferred-queue":
+            emit("deferred-queue", { messages: event.messages });
+            break;
+
+          case "background-work-change": {
+            const current = process.state.type;
+            const work = current === "idle" ? process.backgroundWork : [];
+            emit("status", {
+              state: current,
+              ...(current === "idle" &&
+              (work.length > 0 || process.hasPendingBackgroundWork)
+                ? {
+                    hasPendingBackgroundWork: true,
+                    ...(work.length > 0 ? { backgroundWork: work } : {}),
+                  }
+                : {}),
+            });
+            break;
           }
-          break;
+
+          case "complete":
+            if (augmenter) {
+              await augmenter.flush();
+            }
+            emit("complete", { timestamp: new Date().toISOString() });
+            completed = true;
+            clearInterval(heartbeatInterval);
+            break;
         }
-
-        case "state-change":
-          emit("status", {
-            state: event.state.type,
-            ...(event.state.type === "waiting-input"
-              ? { request: event.state.request }
-              : {}),
-          });
-          break;
-
-        case "mode-change":
-          emit("mode-change", {
-            permissionMode: event.mode,
-            modeVersion: event.version,
-          });
-          break;
-
-        case "error":
-          emit("error", { message: event.error.message });
-          break;
-
-        case "session-id-changed":
-          emit("session-id-changed", {
-            oldSessionId: event.oldSessionId,
-            newSessionId: event.newSessionId,
-          });
-          break;
-
-        case "deferred-queue":
-          emit("deferred-queue", { messages: event.messages });
-          break;
-
-        case "complete":
-          if (augmenter) {
-            await augmenter.flush();
-          }
-          emit("complete", { timestamp: new Date().toISOString() });
-          completed = true;
-          clearInterval(heartbeatInterval);
-          break;
+      } catch (err) {
+        options?.onError?.(err);
       }
-    } catch (err) {
-      options?.onError?.(err);
-    }
-  });
+    }),
+  );
 
   // Now that we're subscribed, capture state and emit "connected"
   const currentState = process.state;
@@ -241,47 +284,59 @@ export function createSessionSubscription(
     ...(deferredMessages.length > 0 ? { deferredMessages } : {}),
   });
 
-  // Replay buffered messages for late-joining clients
+  // Durable journal replay and the Process short-term buffer share the same
+  // ordered augmentation queue as subsequent live events.
+  for (const replayEvent of options?.replayEvents ?? []) {
+    void enqueue(async () => {
+      if (completed) return;
+      if (
+        replayEvent.eventType === "message" &&
+        replayEvent.data !== null &&
+        typeof replayEvent.data === "object" &&
+        !Array.isArray(replayEvent.data)
+      ) {
+        await forwardMessage(
+          replayEvent.data as Record<string, unknown>,
+          "replay",
+        );
+        return;
+      }
+      emit(replayEvent.eventType, replayEvent.data);
+    });
+  }
+
   for (const message of getReplayMessages(
     process.getMessageHistory() as ReplayHistoryMessage[],
     options?.replayAfterMessageId,
   )) {
-    emit(
-      "message",
-      markSubagent({
-        ...message,
-        isReplay: true,
-      }),
-    );
+    void enqueue(() => forwardMessage(message, "replay"));
   }
 
   // Catch-up: send accumulated streaming text as pending HTML
   const streamingContent = process.getStreamingContent();
   if (streamingContent) {
-    getAugmenter()
-      .then(async (aug) => {
-        await aug.processCatchUp(
-          streamingContent.text,
-          streamingContent.messageId,
-        );
-      })
-      .catch((err) => {
-        console.warn(
-          "[subscription] Failed to send catch-up pending HTML:",
-          err,
-        );
-      });
+    void enqueue(async () => {
+      if (completed) return;
+      if (options?.displayProjection) {
+        emit("display-text-catchup", streamingContent);
+        return;
+      }
+      const aug = await getAugmenter();
+      await aug.processCatchUp(
+        streamingContent.text,
+        streamingContent.messageId,
+      );
+    });
   }
 
+  const ready = eventQueue;
+
   return {
+    ready,
     cleanup: () => {
       completed = true;
       clearInterval(heartbeatInterval);
       unsubscribe();
-      if (currentStreamingMessageId) {
-        process.clearStreamingText();
-        currentStreamingMessageId = null;
-      }
     },
   };
 }

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -60,6 +60,8 @@ describe("ProjectScanner missing projectsDir", () => {
       codexSessionsDir: codexDir,
       enableCodex: true,
       enableGemini: false,
+      enablePi: false,
+      enableCursor: false,
     });
 
     const projects = await scanner.listProjects();
@@ -95,6 +97,8 @@ describe("ProjectScanner cache", () => {
       projectsDir,
       enableCodex: false,
       enableGemini: false,
+      enablePi: false,
+      enableCursor: false,
       cacheTtlMs: 60000,
     });
 
@@ -116,35 +120,6 @@ describe("ProjectScanner cache", () => {
     expect(refreshed).toHaveLength(2);
   });
 
-  it("命中缓存时重新校验项目路径并使失效快照过期", async () => {
-    const projectsDir = join(tmpdir(), `project-scanner-${randomUUID()}`);
-    const projectPath = join(tmpdir(), `project-path-${randomUUID()}`);
-    tempDirs.push(projectsDir, projectPath);
-    await mkdir(projectPath, { recursive: true });
-    await createClaudeProject(
-      projectsDir,
-      "localhost",
-      projectPath,
-      "sess-stale",
-    );
-
-    const scanner = new ProjectScanner({
-      projectsDir,
-      enableCodex: false,
-      enableGemini: false,
-      cacheTtlMs: 60000,
-    });
-    const projectId = encodeProjectId(projectPath);
-    expect(await scanner.getOrCreateProject(projectId)).not.toBeNull();
-
-    await rm(projectPath, { recursive: true, force: true });
-    const stale = await scanner.getOrCreateProject(projectId);
-    expect(stale?.path).toBe(projectPath);
-    expect((scanner as unknown as { cacheDirty: boolean }).cacheDirty).toBe(
-      true,
-    );
-  });
-
   it("coalesces concurrent scans into one in-flight refresh", async () => {
     const projectsDir = join(tmpdir(), `project-scanner-${randomUUID()}`);
     tempDirs.push(projectsDir);
@@ -160,14 +135,16 @@ describe("ProjectScanner cache", () => {
       projectsDir,
       enableCodex: false,
       enableGemini: false,
+      enablePi: false,
+      enableCursor: false,
       cacheTtlMs: 0,
     });
 
     const spy = vi.spyOn(
       scanner as unknown as {
-        getProjectDirInfos: (projectDirPath: string) => Promise<unknown>;
+        getProjectDirInfo: (projectDirPath: string) => Promise<unknown>;
       },
-      "getProjectDirInfos",
+      "getProjectDirInfo",
     );
 
     await Promise.all([
@@ -195,6 +172,8 @@ describe("ProjectScanner cache", () => {
       projectsDir,
       enableCodex: false,
       enableGemini: false,
+      enablePi: false,
+      enableCursor: false,
       cacheTtlMs: 60000,
       eventBus,
     });
@@ -255,6 +234,8 @@ describe("ProjectScanner cache", () => {
       projectsDir,
       enableCodex: true,
       enableGemini: false,
+      enablePi: false,
+      enableCursor: false,
       cacheTtlMs: 60000,
     });
 
@@ -308,6 +289,8 @@ describe("ProjectScanner cache", () => {
       codexScanner,
       enableCodex: true,
       enableGemini: false,
+      enablePi: false,
+      enableCursor: false,
       cacheTtlMs: 60000,
       eventBus,
     });
@@ -387,6 +370,8 @@ describe("ProjectScanner stale-cwd recovery", () => {
       projectsDir,
       enableCodex: false,
       enableGemini: false,
+      enablePi: false,
+      enableCursor: false,
     });
     const projects = await scanner.listProjects();
 
@@ -396,58 +381,368 @@ describe("ProjectScanner stale-cwd recovery", () => {
       id: encodeProjectId(newPath),
     });
   });
+});
 
-  it("splits one physical Claude session directory by jsonl cwd", async () => {
-    const projectsDir = join(tmpdir(), `scanner-multi-cwd-${randomUUID()}`);
-    tempDirs.push(projectsDir);
+describe("ProjectScanner shared Claude storage", () => {
+  const tempDirs: string[] = [];
 
-    const projectOne = "/Users/test/code/project-one";
-    const projectTwo = "/Users/test/code/project-two";
-    const sessionDir = join(projectsDir, "localhost", "-shared-session-dir");
+  afterEach(async () => {
+    await Promise.all(
+      tempDirs
+        .splice(0)
+        .map((dir) => rm(dir, { recursive: true, force: true })),
+    );
+  });
+
+  it("maps a shared JSONL remote cwd to the local project without rewriting it", async () => {
+    const localRoot = join(tmpdir(), `scanner-shared-${randomUUID()}`);
+    const projectsDir = join(localRoot, "claude", "projects");
+    const fallbackDir = join(localRoot, "local-replica");
+    const localProject = join(localRoot, "projects", "demo");
+    const remoteProject = "/mnt/utm/projects/demo";
+    const sessionDir = join(projectsDir, encodePath(remoteProject));
+    const sessionFile = join(sessionDir, "shared-session.jsonl");
+    tempDirs.push(localRoot);
     await mkdir(sessionDir, { recursive: true });
-
-    await writeFile(
-      join(sessionDir, "one-a.jsonl"),
-      `{"type":"user","cwd":"${projectOne}","message":{"content":"one a"}}\n`,
-    );
-    await writeFile(
-      join(sessionDir, "one-b.jsonl"),
-      `{"type":"user","cwd":"${projectOne}","message":{"content":"one b"}}\n`,
-    );
-    await writeFile(
-      join(sessionDir, "two.jsonl"),
-      `{"type":"user","cwd":"${projectTwo}","message":{"content":"two"}}\n`,
-    );
+    await mkdir(localProject, { recursive: true });
+    const original = `${JSON.stringify({
+      type: "user",
+      cwd: remoteProject,
+      message: { content: "keep /mnt/utm in the transcript" },
+    })}\n`;
+    await writeFile(sessionFile, original);
 
     const scanner = new ProjectScanner({
-      projectsDir,
+      projectsDir: fallbackDir,
+      remoteExecutors: [
+        {
+          host: "utm",
+          localRoot,
+          remoteRoot: "/mnt/utm",
+          sessionStorage: {
+            mode: "shared",
+            localProjectsDir: projectsDir,
+            remoteProjectsDir: "/mnt/utm/claude/projects",
+          },
+        },
+      ],
       enableCodex: false,
       enableGemini: false,
+      enablePi: false,
+      enableCursor: false,
     });
 
-    const projects = await scanner.listProjects();
+    await expect(scanner.listProjects()).resolves.toEqual([
+      expect.objectContaining({
+        id: encodeProjectId(localProject),
+        path: localProject,
+        sessionDir,
+        sessionCount: 1,
+        isRemoteProject: true,
+      }),
+    ]);
+    await expect(
+      import("node:fs/promises").then(({ readFile }) =>
+        readFile(sessionFile, "utf8"),
+      ),
+    ).resolves.toBe(original);
+  });
 
-    expect(projects).toHaveLength(2);
-    expect(projects).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          id: encodeProjectId(projectOne),
-          path: projectOne,
-          sessionCount: 2,
-          sessionDir,
-        }),
-        expect.objectContaining({
-          id: encodeProjectId(projectTwo),
-          path: projectTwo,
-          sessionCount: 1,
-          sessionDir,
-        }),
-      ]),
+  it("uses the remote cwd encoding for a new virtual shared project", async () => {
+    const localRoot = join(tmpdir(), `scanner-shared-${randomUUID()}`);
+    const projectsDir = join(localRoot, "claude", "projects");
+    const localProject = join(localRoot, "projects", "new demo");
+    tempDirs.push(localRoot);
+    await mkdir(projectsDir, { recursive: true });
+    await mkdir(localProject, { recursive: true });
+
+    const scanner = new ProjectScanner({
+      projectsDir: join(localRoot, "local-replica"),
+      remoteExecutors: [
+        {
+          host: "utm",
+          localRoot,
+          remoteRoot: "/mnt/utm",
+          sessionStorage: {
+            mode: "shared",
+            localProjectsDir: projectsDir,
+            remoteProjectsDir: "/mnt/utm/claude/projects",
+          },
+        },
+      ],
+      enableCodex: false,
+      enableGemini: false,
+      enablePi: false,
+      enableCursor: false,
+    });
+
+    await expect(
+      scanner.getOrCreateProject(encodeProjectId(localProject), "claude"),
+    ).resolves.toMatchObject({
+      path: localProject,
+      sessionDir: join(projectsDir, encodePath("/mnt/utm/projects/new demo")),
+      isRemoteProject: true,
+    });
+  });
+
+  it("marks only same-name copies inside the configured remote projects root", async () => {
+    const localRoot = join(tmpdir(), `scanner-shared-${randomUUID()}`);
+    const remoteCopy = join(localRoot, "projects", "yepanywhere");
+    const localCopy = join(localRoot, "work", "yepanywhere");
+    tempDirs.push(localRoot);
+    await Promise.all([
+      mkdir(remoteCopy, { recursive: true }),
+      mkdir(localCopy, { recursive: true }),
+    ]);
+
+    const scanner = new ProjectScanner({
+      projectsDir: join(localRoot, "claude", "projects"),
+      remoteExecutors: [
+        {
+          host: "utm",
+          localRoot,
+          remoteRoot: "/mnt/utm",
+        },
+      ],
+      enableCodex: false,
+      enableGemini: false,
+      enablePi: false,
+      enableCursor: false,
+    });
+
+    await expect(
+      scanner.getOrCreateProject(encodeProjectId(remoteCopy), "claude"),
+    ).resolves.toMatchObject({
+      name: "yepanywhere",
+      isRemoteProject: true,
+    });
+    await expect(
+      scanner.getOrCreateProject(encodeProjectId(localCopy), "claude"),
+    ).resolves.toMatchObject({
+      name: "yepanywhere",
+      isRemoteProject: false,
+    });
+  });
+});
+
+describe("ProjectScanner stale-tolerant lookup", () => {
+  function setup() {
+    const project = (path: string) => ({
+      id: encodeProjectId(path),
+      path,
+      name: path.split("/").at(-1) ?? path,
+      sessionCount: 1,
+      sessionDir: "/codex/sessions",
+      activeOwnedCount: 0,
+      activeExternalCount: 0,
+      lastActivity: "2025-01-01T00:00:00.000Z",
+      provider: "codex" as const,
+    });
+    let projects = [project("/home/user/known")];
+    let release: (() => void) | null = null;
+    const codexScanner = {
+      listProjects: vi.fn(async () => {
+        if (release === null) return projects;
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        return projects;
+      }),
+      invalidateCache: vi.fn(),
+    } as unknown as CodexSessionScanner;
+    const scanner = new ProjectScanner({
+      projectsDir: join(tmpdir(), `stale-lookup-${randomUUID()}`),
+      codexScanner,
+      enableCodex: true,
+      enableGemini: false,
+      enablePi: false,
+      enableCursor: false,
+      cacheTtlMs: 60_000,
+    });
+    return {
+      scanner,
+      codexScanner,
+      project,
+      setProjects: (next: ReturnType<typeof project>[]) => {
+        projects = next;
+      },
+      blockNextScan: () => {
+        release = () => {};
+      },
+      releaseScan: () => {
+        const resolve = release;
+        release = null;
+        resolve?.();
+      },
+    };
+  }
+
+  it("serves a known project from the old snapshot while rescanning", async () => {
+    const t = setup();
+    const known = t.project("/home/user/known");
+    await t.scanner.listProjects();
+    t.scanner.invalidateCache();
+    t.blockNextScan();
+
+    // The rescan is blocked, yet the lookup returns immediately.
+    const stale = await t.scanner.getOrCreateProject(known.id, undefined, {
+      allowStale: true,
+    });
+    expect(stale?.path).toBe("/home/user/known");
+    // A background rescan was started and is still blocked.
+    await vi.waitFor(() =>
+      expect(t.codexScanner.listProjects).toHaveBeenCalledTimes(2),
     );
 
-    const projectForSession = await scanner.getProjectBySessionFile(
-      join(sessionDir, "two.jsonl"),
+    t.releaseScan();
+    await t.scanner.listProjects();
+  });
+
+  it("falls back to a fresh lookup for projects missing from the snapshot", async () => {
+    const t = setup();
+    await t.scanner.listProjects();
+    const added = t.project("/home/user/added");
+    t.setProjects([t.project("/home/user/known"), added]);
+    t.scanner.invalidateCache();
+    const found = await t.scanner.getOrCreateProject(added.id, undefined, {
+      allowStale: true,
+    });
+    expect(found?.path).toBe("/home/user/added");
+  });
+
+  it("does not rescan when the snapshot is still fresh", async () => {
+    const t = setup();
+    const known = t.project("/home/user/known");
+    await t.scanner.listProjects();
+    await t.scanner.getOrCreateProject(known.id, undefined, {
+      allowStale: true,
+    });
+    expect(t.codexScanner.listProjects).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("ProjectScanner persisted snapshot seed", () => {
+  const dirs: string[] = [];
+  afterEach(async () => {
+    await Promise.all(
+      dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
     );
-    expect(projectForSession?.id).toBe(encodeProjectId(projectTwo));
+  });
+
+  function codexProject(path: string) {
+    return {
+      id: encodeProjectId(path),
+      path,
+      name: path.split("/").at(-1) ?? path,
+      sessionCount: 1,
+      sessionDir: "/codex/sessions",
+      activeOwnedCount: 0,
+      activeExternalCount: 0,
+      lastActivity: "2025-01-01T00:00:00.000Z",
+      provider: "codex" as const,
+    };
+  }
+
+  /** Background persistence must finish before the temp dir is removed. */
+  async function waitForFreshSeed(cachePath: string, after: number) {
+    await vi.waitFor(async () => {
+      const seed = JSON.parse(await readFile(cachePath, "utf8"));
+      expect(seed).toMatchObject({
+        version: 1,
+        projects: [{ path: "/home/user/known" }],
+      });
+      expect(seed.savedAt).toBeGreaterThanOrEqual(after);
+    });
+    // The rename is followed by a chmod and a directory sync.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+
+  function create(cachePath: string, block = false) {
+    let release: (() => void) | null = null;
+    const codexScanner = {
+      listProjects: vi.fn(async () => {
+        if (block)
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+        return [codexProject("/home/user/known")];
+      }),
+      invalidateCache: vi.fn(),
+    } as unknown as CodexSessionScanner;
+    const scanner = new ProjectScanner({
+      projectsDir: join(tmpdir(), `seed-missing-${randomUUID()}`),
+      codexScanner,
+      enableCodex: true,
+      enableGemini: false,
+      enablePi: false,
+      enableCursor: false,
+      cacheTtlMs: 60_000,
+      snapshotCachePath: cachePath,
+    });
+    return { scanner, codexScanner, release: () => release?.() };
+  }
+
+  it("serves known projects from the previous run while the first scan runs", async () => {
+    const dir = join(tmpdir(), `scanner-seed-${randomUUID()}`);
+    dirs.push(dir);
+    const cachePath = join(dir, "project-snapshot.json");
+    const id = encodeProjectId("/home/user/known");
+
+    const first = create(cachePath);
+    await first.scanner.listProjects();
+    await vi.waitFor(async () =>
+      expect(
+        JSON.parse(await readFile(cachePath, "utf8")).projects,
+      ).toHaveLength(1),
+    );
+
+    // "Restart": the first scan is blocked, the persisted seed answers.
+    const second = create(cachePath, true);
+    const found = await second.scanner.getOrCreateProject(id, undefined, {
+      allowStale: true,
+    });
+    expect(found?.path).toBe("/home/user/known");
+    // Fresh lookups never use the seed.
+    let freshDone = false;
+    const fresh = second.scanner.getProject(id).then((project) => {
+      freshDone = true;
+      return project;
+    });
+    await vi.waitFor(() =>
+      expect(second.codexScanner.listProjects).toHaveBeenCalled(),
+    );
+    expect(freshDone).toBe(false);
+    const restartedAt = Date.now();
+    second.release();
+    expect((await fresh)?.path).toBe("/home/user/known");
+    await waitForFreshSeed(cachePath, restartedAt);
+  });
+
+  it("ignores corrupt, outdated or foreign seeds", async () => {
+    const dir = join(tmpdir(), `scanner-seed-bad-${randomUUID()}`);
+    dirs.push(dir);
+    await mkdir(dir, { recursive: true });
+    const cachePath = join(dir, "project-snapshot.json");
+    const id = encodeProjectId("/home/user/known");
+    for (const body of [
+      "not json",
+      JSON.stringify({ version: 99, savedAt: Date.now(), projects: [] }),
+      JSON.stringify({
+        version: 1,
+        savedAt: Date.now() - 2 * 24 * 60 * 60 * 1000,
+        projects: [codexProject("/home/user/known")],
+      }),
+    ]) {
+      await writeFile(cachePath, body);
+      const startedAt = Date.now();
+      const { scanner, codexScanner } = create(cachePath);
+      const found = await scanner.getOrCreateProject(id, undefined, {
+        allowStale: true,
+      });
+      // Fell through to a real scan, which then rewrites a valid seed.
+      expect(codexScanner.listProjects).toHaveBeenCalled();
+      expect(found?.path).toBe("/home/user/known");
+      await waitForFreshSeed(cachePath, startedAt);
+    }
   });
 });

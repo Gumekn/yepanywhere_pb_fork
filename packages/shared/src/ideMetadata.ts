@@ -86,9 +86,6 @@ export function parseOpenedFiles(content: string): string[] {
  * Extract the filename from a full file path.
  */
 export function getFilename(path: string): string {
-  // Guard against invalid input
-  if (!path || typeof path !== "string") return "";
-
   const parts = path.split("/");
   return parts[parts.length - 1] || path;
 }

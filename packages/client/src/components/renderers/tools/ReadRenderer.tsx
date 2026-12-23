@@ -1,9 +1,16 @@
+import { getMediaPreviewKind } from "@yep-anywhere/shared";
 import { useEffect, useState } from "react";
 import type { ZodError } from "zod";
 import { useSchemaValidationContext } from "../../../contexts/SchemaValidationContext";
+import { useOptionalSessionMetadata } from "../../../contexts/SessionMetadataContext";
+import {
+  type FileRef,
+  type FileSnapshot,
+  fileRefFromPath,
+} from "../../../lib/fileRef";
 import { validateToolResult } from "../../../lib/validateToolResult";
+import { FileOpenButton } from "../../FilePreviewPanel";
 import { SchemaWarning } from "../../SchemaWarning";
-import { Modal } from "../../ui/Modal";
 import type {
   ImageFile,
   PdfFile,
@@ -22,8 +29,17 @@ interface ReadResultWithAugment extends ReadResult {
   session_id?: string | number;
 }
 
+const PDF_OBJECT_URL_LIFETIME_MS = 60_000;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function getReadInputFilePath(input: unknown): string | undefined {
+  if (!isRecord(input)) return undefined;
+  return [input.file_path, input.path, input.filePath].find(
+    (value): value is string => typeof value === "string" && value.length > 0,
+  );
 }
 
 function getReadSessionId(result: unknown): string | number | undefined {
@@ -33,6 +49,30 @@ function getReadSessionId(result: unknown): string | number | undefined {
   const sessionId = result.session_id;
   if (typeof sessionId === "string" || typeof sessionId === "number") {
     return sessionId;
+  }
+  return undefined;
+}
+
+/**
+ * Providers that flatten tool-result content blocks to text (Pi, and any
+ * provider whose image block degrades to `[Image]`) lose the image bytes, so
+ * the result looks like a two-line text file. Recognize that shape and preview
+ * the image from its path instead of showing the placeholder as file content.
+ */
+function getImagePlaceholderReadPath(
+  result: unknown,
+  input: unknown,
+): string | undefined {
+  if (typeof result !== "string") return undefined;
+  const filePath = getReadInputFilePath(input);
+  if (!filePath) return undefined;
+  const text = result.trim();
+  if (/^Read image file \[image\/[^\]]+\]/.test(text)) return filePath;
+  if (
+    getMediaPreviewKind(filePath) === "image" &&
+    (text.length === 0 || /(^|\n)\[Image\]$/.test(text))
+  ) {
+    return filePath;
   }
   return undefined;
 }
@@ -51,18 +91,150 @@ function isPtyHandoffTextRead(
   return !!file && file.content.length === 0;
 }
 
+function normalizeReadResult(
+  result: ReadResultWithAugment | string | undefined,
+  input?: Partial<ReadInput>,
+): ReadResultWithAugment | undefined {
+  if (result === undefined || result === null) {
+    return undefined;
+  }
+
+  if (typeof result !== "string") {
+    return result;
+  }
+
+  const filePath = getXmlTag(result, "path") ?? getReadInputFilePath(input);
+  if (!filePath) {
+    return undefined;
+  }
+
+  if (result.trim().length === 0 && /\.pdf$/i.test(filePath)) {
+    return {
+      type: "pdf",
+      file: {
+        base64: "",
+        type: "application/pdf",
+      },
+    };
+  }
+
+  const rawContent =
+    getXmlTag(result, "content") ?? getXmlTag(result, "entries");
+  const type = getXmlTag(result, "type");
+  const bodySource = rawContent ?? result;
+  const offset = parseReadOffset(input);
+  const directory = type === "directory" ? bodySource.trim() : undefined;
+  const lines =
+    directory !== undefined
+      ? { content: directory ? directory.split("\n") : [], startLine: offset }
+      : parseReadLines(bodySource, offset);
+  const text = lines.content.join("\n");
+  const startLine = lines.startLine ?? offset;
+  const numLines = lines.content.length;
+  const totalLines =
+    parseReadTotalLines(result) ??
+    (numLines === 0
+      ? 0
+      : Math.max(startLine + Math.max(numLines - 1, 0), numLines));
+
+  return {
+    type: "text",
+    file: {
+      filePath,
+      content: text,
+      numLines,
+      startLine,
+      totalLines,
+    },
+  };
+}
+
+function getXmlTag(text: string, tag: string): string | undefined {
+  const match = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(text);
+  return match?.[1]?.trim();
+}
+
+function isReadHeaderOrFooterLine(line: string): boolean {
+  return (
+    line.startsWith("(End of file") ||
+    line.startsWith("(Showing lines") ||
+    /^Showing lines \d+-\d+ of \d+\b/.test(line) ||
+    /^Partial read \(lines \d+-\d+ of \d+\)\./.test(line)
+  );
+}
+
+function parseReadLines(
+  text: string,
+  offset: number,
+): {
+  content: string[];
+  startLine?: number;
+} {
+  if (!text) return { content: [] };
+  const rawLines = text.replace(/\r?\n$/, "").split(/\r?\n/);
+  const lines = rawLines.filter((line) => !isReadHeaderOrFooterLine(line));
+  const first = lines[0]?.match(/^(\d+):(?:[ \t]|$)/);
+  const startLine = first ? Number(first[1]) : undefined;
+  if (
+    startLine === undefined ||
+    (lines.length === 1 && rawLines.length === 1 && startLine !== offset) ||
+    !lines.every(
+      (line, index) =>
+        line.match(/^(\d+):(?:[ \t]|$)/)?.[1] === String(startLine + index),
+    )
+  ) {
+    return { content: lines };
+  }
+  return {
+    content: lines.map((line) => line.replace(/^\d+:[ \t]?/, "")),
+    startLine,
+  };
+}
+
+function parseReadOffset(input?: Partial<ReadInput>): number {
+  if (
+    typeof input?.offset === "number" &&
+    Number.isFinite(input.offset) &&
+    input.offset >= 1
+  ) {
+    return Math.floor(input.offset);
+  }
+  return 1;
+}
+
+function parseReadTotalLines(text: string): number | undefined {
+  const totalMatch =
+    text.match(/total\s+(\d+)\s+lines/i) ??
+    text.match(/of\s+(\d+)\s+lines/i) ??
+    text.match(
+      /^(?:Showing lines|\(Showing lines|Partial read \(lines) \d+-\d+ of (\d+)\b/m,
+    );
+  return totalMatch?.[1] ? Number.parseInt(totalMatch[1], 10) : undefined;
+}
+
 /**
  * Extract filename from path
  */
-function getFileName(filePath: string): string {
+function getFileName(filePath: string | undefined): string {
+  if (!filePath) return "Reading...";
   return filePath.split("/").pop() || filePath;
+}
+
+function getLineCountLabel(file: TextFile): string {
+  if (file.numLines === 0 && file.totalLines === 0) {
+    return "0 lines";
+  }
+  if (file.numLines < file.totalLines || file.startLine > 1) {
+    return `${file.numLines} of ${file.totalLines} lines`;
+  }
+  return `${file.numLines} lines`;
 }
 
 /**
  * Read tool use - shows file path being read
  */
-function ReadToolUse({ input }: { input: ReadInput }) {
-  const fileName = getFileName(input.file_path);
+function ReadToolUse({ input }: { input: Partial<ReadInput> }) {
+  const fileName = getFileName(getReadInputFilePath(input));
   return (
     <div className="read-tool-use">
       <span className="file-path">{fileName}</span>
@@ -76,139 +248,93 @@ function ReadToolUse({ input }: { input: ReadInput }) {
   );
 }
 
+/** Side-panel reference for a Read; partial reads target their line range. */
+function useReadFileRef(file: TextFile): FileRef {
+  const metadata = useOptionalSessionMetadata();
+  const partial =
+    file.numLines > 0 &&
+    (file.startLine > 1 || file.numLines < file.totalLines);
+  return fileRefFromPath(
+    file.filePath,
+    metadata,
+    partial
+      ? {
+          lineNumber: file.startLine,
+          lineEnd: file.startLine + Math.max(file.numLines - 1, 0),
+        }
+      : file.startLine > 1
+        ? { lineNumber: file.startLine }
+        : {},
+  );
+}
+
+function textSnapshot(
+  file: TextFile,
+  result: ReadResultWithAugment | undefined,
+  rawResult?: ReadResultWithAugment | string,
+): FileSnapshot | undefined {
+  // Live payloadless reads (e.g. agy ACP before transcript flush) carry ""
+  // rather than the file body; let FileOpenButton fetch the real file instead.
+  if (typeof rawResult === "string" && rawResult.length === 0) {
+    return undefined;
+  }
+  return {
+    kind: "text",
+    content: file.content ?? "",
+    startLine: file.startLine,
+    totalLines: file.totalLines,
+    highlightedHtml: result?._highlightedContentHtml,
+    highlightedTruncated: result?._highlightedTruncated,
+    renderedMarkdownHtml: result?._renderedMarkdownHtml,
+  };
+}
+
 /**
- * Modal content for viewing file contents
+ * Image read whose bytes are not in the transcript (providers that flatten
+ * image blocks to `[Image]`): open the image file by path.
  */
-function FileModalContent({
-  file,
-  highlightedHtml,
-  highlightedTruncated,
-  renderedMarkdownHtml,
+function ImagePathRead({
+  filePath,
+  inline,
 }: {
-  file: TextFile;
-  highlightedHtml?: string;
-  highlightedTruncated?: boolean;
-  renderedMarkdownHtml?: string;
+  filePath: string;
+  inline: boolean;
 }) {
-  const [showPreview, setShowPreview] = useState(false);
-  const lines = (file.content ?? "").split("\n");
-  const hasMarkdownPreview = !!renderedMarkdownHtml;
-
-  // Toggle button for markdown files
-  const toggleButton = hasMarkdownPreview && (
-    <div className="markdown-view-toggle">
-      <button
-        type="button"
-        className={`toggle-btn ${!showPreview ? "active" : ""}`}
-        onClick={() => setShowPreview(false)}
-      >
-        Source
-      </button>
-      <button
-        type="button"
-        className={`toggle-btn ${showPreview ? "active" : ""}`}
-        onClick={() => setShowPreview(true)}
-      >
-        Preview
-      </button>
-    </div>
+  const metadata = useOptionalSessionMetadata();
+  const button = (
+    <FileOpenButton
+      fileRef={fileRefFromPath(filePath, metadata)}
+      className={inline ? "file-link-inline" : "file-link-button"}
+      stopPropagation
+    >
+      {getFileName(filePath)}
+      <span className={inline ? "file-line-count-inline" : "file-line-count"}>
+        (image)
+      </span>
+    </FileOpenButton>
   );
-
-  // Show rendered markdown preview
-  if (showPreview && renderedMarkdownHtml) {
-    return (
-      <div className="file-content-modal">
-        {toggleButton}
-        <div className="markdown-preview">
-          <div
-            className="markdown-rendered"
-            // biome-ignore lint/security/noDangerouslySetInnerHtml: server-rendered HTML
-            dangerouslySetInnerHTML={{ __html: renderedMarkdownHtml }}
-          />
-        </div>
-      </div>
-    );
-  }
-
-  // Use highlighted HTML if available
-  if (highlightedHtml) {
-    return (
-      <div className="file-content-modal">
-        {toggleButton}
-        <div className="file-viewer-code file-viewer-code-highlighted">
-          <div
-            className="shiki-container"
-            // biome-ignore lint/security/noDangerouslySetInnerHtml: server-rendered HTML
-            dangerouslySetInnerHTML={{ __html: highlightedHtml }}
-          />
-          {highlightedTruncated && (
-            <div className="file-viewer-truncated">
-              Content truncated for highlighting (showing first 2000 lines)
-            </div>
-          )}
-        </div>
-      </div>
-    );
-  }
-
-  // Fallback: plain text with line numbers
-  return (
-    <div className="file-content-modal">
-      {toggleButton}
-      <div className="file-content-with-lines">
-        <div className="line-numbers">
-          {lines.map((_, i) => (
-            <div key={`ln-${i + 1}`}>{file.startLine + i}</div>
-          ))}
-        </div>
-        <pre className="line-content">
-          <code>{file.content}</code>
-        </pre>
-      </div>
-    </div>
-  );
+  return inline ? button : <div className="read-text-result">{button}</div>;
 }
 
 /**
- * Build modal title for file with optional range info
- */
-function FileModalTitle({ file }: { file: TextFile }) {
-  const fileName = getFileName(file.filePath);
-  const showRange = file.startLine > 1 || file.numLines < file.totalLines;
-
-  return (
-    <span className="file-path">
-      {fileName}
-      {showRange && (
-        <span className="file-range">
-          {" "}
-          (lines {file.startLine}-{file.startLine + file.numLines - 1} of{" "}
-          {file.totalLines})
-        </span>
-      )}
-    </span>
-  );
-}
-
-/**
- * Text file result - clickable filename that opens modal
+ * Text file result - clickable filename that opens the side panel
  */
 function TextFileResult({
   file,
-  highlightedHtml,
-  highlightedTruncated,
-  renderedMarkdownHtml,
+  result,
+  rawResult,
   isPtyHandoff = false,
 }: {
   file: TextFile;
-  highlightedHtml?: string;
-  highlightedTruncated?: boolean;
-  renderedMarkdownHtml?: string;
+  result?: ReadResultWithAugment;
+  rawResult?: ReadResultWithAugment | string;
   isPtyHandoff?: boolean;
 }) {
-  const [showModal, setShowModal] = useState(false);
   const fileName = getFileName(file.filePath);
-  const showRange = file.startLine > 1 || file.numLines < file.totalLines;
+  const showRange =
+    file.numLines > 0 &&
+    (file.startLine > 1 || file.numLines < file.totalLines);
+  const fileRef = useReadFileRef(file);
 
   if (isPtyHandoff) {
     return (
@@ -220,37 +346,22 @@ function TextFileResult({
   }
 
   return (
-    <>
-      <div className="read-text-result">
-        <button
-          type="button"
-          className="file-link-button"
-          onClick={() => setShowModal(true)}
-        >
-          {fileName}
-          {showRange && (
-            <span className="file-range">
-              {" "}
-              (lines {file.startLine}-{file.startLine + file.numLines - 1})
-            </span>
-          )}
-          <span className="file-line-count">{file.numLines} lines</span>
-        </button>
-      </div>
-      {showModal && (
-        <Modal
-          title={<FileModalTitle file={file} />}
-          onClose={() => setShowModal(false)}
-        >
-          <FileModalContent
-            file={file}
-            highlightedHtml={highlightedHtml}
-            highlightedTruncated={highlightedTruncated}
-            renderedMarkdownHtml={renderedMarkdownHtml}
-          />
-        </Modal>
-      )}
-    </>
+    <div className="read-text-result">
+      <FileOpenButton
+        fileRef={fileRef}
+        snapshot={textSnapshot(file, result, rawResult)}
+        className="file-link-button"
+      >
+        {fileName}
+        {showRange && (
+          <span className="file-range">
+            {" "}
+            (lines {file.startLine}-{file.startLine + file.numLines - 1})
+          </span>
+        )}
+        <span className="file-line-count">{getLineCountLabel(file)}</span>
+      </FileOpenButton>
+    </div>
   );
 }
 
@@ -298,7 +409,22 @@ function openPdfInNewTab(base64Data: string) {
   }
   const blob = new Blob([byteArray], { type: "application/pdf" });
   const url = URL.createObjectURL(blob);
-  window.open(url, "_blank");
+  try {
+    const openedWindow = window.open(url, "_blank");
+    if (!openedWindow) {
+      URL.revokeObjectURL(url);
+      return;
+    }
+    // Give the browser/PDF viewer time to consume the Blob, then release the
+    // registry entry. Keeping it forever makes every click retain a full PDF.
+    window.setTimeout(
+      () => URL.revokeObjectURL(url),
+      PDF_OBJECT_URL_LIFETIME_MS,
+    );
+  } catch (error) {
+    URL.revokeObjectURL(url);
+    throw error;
+  }
 }
 
 /**
@@ -308,20 +434,35 @@ function PdfFileResult({
   file,
   filePath,
 }: { file: PdfFile; filePath?: string }) {
+  const metadata = useOptionalSessionMetadata();
   const sizeKB = file.originalSize ? Math.round(file.originalSize / 1024) : 0;
   const fileName = filePath ? getFileName(filePath) : "document.pdf";
+  const label = (
+    <>
+      {fileName}
+      {sizeKB > 0 && <span className="file-line-count">({sizeKB}KB)</span>}
+      <span className="file-line-count">Open PDF</span>
+    </>
+  );
 
   return (
     <div className="read-pdf-result">
-      <button
-        type="button"
-        className="file-link-button"
-        onClick={() => openPdfInNewTab(file.base64)}
-      >
-        {fileName}
-        {sizeKB > 0 && <span className="file-line-count">({sizeKB}KB)</span>}
-        <span className="file-line-count">Open PDF</span>
-      </button>
+      {filePath ? (
+        <FileOpenButton
+          fileRef={fileRefFromPath(filePath, metadata)}
+          className="file-link-button"
+        >
+          {label}
+        </FileOpenButton>
+      ) : (
+        <button
+          type="button"
+          className="file-link-button"
+          onClick={() => openPdfInNewTab(file.base64)}
+        >
+          {label}
+        </button>
+      )}
     </div>
   );
 }
@@ -332,10 +473,13 @@ function PdfFileResult({
 function ReadToolResult({
   result,
   isError,
+  input,
 }: {
-  result: ReadResultWithAugment;
+  result: ReadResultWithAugment | string | undefined;
   isError: boolean;
+  input?: Partial<ReadInput>;
 }) {
+  const normalizedResult = normalizeReadResult(result, input);
   const { enabled, reportValidationError, isToolIgnored } =
     useSchemaValidationContext();
   const [validationErrors, setValidationErrors] = useState<ZodError | null>(
@@ -343,8 +487,8 @@ function ReadToolResult({
   );
 
   useEffect(() => {
-    if (enabled && result) {
-      const validation = validateToolResult("Read", result);
+    if (enabled && normalizedResult) {
+      const validation = validateToolResult("Read", normalizedResult);
       if (!validation.valid && validation.errors) {
         setValidationErrors(validation.errors);
         reportValidationError("Read", validation.errors);
@@ -352,12 +496,12 @@ function ReadToolResult({
         setValidationErrors(null);
       }
     }
-  }, [enabled, result, reportValidationError]);
+  }, [enabled, normalizedResult, reportValidationError]);
 
   const showValidationWarning =
     enabled && validationErrors && !isToolIgnored("Read");
 
-  if (isError || !result?.file) {
+  if (isError || !normalizedResult?.file) {
     const errorResult = result as unknown as { content?: unknown } | undefined;
     return (
       <div className="read-error">
@@ -371,24 +515,27 @@ function ReadToolResult({
     );
   }
 
-  if (result.type === "pdf") {
+  if (normalizedResult.type === "pdf") {
     return (
       <>
         {showValidationWarning && validationErrors && (
           <SchemaWarning toolName="Read" errors={validationErrors} />
         )}
-        <PdfFileResult file={result.file as PdfFile} />
+        <PdfFileResult
+          file={normalizedResult.file as PdfFile}
+          filePath={getReadInputFilePath(input)}
+        />
       </>
     );
   }
 
-  if (result.type === "image") {
+  if (normalizedResult.type === "image") {
     return (
       <>
         {showValidationWarning && validationErrors && (
           <SchemaWarning toolName="Read" errors={validationErrors} />
         )}
-        <ImageFileResult file={result.file as ImageFile} />
+        <ImageFileResult file={normalizedResult.file as ImageFile} />
       </>
     );
   }
@@ -399,11 +546,10 @@ function ReadToolResult({
         <SchemaWarning toolName="Read" errors={validationErrors} />
       )}
       <TextFileResult
-        file={result.file as TextFile}
-        highlightedHtml={result._highlightedContentHtml}
-        highlightedTruncated={result._highlightedTruncated}
-        renderedMarkdownHtml={result._renderedMarkdownHtml}
-        isPtyHandoff={isPtyHandoffTextRead(result)}
+        file={normalizedResult.file as TextFile}
+        result={normalizedResult}
+        rawResult={result}
+        isPtyHandoff={isPtyHandoffTextRead(normalizedResult)}
       />
     </>
   );
@@ -417,11 +563,12 @@ function ReadInteractiveSummary({
   result,
   isError,
 }: {
-  input: ReadInput;
-  result: ReadResultWithAugment | undefined;
+  input: Partial<ReadInput>;
+  result: ReadResultWithAugment | string | undefined;
   isError: boolean;
 }) {
-  const [showModal, setShowModal] = useState(false);
+  const normalizedResult = normalizeReadResult(result, input);
+  const metadata = useOptionalSessionMetadata();
   const { enabled, reportValidationError, isToolIgnored } =
     useSchemaValidationContext();
   const [validationErrors, setValidationErrors] = useState<ZodError | null>(
@@ -429,8 +576,8 @@ function ReadInteractiveSummary({
   );
 
   useEffect(() => {
-    if (enabled && result) {
-      const validation = validateToolResult("Read", result);
+    if (enabled && normalizedResult) {
+      const validation = validateToolResult("Read", normalizedResult);
       if (!validation.valid && validation.errors) {
         setValidationErrors(validation.errors);
         reportValidationError("Read", validation.errors);
@@ -438,12 +585,16 @@ function ReadInteractiveSummary({
         setValidationErrors(null);
       }
     }
-  }, [enabled, result, reportValidationError]);
+  }, [enabled, normalizedResult, reportValidationError]);
 
   const showValidationWarning =
     enabled && validationErrors && !isToolIgnored("Read");
 
-  const fileName = getFileName(input.file_path);
+  const inputPath = getReadInputFilePath(input);
+  const fileName = getFileName(inputPath);
+  const warning = showValidationWarning && validationErrors && (
+    <SchemaWarning toolName="Read" errors={validationErrors} />
+  );
 
   if (isError) {
     return (
@@ -456,13 +607,28 @@ function ReadInteractiveSummary({
     );
   }
 
-  if (!result?.file) {
+  if (!normalizedResult?.file) {
     return <span>{fileName}</span>;
   }
 
-  if (result.type === "pdf") {
-    const pdfFile = result.file as PdfFile;
-    return (
+  if (normalizedResult.type === "pdf") {
+    const pdfFile = normalizedResult.file as PdfFile;
+    const label = (
+      <>
+        {fileName}
+        <span className="file-line-count-inline">(PDF)</span>
+        {warning}
+      </>
+    );
+    return inputPath ? (
+      <FileOpenButton
+        fileRef={fileRefFromPath(inputPath, metadata)}
+        className="file-link-inline"
+        stopPropagation
+      >
+        {label}
+      </FileOpenButton>
+    ) : (
       <button
         type="button"
         className="file-link-inline"
@@ -471,44 +637,62 @@ function ReadInteractiveSummary({
           openPdfInNewTab(pdfFile.base64);
         }}
       >
-        {fileName}
-        <span className="file-line-count-inline">(PDF)</span>
-        {showValidationWarning && validationErrors && (
-          <SchemaWarning toolName="Read" errors={validationErrors} />
-        )}
+        {label}
       </button>
     );
   }
 
-  if (result.type === "image") {
-    const imageFile = result.file as ImageFile;
+  if (normalizedResult.type === "image") {
+    const imageFile = normalizedResult.file as ImageFile;
     return (
-      <>
-        <button
-          type="button"
-          className="file-link-inline"
-          onClick={(e) => {
-            e.stopPropagation();
-            setShowModal(true);
-          }}
-        >
-          {fileName}
-          <span className="file-line-count-inline">(image)</span>
-          {showValidationWarning && validationErrors && (
-            <SchemaWarning toolName="Read" errors={validationErrors} />
-          )}
-        </button>
-        {showModal && (
-          <Modal title={fileName} onClose={() => setShowModal(false)}>
-            <ImageFileResult file={imageFile} />
-          </Modal>
-        )}
-      </>
+      <FileOpenButton
+        fileRef={fileRefFromPath(inputPath ?? "", metadata)}
+        snapshot={{
+          kind: "image",
+          src: `data:${imageFile.type};base64,${imageFile.base64}`,
+        }}
+        className="file-link-inline"
+        stopPropagation
+      >
+        {fileName}
+        <span className="file-line-count-inline">(image)</span>
+        {warning}
+      </FileOpenButton>
     );
   }
 
-  const file = result.file as TextFile;
-  const isPtyHandoff = isPtyHandoffTextRead(result);
+  const file = normalizedResult.file as TextFile;
+  return (
+    <TextReadInteractiveSummary
+      file={file}
+      fileName={fileName}
+      result={normalizedResult}
+      rawResult={result}
+      isPtyHandoff={isPtyHandoffTextRead(normalizedResult)}
+      showValidationWarning={!!showValidationWarning}
+      validationErrors={validationErrors}
+    />
+  );
+}
+
+function TextReadInteractiveSummary({
+  file,
+  fileName,
+  result,
+  rawResult,
+  isPtyHandoff,
+  showValidationWarning,
+  validationErrors,
+}: {
+  file: TextFile;
+  fileName: string;
+  result: ReadResultWithAugment;
+  rawResult?: ReadResultWithAugment | string;
+  isPtyHandoff: boolean;
+  showValidationWarning: boolean;
+  validationErrors: ZodError | null;
+}) {
+  const fileRef = useReadFileRef(file);
 
   if (isPtyHandoff) {
     return (
@@ -520,62 +704,56 @@ function ReadInteractiveSummary({
   }
 
   return (
-    <>
-      <button
-        type="button"
-        className="file-link-inline"
-        onClick={(e) => {
-          e.stopPropagation();
-          setShowModal(true);
-        }}
-      >
-        {fileName}
-        <span className="file-line-count-inline">{file.numLines} lines</span>
-        {showValidationWarning && validationErrors && (
-          <SchemaWarning toolName="Read" errors={validationErrors} />
-        )}
-      </button>
-      {showModal && (
-        <Modal
-          title={<FileModalTitle file={file} />}
-          onClose={() => setShowModal(false)}
-        >
-          <FileModalContent
-            file={file}
-            highlightedHtml={result._highlightedContentHtml}
-            highlightedTruncated={result._highlightedTruncated}
-            renderedMarkdownHtml={result._renderedMarkdownHtml}
-          />
-        </Modal>
+    <FileOpenButton
+      fileRef={fileRef}
+      snapshot={textSnapshot(file, result, rawResult)}
+      className="file-link-inline"
+      stopPropagation
+    >
+      {fileName}
+      <span className="file-line-count-inline">{getLineCountLabel(file)}</span>
+      {showValidationWarning && validationErrors && (
+        <SchemaWarning toolName="Read" errors={validationErrors} />
       )}
-    </>
+    </FileOpenButton>
   );
 }
 
-export const readRenderer: ToolRenderer<ReadInput, ReadResult> = {
+export const readRenderer: ToolRenderer<unknown, unknown> = {
   tool: "Read",
 
   renderToolUse(input, _context) {
-    return <ReadToolUse input={input as ReadInput} />;
+    return <ReadToolUse input={(input ?? {}) as Partial<ReadInput>} />;
   },
 
-  renderToolResult(result, isError, _context) {
+  renderToolResult(result, isError, _context, input) {
+    const imagePath = isError
+      ? undefined
+      : getImagePlaceholderReadPath(result, input);
+    if (imagePath) {
+      return <ImagePathRead filePath={imagePath} inline={false} />;
+    }
     return (
       <ReadToolResult
-        result={result as ReadResultWithAugment}
+        result={result as ReadResultWithAugment | string | undefined}
         isError={isError}
+        input={input as Partial<ReadInput> | undefined}
       />
     );
   },
 
   getUseSummary(input) {
-    return getFileName((input as ReadInput).file_path);
+    return getFileName(getReadInputFilePath(input));
   },
 
   getResultSummary(result, isError, input?) {
-    if (isError && input) return getFileName((input as ReadInput).file_path);
+    if (isError && input) return getFileName(getReadInputFilePath(input));
     if (isError) return "Error";
-    const r = result as ReadResultWithAugment;
+    if (getImagePlaceholderReadPath(result, input)) return "Image";
+    const r = normalizeReadResult(
+      result as ReadResultWithAugment | string | undefined,
+      input as Partial<ReadInput> | undefined,
+    );
     if (!r?.file) return "Reading...";
     if (isPtyHandoffTextRead(r)) return "continues in Shell";
     if (r.type === "pdf") return "PDF";
@@ -584,10 +762,19 @@ export const readRenderer: ToolRenderer<ReadInput, ReadResult> = {
   },
 
   renderInteractiveSummary(input, result, isError, _context) {
+    const partialInput = (input ?? {}) as Partial<ReadInput>;
+    if (!isError && !getReadInputFilePath(partialInput) && result === undefined)
+      return null;
+    const imagePath = isError
+      ? undefined
+      : getImagePlaceholderReadPath(result, partialInput);
+    if (imagePath) {
+      return <ImagePathRead filePath={imagePath} inline />;
+    }
     return (
       <ReadInteractiveSummary
-        input={input as ReadInput}
-        result={result as ReadResultWithAugment | undefined}
+        input={partialInput}
+        result={result as ReadResultWithAugment | string | undefined}
         isError={isError}
       />
     );

@@ -7,6 +7,21 @@ import { ThinkingIndicator } from "./ThinkingIndicator";
  * Extracted to avoid duplication across components.
  */
 export const SidebarIcons = {
+  curl: (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M4 7h15l-4-4M20 17H5l4 4M20 7l-5 4M4 17l5-4" />
+    </svg>
+  ),
   inbox: (
     <svg
       width="16"
@@ -118,6 +133,21 @@ export const SidebarIcons = {
       <line x1="21" y1="21" x2="16.65" y2="16.65" />
     </svg>
   ),
+  uploads: (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+    </svg>
+  ),
   reports: (
     <svg
       width="16"
@@ -198,22 +228,6 @@ export const SidebarIcons = {
     >
       <circle cx="12" cy="12" r="10" />
       <polyline points="12 6 12 12 16 14" />
-    </svg>
-  ),
-  emulator: (
-    <svg
-      width="16"
-      height="16"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <rect x="5" y="2" width="14" height="20" rx="2" ry="2" />
-      <line x1="12" y1="18" x2="12" y2="18" />
     </svg>
   ),
   terminal: (
@@ -331,12 +345,27 @@ export function SidebarNavItem({
 
 export interface SidebarNavSectionProps {
   children: ReactNode;
+  /** Accessible name for the navigation landmark. */
+  label?: string;
+  /** `grid` packs links into as many columns as the sidebar width allows. */
+  layout?: "list" | "grid";
 }
 
 /**
  * Container for sidebar navigation items.
  * Provides consistent spacing between items.
  */
-export function SidebarNavSection({ children }: SidebarNavSectionProps) {
-  return <nav className="sidebar-nav-section">{children}</nav>;
+export function SidebarNavSection({
+  children,
+  label,
+  layout = "list",
+}: SidebarNavSectionProps) {
+  return (
+    <nav
+      className={`sidebar-nav-section${layout === "grid" ? " sidebar-nav-section--grid" : ""}`}
+      aria-label={label}
+    >
+      {children}
+    </nav>
+  );
 }

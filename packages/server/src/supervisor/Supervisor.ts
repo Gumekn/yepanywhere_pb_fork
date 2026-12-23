@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import {
   type CodexMcpMode,
+  type CodexServiceTier,
   DEFAULT_PERMISSION_MODE,
   type EffortLevel,
+  type LlmGatewaySessionConfig,
   type PermissionRules,
   type ProviderName,
   SESSION_TITLE_MAX_LENGTH,
@@ -11,16 +13,19 @@ import {
   stripBridgeMetadata,
   stripIdeMetadata,
 } from "@yep-anywhere/shared";
-import type { AgentActivity, PendingInputType } from "@yep-anywhere/shared";
-import { getLogger } from "../logging/logger.js";
-import { getProvider } from "../sdk/providers/index.js";
-import type { AgentProvider } from "../sdk/providers/types.js";
 import type {
-  ClaudeSDK,
-  PermissionMode,
-  RealClaudeSDKInterface,
-  UserMessage,
-} from "../sdk/types.js";
+  AgentActivity,
+  BackgroundWorkItem,
+  PendingInputType,
+  SessionRetryStatus,
+} from "@yep-anywhere/shared";
+import type { FeishuMcpConfig } from "../channels/feishu/user-auth/mcp-gateway.js";
+import { getLogger } from "../logging/logger.js";
+import { getAllProviders, getProvider } from "../sdk/providers/index.js";
+import { isProviderEnabled } from "../sdk/providers/policy.js";
+import type { AgentProvider } from "../sdk/providers/types.js";
+import type { ClaudeSDK, PermissionMode, UserMessage } from "../sdk/types.js";
+import { pendingInputTypeFromRequest } from "../sessions/session-runtime.js";
 import type {
   EventBus,
   ProcessStateEvent,
@@ -31,7 +36,11 @@ import type {
   SessionUpdatedEvent,
   WorkerActivityEvent,
 } from "../watcher/EventBus.js";
-import { Process, type ProcessConstructorOptions } from "./Process.js";
+import {
+  Process,
+  type ProcessConstructorOptions,
+  type ProcessQueueMessageResult,
+} from "./Process.js";
 import {
   type QueuedRequest,
   type QueuedRequestInfo,
@@ -41,6 +50,8 @@ import {
 } from "./WorkerQueue.js";
 import {
   DEFAULT_IDLE_PREEMPT_THRESHOLD_MS,
+  DEFAULT_RESIDENT_IDLE_TTL_MS,
+  type ProcessEvent,
   type ProcessInfo,
   type ProcessOptions,
   type SessionOwnership,
@@ -56,16 +67,58 @@ const TERMINATED_RETENTION_MS = 10 * 60 * 1000;
 
 /** How often to check for stale processes (60 seconds) */
 const STALE_CHECK_INTERVAL_MS = 60 * 1000;
+/** Cursor authenticates and starts ACP before it can return a native session ID. */
+const CURSOR_SESSION_ID_TIMEOUT_MS = 30_000;
 
 /** Default in-turn stale threshold for providers with frequent heartbeat/tool events. */
 const DEFAULT_STALE_IN_TURN_THRESHOLD_MS = 5 * 60 * 1000;
 /** Codex sessions can be silent for long periods during backend retries/reconnects. */
 const CODEX_STALE_IN_TURN_THRESHOLD_MS = 60 * 60 * 1000;
 
-function getStaleInTurnThresholdMs(provider: ProviderName): number {
+export function getStaleInTurnThresholdMs(provider: ProviderName): number {
   return provider === "codex" || provider === "codex-oss"
     ? CODEX_STALE_IN_TURN_THRESHOLD_MS
     : DEFAULT_STALE_IN_TURN_THRESHOLD_MS;
+}
+
+/**
+ * Which launch-time reasoning settings differ between a running process and a
+ * request. Only providers that consume them at launch can need a restart: the
+ * client may echo its global Claude thinking/effort setting or a session's
+ * resolved reasoning effort, which must not restart providers that ignore
+ * thinking toggles (e.g. `agy`, `mcode`, `cursor`) or already resolved the
+ * same effort on init.
+ */
+function diffReasoningLaunchSettings(
+  process: Process,
+  modelSettings: ModelSettings | undefined,
+): {
+  thinkingChanged: boolean;
+  effortChanged: boolean;
+  reasoningEffortChanged: boolean;
+} {
+  const provider = getProvider(process.provider);
+  if (provider?.usesReasoningLaunchSettings === false) {
+    return {
+      thinkingChanged: false,
+      effortChanged: false,
+      reasoningEffortChanged: false,
+    };
+  }
+  const usesThinkingToggle = provider?.supportsThinkingToggle !== false;
+  const requestedReasoningEffort = modelSettings?.reasoningEffort;
+  const reasoningEffortChanged =
+    requestedReasoningEffort === undefined
+      ? usesThinkingToggle && process.requestedReasoningEffort !== undefined
+      : process.currentReasoningEffort !== requestedReasoningEffort;
+  return {
+    thinkingChanged:
+      usesThinkingToggle &&
+      process.thinking?.type !== (modelSettings?.thinking?.type ?? undefined),
+    effortChanged:
+      usesThinkingToggle && process.effort !== modelSettings?.effort,
+    reasoningEffortChanged,
+  };
 }
 
 /**
@@ -74,30 +127,49 @@ function getStaleInTurnThresholdMs(provider: ProviderName): number {
 export interface ModelSettings {
   /** Model to use (e.g., "sonnet", "opus", "haiku"). undefined = use CLI default */
   model?: string;
+  /**
+   * The composer picked a new `model` for this turn. Only then does queueing
+   * switch a running process's model; other callers keep the running model.
+   */
+  applyModelChange?: boolean;
+  /** The composer picked a `reasoningEffort` for this turn (prevents steering). */
+  applyReasoningEffortChange?: boolean;
   /** Thinking configuration. undefined = thinking disabled */
   thinking?: ThinkingConfig;
   /** Effort level for response quality. undefined = SDK default */
   effort?: EffortLevel;
+  /** Exact provider reasoning effort. Currently consumed by Codex. */
+  reasoningEffort?: string;
+  /** Initial Codex service tier; omitted preserves the provider default. */
+  serviceTier?: CodexServiceTier;
   /** Codex MCP profile. Only consumed by the Codex provider. */
   codexMcpMode?: CodexMcpMode;
-  /** Provider to use for this session. undefined = use default (Claude) */
+  /** Codex model source (Codex `model_provider`). Only consumed by Codex. */
+  codexModelProvider?: string;
+  /** Codex account id (isolated `CODEX_HOME`). Only consumed by Codex. */
+  codexAccountId?: string;
+  /** Gateway API key id this session runs on. Currently consumed by Pi. */
+  llmGatewayKeyId?: string;
+  /** Stable non-secret channel account key for Codex event-spine rollout. */
+  codexEventAccountId?: string;
+  /** Trusted, channel-issued MCP configuration; never accepted from a request body. */
+  feishuMcpConfig?: FeishuMcpConfig;
+  /** Managed LLM gateway configuration. */
+  llmGatewayConfig?: LlmGatewaySessionConfig;
+  /** Provider to use for this session. undefined = use the runtime default. */
   providerName?: ProviderName;
-  /** SSH host for remote execution (undefined = local) */
+  /** Configured SSH host for Claude remote execution. */
   executor?: string;
-  /** Environment variables to set on remote (for testing: CLAUDE_SESSIONS_DIR) */
-  remoteEnv?: Record<string, string>;
-  /** Global instructions to append to system prompt (from server settings) */
-  globalInstructions?: string;
   /** Permission rules for tool filtering (deny/allow patterns) */
   permissions?: PermissionRules;
   /**
-   * Rewind/edit: resume only up to (and including) this message UUID, branching
-   * the conversation in place. Maps to the SDK `resumeSessionAt` query option.
+   * Provider-native edit boundary. Claude resumes through an ancestor UUID;
+   * Pi and Antigravity fork before the native user message ID supplied here.
    */
   resumeSessionAt?: string;
   /**
-   * Provider-native same-thread rollback count. Currently Codex-only, mapping
-   * to app-server `thread/rollback` before the edited turn starts.
+   * Legacy wire name for the number of trailing Codex source turns excluded
+   * by a source-preserving edit fork.
    */
   rollbackNumTurns?: number;
 }
@@ -122,10 +194,22 @@ export interface QueueFullResponse {
   maxQueueSize: number;
 }
 
+/** Immediate callers cannot take ownership of work that would enter the queue. */
+export interface ImmediateStartUnavailableResponse {
+  error: "immediate_start_unavailable";
+}
+
 /** Optional callback to persist executor when session ID is received */
 export type OnSessionExecutorCallback = (
   sessionId: string,
   executor: string | undefined,
+) => Promise<void>;
+
+/** Optional callback to migrate state when a temporary provider ID is replaced. */
+export type OnSessionIdChangedCallback = (
+  oldSessionId: string,
+  newSessionId: string,
+  projectId: UrlProjectId,
 ) => Promise<void>;
 
 /** Optional callback to fetch authoritative session summary for reconciliation */
@@ -136,14 +220,49 @@ export type OnSessionSummaryCallback = (
 
 /** Delays for initial title/messageCount reconciliation after session creation */
 const INITIAL_RECONCILE_DELAYS_MS = [1000, 3000] as const;
+/**
+ * Native edit-fork providers may emit the fork ID only after initialization.
+ */
+const DEFAULT_NATIVE_FORK_SESSION_ID_TIMEOUT_MS = 60_000;
+/** Includes MCP discovery and app-server thread initialization. */
+const CODEX_SESSION_ID_TIMEOUT_MS = 30_000;
+/**
+ * Pi reports its durable ID from `get_state` only after it has loaded the
+ * native extensions, which regularly takes more than five seconds. A new Pi
+ * session must not fall back to the temporary ID: that ID would reach the
+ * session list and the opened page as a second session.
+ */
+const PI_SESSION_ID_TIMEOUT_MS = 30_000;
+const DEFAULT_SESSION_ID_TIMEOUT_MS = 5000;
+
+/**
+ * How long a new provider process may take to report its durable session ID,
+ * and whether a missing ID fails the start instead of keeping the temporary ID.
+ */
+function newSessionIdWait(providerName: string): {
+  timeoutMs: number;
+  strict: boolean;
+} {
+  switch (providerName) {
+    case "codex":
+      return { timeoutMs: CODEX_SESSION_ID_TIMEOUT_MS, strict: true };
+    case "cursor":
+    case "mcode":
+    case "agy":
+    case "dsh":
+      return { timeoutMs: CURSOR_SESSION_ID_TIMEOUT_MS, strict: true };
+    case "pi":
+      return { timeoutMs: PI_SESSION_ID_TIMEOUT_MS, strict: true };
+    default:
+      return { timeoutMs: DEFAULT_SESSION_ID_TIMEOUT_MS, strict: false };
+  }
+}
 
 export interface SupervisorOptions {
   /** Agent provider interface (preferred for new code) */
   provider?: AgentProvider;
   /** Legacy SDK interface for mock SDK */
   sdk?: ClaudeSDK;
-  /** Real SDK interface with full features */
-  realSdk?: RealClaudeSDKInterface;
   idleTimeoutMs?: number;
   /** Default permission mode for new sessions */
   defaultPermissionMode?: PermissionMode;
@@ -153,36 +272,59 @@ export interface SupervisorOptions {
   maxWorkers?: number;
   /** Idle threshold in milliseconds for preemption. Workers idle longer than this can be preempted. */
   idlePreemptThresholdMs?: number;
+  /**
+   * Release live provider processes that have been idle this long.
+   * 0 = keep idle resident processes forever. Default 60 minutes.
+   */
+  residentIdleTtlMs?: number;
   /** Maximum queue size. 0 = unlimited (default) */
   maxQueueSize?: number;
   /** Callback to persist executor when session ID is received (for remote execution resume) */
   onSessionExecutor?: OnSessionExecutorCallback;
+  /** Callback to migrate metadata from a temporary ID to the durable ID. */
+  onSessionIdChanged?: OnSessionIdChangedCallback;
   /** Callback to fetch session summary for initial metadata reconciliation */
   onSessionSummary?: OnSessionSummaryCallback;
+  /** Strict native edit-fork initialization budget. */
+  nativeForkSessionIdTimeoutMs?: number;
+  /** Runtime provider allowlist. Empty/undefined enables all supported providers. */
+  enabledProviders?: readonly string[];
 }
 
 export class Supervisor {
   private processes: Map<string, Process> = new Map();
+  private readonly feishuMcpConfigs = new Map<
+    string,
+    NonNullable<ModelSettings["feishuMcpConfig"]>
+  >();
   private sessionToProcess: Map<string, string> = new Map(); // sessionId -> processId
   private everOwnedSessions: Set<string> = new Set(); // Sessions we've ever owned (for orphan detection)
   private terminatedProcesses: ProcessInfo[] = []; // Recently terminated processes
   private provider: AgentProvider | null;
   private sdk: ClaudeSDK | null;
-  private realSdk: RealClaudeSDKInterface | null;
   private idleTimeoutMs?: number;
   private defaultPermissionMode: PermissionMode;
   private eventBus?: EventBus;
   private maxWorkers: number;
   private idlePreemptThresholdMs: number;
+  private residentIdleTtlMs: number;
   private workerQueue: WorkerQueue;
   private onSessionExecutor?: OnSessionExecutorCallback;
+  private onSessionIdChanged?: OnSessionIdChangedCallback;
   private onSessionSummary?: OnSessionSummaryCallback;
+  private nativeForkSessionIdTimeoutMs: number;
+  private readonly enabledProviders?: readonly string[];
   private staleCheckTimer: ReturnType<typeof setInterval>;
+  private isShuttingDown = false;
+  private queueProcessingPromise: Promise<void> | null = null;
+  /** Provider starts which passed admission but are not registered yet. */
+  private pendingWorkerStarts = 0;
+  /** Prevent concurrent admission attempts from preempting one process twice. */
+  private readonly preemptingProcessIds = new Set<string>();
 
   constructor(options: SupervisorOptions) {
     this.provider = options.provider ?? null;
     this.sdk = options.sdk ?? null;
-    this.realSdk = options.realSdk ?? null;
     this.idleTimeoutMs = options.idleTimeoutMs;
     this.defaultPermissionMode =
       options.defaultPermissionMode ?? DEFAULT_PERMISSION_MODE;
@@ -190,21 +332,92 @@ export class Supervisor {
     this.maxWorkers = options.maxWorkers ?? 0; // 0 = unlimited
     this.idlePreemptThresholdMs =
       options.idlePreemptThresholdMs ?? DEFAULT_IDLE_PREEMPT_THRESHOLD_MS;
+    this.residentIdleTtlMs = Math.max(
+      0,
+      options.residentIdleTtlMs ?? DEFAULT_RESIDENT_IDLE_TTL_MS,
+    );
     this.workerQueue = new WorkerQueue({
       eventBus: options.eventBus,
       maxQueueSize: options.maxQueueSize,
     });
     this.onSessionExecutor = options.onSessionExecutor;
+    this.onSessionIdChanged = options.onSessionIdChanged;
     this.onSessionSummary = options.onSessionSummary;
-    this.staleCheckTimer = setInterval(
-      () => this.terminateStaleProcesses(),
-      STALE_CHECK_INTERVAL_MS,
+    this.nativeForkSessionIdTimeoutMs = Math.max(
+      1,
+      Math.floor(
+        options.nativeForkSessionIdTimeoutMs ??
+          DEFAULT_NATIVE_FORK_SESSION_ID_TIMEOUT_MS,
+      ),
     );
+    this.enabledProviders = options.enabledProviders;
+    this.staleCheckTimer = setInterval(() => {
+      this.terminateStaleProcesses();
+      void this.reclaimExpiredIdleProcesses();
+    }, STALE_CHECK_INTERVAL_MS);
     this.staleCheckTimer.unref(); // Don't keep process alive for cleanup
 
-    if (!this.provider && !this.sdk && !this.realSdk) {
-      throw new Error("Either provider, sdk, or realSdk must be provided");
+    if (!this.provider && !this.sdk) {
+      throw new Error("Either provider or sdk must be provided");
     }
+  }
+
+  getAvailableProviderNames(): ProviderName[] {
+    return getAllProviders()
+      .filter((provider) =>
+        isProviderEnabled(provider.name, this.enabledProviders),
+      )
+      .map((provider) => provider.name);
+  }
+
+  private resolveProvider(modelSettings?: ModelSettings): AgentProvider | null {
+    if (modelSettings?.providerName) {
+      if (
+        !isProviderEnabled(modelSettings.providerName, this.enabledProviders)
+      ) {
+        throw new Error(
+          `Provider "${modelSettings.providerName}" is not enabled in this server.`,
+        );
+      }
+      // Explicit SDK injection is the legacy unit-test seam. Production does
+      // not provide it and therefore always resolves Claude to the SSH-only
+      // provider below.
+      if (
+        this.sdk &&
+        (modelSettings.providerName === "claude" ||
+          modelSettings.providerName === "claude-ollama")
+      ) {
+        return null;
+      }
+      const provider = getProvider(modelSettings.providerName);
+      if (!provider) {
+        throw new Error(
+          `Provider \"${modelSettings.providerName}\" is not available in this server.`,
+        );
+      }
+      if (modelSettings.executor && provider.name !== "claude") {
+        throw new Error(
+          "SSH executors are supported only by the Claude provider.",
+        );
+      }
+      return provider;
+    }
+
+    if (modelSettings?.executor && this.provider?.name !== "claude") {
+      throw new Error(
+        "SSH executors are supported only by the Claude provider.",
+      );
+    }
+
+    if (
+      this.provider &&
+      !isProviderEnabled(this.provider.name, this.enabledProviders)
+    ) {
+      throw new Error(
+        `Provider "${this.provider.name}" is not enabled in this server.`,
+      );
+    }
+    return this.provider;
   }
 
   async startSession(
@@ -212,78 +425,60 @@ export class Supervisor {
     message: UserMessage,
     permissionMode?: PermissionMode,
     modelSettings?: ModelSettings,
-  ): Promise<Process | QueuedResponse | QueueFullResponse> {
+    admission?: { requireImmediate?: boolean },
+  ): Promise<
+    | Process
+    | QueuedResponse
+    | QueueFullResponse
+    | ImmediateStartUnavailableResponse
+  > {
+    this.assertAcceptingWork();
     const projectId = encodeProjectId(projectPath);
 
-    // Check if at capacity
-    if (this.isAtCapacity()) {
-      // Try to preempt an idle worker
-      const preemptable = this.findPreemptableWorker();
-      if (preemptable) {
-        await this.preemptWorker(preemptable);
-        // Fall through to start session normally
-      } else {
-        // Queue the request
-        const result = this.workerQueue.enqueue({
-          type: "new-session",
+    const releaseWorkerStart = await this.tryReserveWorkerStart();
+    if (!releaseWorkerStart) {
+      if (admission?.requireImmediate) {
+        return { error: "immediate_start_unavailable" };
+      }
+      const result = this.workerQueue.enqueue({
+        type: "new-session",
+        projectPath,
+        projectId,
+        message,
+        permissionMode,
+        modelSettings,
+      });
+      if (isQueueFullError(result)) return result;
+      return {
+        queued: true,
+        queueId: result.queueId,
+        position: result.position,
+      };
+    }
+
+    try {
+      const provider = this.resolveProvider(modelSettings);
+      if (provider) {
+        return await this.startProviderSession(
           projectPath,
           projectId,
           message,
+          undefined,
           permissionMode,
           modelSettings,
-        });
-        if (isQueueFullError(result)) {
-          return result;
-        }
-        return {
-          queued: true,
-          queueId: result.queueId,
-          position: result.position,
-        };
+          provider,
+        );
       }
-    }
-
-    // Resolve provider: use specified provider name, or fall back to default provider
-    // If executor is specified, we MUST use a provider (Claude) to enable remote execution
-    const provider = modelSettings?.providerName
-      ? getProvider(modelSettings.providerName)
-      : modelSettings?.executor
-        ? getProvider("claude") // Force Claude provider when executor is specified
-        : this.provider;
-
-    // Use provider if available (preferred)
-    if (provider) {
-      return this.startProviderSession(
+      return await this.startLegacySession(
         projectPath,
         projectId,
         message,
         undefined,
         permissionMode,
-        modelSettings,
-        provider,
       );
+    } finally {
+      releaseWorkerStart();
     }
-
-    // Use real SDK if available
-    if (this.realSdk) {
-      return this.startRealSession(
-        projectPath,
-        projectId,
-        message,
-        undefined,
-        permissionMode,
-        modelSettings,
-      );
-    }
-
-    // Fall back to legacy mock SDK
-    return this.startLegacySession(
-      projectPath,
-      projectId,
-      message,
-      undefined,
-      permissionMode,
-    );
   }
 
   /**
@@ -295,271 +490,60 @@ export class Supervisor {
     projectPath: string,
     permissionMode?: PermissionMode,
     modelSettings?: ModelSettings,
-  ): Promise<Process | QueuedResponse | QueueFullResponse> {
+    admission?: { requireImmediate?: boolean },
+  ): Promise<
+    | Process
+    | QueuedResponse
+    | QueueFullResponse
+    | ImmediateStartUnavailableResponse
+  > {
+    this.assertAcceptingWork();
     const projectId = encodeProjectId(projectPath);
 
-    // Check if at capacity
-    if (this.isAtCapacity()) {
-      // Try to preempt an idle worker
-      const preemptable = this.findPreemptableWorker();
-      if (preemptable) {
-        await this.preemptWorker(preemptable);
-        // Fall through to create session normally
-      } else {
-        // Queue the request - use empty message placeholder
-        const result = this.workerQueue.enqueue({
-          type: "new-session",
+    const releaseWorkerStart = await this.tryReserveWorkerStart();
+    if (!releaseWorkerStart) {
+      if (admission?.requireImmediate) {
+        return { error: "immediate_start_unavailable" };
+      }
+      const result = this.workerQueue.enqueue({
+        type: "new-session",
+        projectPath,
+        projectId,
+        message: { text: "" },
+        permissionMode,
+        modelSettings,
+      });
+      if (isQueueFullError(result)) return result;
+      return {
+        queued: true,
+        queueId: result.queueId,
+        position: result.position,
+      };
+    }
+
+    try {
+      const provider = this.resolveProvider(modelSettings);
+      if (provider) {
+        return await this.createProviderSession(
           projectPath,
           projectId,
-          message: { text: "" }, // Placeholder, will be replaced when first message sent
           permissionMode,
           modelSettings,
-        });
-        if (isQueueFullError(result)) {
-          return result;
-        }
-        return {
-          queued: true,
-          queueId: result.queueId,
-          position: result.position,
-        };
+          provider,
+        );
       }
-    }
-
-    // Resolve provider: use specified provider name, or fall back to default provider
-    // If executor is specified, we MUST use a provider (Claude) to enable remote execution
-    const provider = modelSettings?.providerName
-      ? getProvider(modelSettings.providerName)
-      : modelSettings?.executor
-        ? getProvider("claude") // Force Claude provider when executor is specified
-        : this.provider;
-
-    // Use provider if available (preferred)
-    if (provider) {
-      return this.createProviderSession(
-        projectPath,
-        projectId,
-        permissionMode,
-        modelSettings,
-        provider,
+      throw new Error(
+        "createSession requires a provider - legacy mock SDK does not support create-only sessions",
       );
+    } finally {
+      releaseWorkerStart();
     }
-
-    // Use real SDK if available
-    if (this.realSdk) {
-      return this.createRealSession(
-        projectPath,
-        projectId,
-        permissionMode,
-        modelSettings,
-      );
-    }
-
-    // Fall back to legacy mock SDK - not supported for create-only
-    throw new Error(
-      "createSession requires provider or real SDK - legacy mock SDK not supported",
-    );
   }
 
   /**
-   * Create a session using the real SDK without an initial message.
-   * The session is created and waits for a message to be queued.
-   */
-  private async createRealSession(
-    projectPath: string,
-    projectId: UrlProjectId,
-    permissionMode?: PermissionMode,
-    modelSettings?: ModelSettings,
-  ): Promise<Process> {
-    if (!this.realSdk) {
-      throw new Error("realSdk is not available");
-    }
-
-    const processHolder: { process: Process | null } = { process: null };
-    const effectiveMode = permissionMode ?? this.defaultPermissionMode;
-
-    // Start session WITHOUT an initial message - agent will wait
-    const result = await this.realSdk.startSession({
-      cwd: projectPath,
-      // No initialMessage - queue will block until one is pushed
-      permissionMode: effectiveMode,
-      model: modelSettings?.model,
-      thinking: modelSettings?.thinking,
-      effort: modelSettings?.effort,
-      globalInstructions: modelSettings?.globalInstructions,
-      onToolApproval: async (toolName, input, opts) => {
-        if (!processHolder.process) {
-          return { behavior: "deny", message: "Process not ready" };
-        }
-        return processHolder.process.handleToolApproval(toolName, input, opts);
-      },
-    });
-
-    const {
-      iterator,
-      queue,
-      abort,
-      isProcessAlive,
-      setMaxThinkingTokens,
-      interrupt,
-      supportedModels,
-      supportedCommands,
-      setModel,
-    } = result;
-
-    const tempSessionId = randomUUID();
-    const options: ProcessConstructorOptions = {
-      projectPath,
-      projectId,
-      sessionId: tempSessionId,
-      idleTimeoutMs: this.idleTimeoutMs,
-      queue,
-      abortFn: abort,
-      isProcessAlive,
-      pid: () => {
-        const p = result.pid;
-        return typeof p === "function" ? p() : p;
-      },
-      setMaxThinkingTokensFn: setMaxThinkingTokens,
-      interruptFn: interrupt,
-      supportedModelsFn: supportedModels,
-      supportedCommandsFn: supportedCommands,
-      setModelFn: setModel,
-      permissionMode: effectiveMode,
-      provider: "claude", // Real SDK is always Claude
-      model: modelSettings?.model,
-      thinking: modelSettings?.thinking,
-      effort: modelSettings?.effort,
-      executor: modelSettings?.executor,
-      permissions: modelSettings?.permissions,
-    };
-
-    const process = new Process(iterator, options);
-    processHolder.process = process;
-
-    // Wait for the real session ID from the SDK
-    await process.waitForSessionId();
-
-    // Register as a new session
-    this.registerProcess(process, true);
-
-    return process;
-  }
-
-  /**
-   * Start a session using the real SDK with full features.
-   */
-  private async startRealSession(
-    projectPath: string,
-    projectId: UrlProjectId,
-    message: UserMessage,
-    resumeSessionId?: string,
-    permissionMode?: PermissionMode,
-    modelSettings?: ModelSettings,
-  ): Promise<Process> {
-    // Create a placeholder process first (needed for tool approval callback)
-    const tempSessionId = resumeSessionId ?? randomUUID();
-
-    // realSdk is guaranteed to exist here (checked in startSession)
-    if (!this.realSdk) {
-      throw new Error("realSdk is not available");
-    }
-
-    // We need to reference process in the callback before it's assigned
-    // Using a holder object allows us to set the reference later
-    const processHolder: { process: Process | null } = { process: null };
-
-    // Use provided mode or fall back to default
-    const effectiveMode = permissionMode ?? this.defaultPermissionMode;
-
-    // Generate UUID for the initial message so SDK and SSE use the same ID.
-    // This ensures the client can match the SSE replay to its temp message,
-    // and prevents duplicates when JSONL is later fetched.
-    const messageUuid = randomUUID();
-    const messageWithUuid: UserMessage = { ...message, uuid: messageUuid };
-
-    const result = await this.realSdk.startSession({
-      cwd: projectPath,
-      initialMessage: messageWithUuid,
-      resumeSessionId,
-      permissionMode: effectiveMode,
-      model: modelSettings?.model,
-      thinking: modelSettings?.thinking,
-      effort: modelSettings?.effort,
-      executor: modelSettings?.executor,
-      remoteEnv: modelSettings?.remoteEnv,
-      globalInstructions: modelSettings?.globalInstructions,
-      resumeSessionAt: modelSettings?.resumeSessionAt,
-      onToolApproval: async (toolName, input, opts) => {
-        // Delegate to the process's handleToolApproval
-        if (!processHolder.process) {
-          return { behavior: "deny", message: "Process not ready" };
-        }
-        return processHolder.process.handleToolApproval(toolName, input, opts);
-      },
-    });
-
-    const {
-      iterator,
-      queue,
-      abort,
-      isProcessAlive,
-      setMaxThinkingTokens,
-      interrupt,
-      supportedModels,
-      supportedCommands,
-      setModel,
-    } = result;
-
-    const options: ProcessConstructorOptions = {
-      projectPath,
-      projectId,
-      sessionId: tempSessionId,
-      idleTimeoutMs: this.idleTimeoutMs,
-      queue,
-      abortFn: abort,
-      isProcessAlive,
-      pid: () => {
-        const p = result.pid;
-        return typeof p === "function" ? p() : p;
-      },
-      setMaxThinkingTokensFn: setMaxThinkingTokens,
-      interruptFn: interrupt,
-      supportedModelsFn: supportedModels,
-      supportedCommandsFn: supportedCommands,
-      setModelFn: setModel,
-      permissionMode: effectiveMode,
-      provider: "claude", // Real SDK is always Claude
-      model: modelSettings?.model,
-      thinking: modelSettings?.thinking,
-      effort: modelSettings?.effort,
-      executor: modelSettings?.executor,
-      permissions: modelSettings?.permissions,
-    };
-
-    const process = new Process(iterator, options);
-    processHolder.process = process;
-
-    // Add the initial user message to history with the same UUID we passed to SDK.
-    // This ensures SSE replay includes the user message so the client can replace
-    // its temp message. The SDK also writes to JSONL with this UUID, so both SSE
-    // and JSONL will have matching IDs (no duplicates).
-    process.addInitialUserMessage(message.text, messageUuid, message.tempId);
-
-    // Wait for the real session ID from the SDK before registering
-    // This ensures the client gets the correct ID to use for persistence
-    if (!resumeSessionId) {
-      await process.waitForSessionId();
-    }
-
-    this.registerProcess(process, !resumeSessionId);
-
-    return process;
-  }
-
-  /**
-   * Create a session using the provider interface without an initial message.
-   * The session is created and waits for a message to be queued.
+   * Start or resume a provider session without an initial message. New
+   * sessions wait for a queued message; resumed sessions can accept a native
+   * control without manufacturing a user turn.
    */
   private async createProviderSession(
     projectPath: string,
@@ -567,6 +551,7 @@ export class Supervisor {
     permissionMode?: PermissionMode,
     modelSettings?: ModelSettings,
     provider?: AgentProvider,
+    resumeSessionId?: string,
   ): Promise<Process> {
     const activeProvider = provider ?? this.provider;
     if (!activeProvider) {
@@ -575,44 +560,109 @@ export class Supervisor {
 
     const processHolder: { process: Process | null } = { process: null };
     const effectiveMode = permissionMode ?? this.defaultPermissionMode;
+    const tempSessionId = resumeSessionId ?? randomUUID();
+    const startupId =
+      activeProvider.name === "claude" ? randomUUID() : undefined;
+    const startupStartedAtMs = Date.now();
+
+    if (startupId) {
+      getLogger().info(
+        {
+          event: resumeSessionId
+            ? "provider_session_resume_without_message_requested"
+            : "provider_session_create_requested",
+          startupId,
+          tempSessionId,
+          providerName: activeProvider.name,
+          projectId,
+          projectPath,
+          executor: modelSettings?.executor,
+        },
+        resumeSessionId
+          ? "Provider session resume without an initial message requested"
+          : "Provider session creation requested",
+      );
+    }
 
     // Start session WITHOUT an initial message - agent will wait
     const result = await activeProvider.startSession({
+      startupId,
       cwd: projectPath,
       // No initialMessage - queue will block until one is pushed
+      resumeSessionId,
       permissionMode: effectiveMode,
       model: modelSettings?.model,
       thinking: modelSettings?.thinking,
       effort: modelSettings?.effort,
+      reasoningEffort: modelSettings?.reasoningEffort,
+      serviceTier: modelSettings?.serviceTier,
       codexMcpMode: modelSettings?.codexMcpMode,
+      codexModelProvider: modelSettings?.codexModelProvider,
+      codexAccountId: modelSettings?.codexAccountId,
+      llmGatewayKeyId: modelSettings?.llmGatewayKeyId,
+      codexEventAccountId: modelSettings?.codexEventAccountId,
+      feishuMcpConfig: modelSettings?.feishuMcpConfig,
+      codexEventProjectId: projectId,
+      llmGatewayConfig: modelSettings?.llmGatewayConfig,
       executor: modelSettings?.executor,
-      remoteEnv: modelSettings?.remoteEnv,
-      globalInstructions: modelSettings?.globalInstructions,
       onToolApproval: async (toolName, input, opts) => {
         if (!processHolder.process) {
           return { behavior: "deny", message: "Process not ready" };
         }
         return processHolder.process.handleToolApproval(toolName, input, opts);
       },
+      onRetryStatus: (retryStatus) => {
+        processHolder.process?.setRetryStatus(retryStatus);
+      },
     });
+    if (startupId) {
+      getLogger().info(
+        {
+          event: resumeSessionId
+            ? "provider_session_resume_without_message_handle_created"
+            : "provider_session_handle_created",
+          startupId,
+          tempSessionId,
+          providerName: activeProvider.name,
+          projectId,
+          executor: modelSettings?.executor,
+          requestElapsedMs: Date.now() - startupStartedAtMs,
+        },
+        resumeSessionId
+          ? "Provider returned a resumed session handle without an initial message"
+          : "Provider returned a session handle",
+      );
+    }
 
     const {
       iterator,
       queue,
       abort,
       isProcessAlive,
+      hasPendingBackgroundWork,
+      getPendingBackgroundWork,
+      onBackgroundWorkChange,
       setMaxThinkingTokens,
       interrupt,
       steer,
+      codexControls,
+      sideConversations,
       supportedModels,
       supportedCommands,
       setModel,
+      setPermissionMode: setProviderPermissionMode,
+      compact,
+      setReasoningEffort,
+      getGoal,
+      goalAction,
       getContextUsage,
       initializationResult,
     } = result;
 
-    const tempSessionId = randomUUID();
     const options: ProcessConstructorOptions = {
+      startupId,
+      startupStartedAtMs,
+      unmaterializedSession: !resumeSessionId,
       projectPath,
       projectId,
       sessionId: tempSessionId,
@@ -620,6 +670,9 @@ export class Supervisor {
       queue,
       abortFn: abort,
       isProcessAlive,
+      hasPendingBackgroundWork,
+      getPendingBackgroundWork,
+      onBackgroundWorkChange,
       pid: () => {
         const p = result.pid;
         return typeof p === "function" ? p() : p;
@@ -627,28 +680,51 @@ export class Supervisor {
       setMaxThinkingTokensFn: setMaxThinkingTokens,
       interruptFn: interrupt,
       steerFn: steer,
+      defersInputDuringTurn: activeProvider.defersInputDuringTurn === true,
+      codexControls,
+      sideConversations,
       supportedModelsFn: supportedModels,
       supportedCommandsFn: supportedCommands,
       setModelFn: setModel,
+      setPermissionModeFn: setProviderPermissionMode,
+      compactFn: compact,
+      setReasoningEffortFn: setReasoningEffort,
+      getGoalFn: getGoal,
+      goalActionFn: goalAction,
       getContextUsageFn: getContextUsage,
       initializationResultFn: initializationResult,
+      onDeferredDispatch: (deferredMsg, deferredModelSettings) =>
+        this.dispatchDeferredMessage(
+          processHolder,
+          deferredMsg,
+          deferredModelSettings,
+        ),
       permissionMode: effectiveMode,
       provider: activeProvider.name,
       model: modelSettings?.model,
       thinking: modelSettings?.thinking,
       effort: modelSettings?.effort,
+      reasoningEffort: modelSettings?.reasoningEffort,
       executor: modelSettings?.executor,
       permissions: modelSettings?.permissions,
     };
 
     const process = new Process(iterator, options);
     processHolder.process = process;
+    if (modelSettings?.feishuMcpConfig)
+      this.feishuMcpConfigs.set(process.id, modelSettings.feishuMcpConfig);
 
     // Wait for the real session ID from the provider
-    await process.waitForSessionId();
+    try {
+      const wait = newSessionIdWait(activeProvider.name);
+      await process.waitForSessionId(wait.timeoutMs, { strict: wait.strict });
+    } catch (error) {
+      await process.abort();
+      throw error;
+    }
+    process.markReadyWithoutTurn();
 
-    // Register as a new session
-    this.registerProcess(process, true);
+    this.registerProcess(process, !resumeSessionId);
 
     return process;
   }
@@ -664,6 +740,7 @@ export class Supervisor {
     permissionMode?: PermissionMode,
     modelSettings?: ModelSettings,
     provider?: AgentProvider,
+    provenance?: { allowMissingRolloutReplacement?: boolean },
   ): Promise<Process> {
     const activeProvider = provider ?? this.provider;
     if (!activeProvider) {
@@ -671,6 +748,9 @@ export class Supervisor {
     }
 
     const tempSessionId = resumeSessionId ?? randomUUID();
+    const startupId =
+      activeProvider.name === "claude" ? randomUUID() : undefined;
+    const startupStartedAtMs = Date.now();
 
     // We need to reference process in the callback before it's assigned
     const processHolder: { process: Process | null } = { process: null };
@@ -686,13 +766,19 @@ export class Supervisor {
     getLogger().info(
       {
         event: "provider_session_start_requested",
+        startupId,
+        tempSessionId,
         providerName: activeProvider.name,
         projectId,
         projectPath,
         resumeSessionId: resumeSessionId ?? null,
         permissionMode: effectiveMode,
         model: modelSettings?.model ?? null,
+        serviceTier: modelSettings?.serviceTier ?? null,
         codexMcpMode: modelSettings?.codexMcpMode ?? null,
+        codexModelProvider: modelSettings?.codexModelProvider ?? null,
+        codexAccountId: modelSettings?.codexAccountId ?? null,
+        llmGatewayKeyId: modelSettings?.llmGatewayKeyId ?? null,
         resumeSessionAt: rewind.resumeSessionAt,
         rollbackNumTurns: rewind.rollbackNumTurns,
       },
@@ -700,17 +786,27 @@ export class Supervisor {
     );
 
     const result = await activeProvider.startSession({
+      startupId,
       cwd: projectPath,
       initialMessage: messageWithUuid,
       resumeSessionId,
+      allowMissingRolloutReplacement:
+        provenance?.allowMissingRolloutReplacement,
       permissionMode: effectiveMode,
       model: modelSettings?.model,
       thinking: modelSettings?.thinking,
       effort: modelSettings?.effort,
+      reasoningEffort: modelSettings?.reasoningEffort,
+      serviceTier: modelSettings?.serviceTier,
       codexMcpMode: modelSettings?.codexMcpMode,
+      codexModelProvider: modelSettings?.codexModelProvider,
+      codexAccountId: modelSettings?.codexAccountId,
+      llmGatewayKeyId: modelSettings?.llmGatewayKeyId,
+      codexEventAccountId: modelSettings?.codexEventAccountId,
+      feishuMcpConfig: modelSettings?.feishuMcpConfig,
+      codexEventProjectId: projectId,
+      llmGatewayConfig: modelSettings?.llmGatewayConfig,
       executor: modelSettings?.executor,
-      remoteEnv: modelSettings?.remoteEnv,
-      globalInstructions: modelSettings?.globalInstructions,
       resumeSessionAt: modelSettings?.resumeSessionAt,
       rollbackNumTurns: modelSettings?.rollbackNumTurns,
       onToolApproval: async (toolName, input, opts) => {
@@ -719,24 +815,53 @@ export class Supervisor {
         }
         return processHolder.process.handleToolApproval(toolName, input, opts);
       },
+      onRetryStatus: (retryStatus) => {
+        processHolder.process?.setRetryStatus(retryStatus);
+      },
     });
+    if (startupId) {
+      getLogger().info(
+        {
+          event: "provider_session_handle_created",
+          startupId,
+          tempSessionId,
+          providerName: activeProvider.name,
+          projectId,
+          executor: modelSettings?.executor,
+          requestElapsedMs: Date.now() - startupStartedAtMs,
+        },
+        "Provider returned a session handle",
+      );
+    }
 
     const {
       iterator,
       queue,
       abort,
       isProcessAlive,
+      hasPendingBackgroundWork,
+      getPendingBackgroundWork,
+      onBackgroundWorkChange,
       setMaxThinkingTokens,
       interrupt,
       steer,
+      codexControls,
+      sideConversations,
       supportedModels,
       supportedCommands,
       setModel,
+      setPermissionMode: setProviderPermissionMode,
+      compact,
+      setReasoningEffort,
+      getGoal,
+      goalAction,
       getContextUsage,
       initializationResult,
     } = result;
 
     const options: ProcessConstructorOptions = {
+      startupId,
+      startupStartedAtMs,
       projectPath,
       projectId,
       sessionId: tempSessionId,
@@ -744,6 +869,9 @@ export class Supervisor {
       queue,
       abortFn: abort,
       isProcessAlive,
+      hasPendingBackgroundWork,
+      getPendingBackgroundWork,
+      onBackgroundWorkChange,
       pid: () => {
         const p = result.pid;
         return typeof p === "function" ? p() : p;
@@ -751,35 +879,92 @@ export class Supervisor {
       setMaxThinkingTokensFn: setMaxThinkingTokens,
       interruptFn: interrupt,
       steerFn: steer,
+      defersInputDuringTurn: activeProvider.defersInputDuringTurn === true,
+      codexControls,
+      sideConversations,
       supportedModelsFn: supportedModels,
       supportedCommandsFn: supportedCommands,
       setModelFn: setModel,
+      setPermissionModeFn: setProviderPermissionMode,
+      compactFn: compact,
+      setReasoningEffortFn: setReasoningEffort,
+      getGoalFn: getGoal,
+      goalActionFn: goalAction,
       getContextUsageFn: getContextUsage,
       initializationResultFn: initializationResult,
+      onDeferredDispatch: (deferredMsg, deferredModelSettings) =>
+        this.dispatchDeferredMessage(
+          processHolder,
+          deferredMsg,
+          deferredModelSettings,
+        ),
       permissionMode: effectiveMode,
       provider: activeProvider.name,
       model: modelSettings?.model,
       thinking: modelSettings?.thinking,
       effort: modelSettings?.effort,
+      reasoningEffort: modelSettings?.reasoningEffort,
       executor: modelSettings?.executor,
       permissions: modelSettings?.permissions,
     };
 
     const process = new Process(iterator, options);
     processHolder.process = process;
+    if (modelSettings?.feishuMcpConfig)
+      this.feishuMcpConfigs.set(process.id, modelSettings.feishuMcpConfig);
 
     // Add the initial user message to history with the same UUID we passed to provider.
-    process.addInitialUserMessage(message.text, messageUuid, message.tempId);
+    process.addInitialUserMessage(message, messageUuid, message.tempId);
 
-    // 返回迭代器不代表子进程已启动；只有 init 握手成功后才能登记所有权。
-    try {
-      await process.waitForInitialization();
-    } catch (error) {
-      await process.abort();
-      throw error;
+    // Pi and Antigravity edit-fork around a native message boundary and
+    // preserve the source session, so the supervisor must re-key the process
+    // onto the fork's native id once the provider reports it.
+    const isCrossSessionEditFork =
+      (activeProvider.name === "pi" ||
+        activeProvider.name === "agy" ||
+        activeProvider.name === "dsh") &&
+      Boolean(resumeSessionId && modelSettings?.resumeSessionAt);
+    const isCodexFork =
+      activeProvider.name === "codex" &&
+      Boolean(resumeSessionId && modelSettings?.rollbackNumTurns);
+    const isForkedResume = isCrossSessionEditFork || isCodexFork;
+    const requiresStrictSessionId =
+      isForkedResume ||
+      activeProvider.name === "codex" ||
+      activeProvider.name === "cursor" ||
+      activeProvider.name === "mcode" ||
+      activeProvider.name === "agy" ||
+      activeProvider.name === "dsh";
+
+    // A known Codex ID does not mean thread/resume succeeded. Wait for init
+    // on ordinary resumes too, so writer-lock failures reach the HTTP caller
+    // before it clears the draft and waits forever for a user-message echo.
+    if (!resumeSessionId || requiresStrictSessionId) {
+      let resolvedSessionId: string;
+      try {
+        const wait = newSessionIdWait(activeProvider.name);
+        resolvedSessionId = await process.waitForSessionId(
+          isForkedResume ? this.nativeForkSessionIdTimeoutMs : wait.timeoutMs,
+          { strict: requiresStrictSessionId || wait.strict },
+        );
+      } catch (error) {
+        await process.abort();
+        throw error;
+      }
+      if (isForkedResume && resolvedSessionId === resumeSessionId) {
+        await process.abort();
+        throw new Error(
+          `${activeProvider.displayName} edit fork did not return a new native session ID`,
+        );
+      }
     }
 
-    this.registerProcess(process, !resumeSessionId);
+    this.registerProcess(
+      process,
+      !resumeSessionId || isForkedResume,
+      isForkedResume ? undefined : resumeSessionId,
+      isForkedResume ? resumeSessionId : undefined,
+    );
 
     return process;
   }
@@ -787,13 +972,13 @@ export class Supervisor {
   /**
    * Start a session using the legacy mock SDK.
    */
-  private startLegacySession(
+  private async startLegacySession(
     projectPath: string,
     projectId: UrlProjectId,
     message: UserMessage,
     resumeSessionId?: string,
     permissionMode?: PermissionMode,
-  ): Process {
+  ): Promise<Process> {
     // sdk is guaranteed to exist here (checked in startSession)
     if (!this.sdk) {
       throw new Error("sdk is not available");
@@ -822,7 +1007,11 @@ export class Supervisor {
     this.registerProcess(process, !resumeSessionId);
 
     // Queue the initial message
-    process.queueMessage(message);
+    const admission = await process.queueMessage(message);
+    if (!admission.success) {
+      this.unregisterProcess(process);
+      throw new Error(admission.error ?? "Failed to admit initial message");
+    }
 
     return process;
   }
@@ -830,12 +1019,23 @@ export class Supervisor {
   async resumeSession(
     sessionId: string,
     projectPath: string,
-    message: UserMessage,
+    message?: UserMessage,
     permissionMode?: PermissionMode,
     modelSettings?: ModelSettings,
-  ): Promise<Process | QueuedResponse | QueueFullResponse> {
+    admission?: {
+      requireImmediate?: boolean;
+      allowMissingRolloutReplacement?: boolean;
+    },
+  ): Promise<
+    | Process
+    | QueuedResponse
+    | QueueFullResponse
+    | ImmediateStartUnavailableResponse
+  > {
+    this.assertAcceptingWork();
     const rewind = getRewindSettings(modelSettings);
 
+    let deferredToRestore: ReturnType<Process["takeDeferredMessages"]> = [];
     // Check if already have a process for this session
     const existingProcessId = this.sessionToProcess.get(sessionId);
     if (existingProcessId) {
@@ -843,6 +1043,16 @@ export class Supervisor {
       if (existingProcess) {
         // Check if process is terminated - if so, start a fresh one
         if (existingProcess.isTerminated) {
+          this.unregisterProcess(existingProcess);
+        } else if (
+          modelSettings?.feishuMcpConfig &&
+          JSON.stringify(modelSettings.feishuMcpConfig) !==
+            JSON.stringify(this.feishuMcpConfigs.get(existingProcess.id))
+        ) {
+          if (existingProcess.state.type !== "idle")
+            return { error: "immediate_start_unavailable" };
+          deferredToRestore = existingProcess.takeDeferredMessages();
+          await existingProcess.abort();
           this.unregisterProcess(existingProcess);
         } else if (rewind.hasRewind) {
           getLogger().info(
@@ -858,76 +1068,40 @@ export class Supervisor {
             },
             "Restarting existing session process to apply rewind",
           );
+          deferredToRestore = existingProcess.takeDeferredMessages();
           await existingProcess.abort();
           this.unregisterProcess(existingProcess);
         } else {
-          // Check if thinking/effort settings changed
-          const thinkingChanged =
-            existingProcess.thinking?.type !==
-            (modelSettings?.thinking?.type ?? undefined);
-          const effortChanged =
-            existingProcess.effort !== modelSettings?.effort;
-
-          if (thinkingChanged || effortChanged) {
-            if (
-              thinkingChanged &&
-              !effortChanged &&
-              existingProcess.supportsThinkingModeChange
-            ) {
-              // Toggle adaptive/disabled dynamically via deprecated API
-              const tokens =
-                modelSettings?.thinking?.type === "disabled" ? 0 : 1;
-              const changed = await existingProcess.setMaxThinkingTokens(
-                tokens === 0 ? undefined : tokens,
-              );
-              if (changed) {
-                existingProcess.updateThinkingConfig(
-                  modelSettings?.thinking,
-                  modelSettings?.effort,
-                );
-              } else {
-                const log = getLogger();
-                log.warn(
-                  {
-                    event: "thinking_mode_change_failed",
-                    sessionId,
-                    processId: existingProcess.id,
-                  },
-                  "Failed to change thinking mode dynamically",
-                );
-              }
-            } else {
-              // Effort changed or no dynamic support: restart process
-              const log = getLogger();
-              log.info(
-                {
-                  event: "thinking_mode_changed_restart",
-                  sessionId,
-                  processId: existingProcess.id,
-                  oldThinking: existingProcess.thinking?.type,
-                  oldEffort: existingProcess.effort,
-                  newThinking: modelSettings?.thinking?.type,
-                  newEffort: modelSettings?.effort,
-                },
-                "Thinking/effort changed, restarting process",
-              );
-              await existingProcess.abort();
-              this.unregisterProcess(existingProcess);
-              // Fall through to start a new session with the updated settings
-            }
-          }
-          // Update permission mode if specified
-          if (permissionMode) {
-            existingProcess.setPermissionMode(permissionMode);
-          }
-          // Queue message to existing process (if we didn't fall through to restart)
-          if (!existingProcess.isTerminated) {
-            const result = existingProcess.queueMessage(message);
-            if (result.success) {
-              return existingProcess;
-            }
-            // Failed to queue - process likely terminated, clean up and start fresh
+          const applied = await this.applyModelSettingsToExistingProcess(
+            existingProcess,
+            sessionId,
+            modelSettings,
+            { allowRestartWhileBusy: true, source: "resume" },
+          );
+          if (applied.outcome === "restart") {
+            deferredToRestore = existingProcess.takeDeferredMessages();
+            await existingProcess.abort();
             this.unregisterProcess(existingProcess);
+          } else {
+            // Update permission mode if specified
+            if (permissionMode) {
+              await existingProcess.syncPermissionMode(permissionMode);
+            }
+            // Queue message to existing process (if we didn't fall through to restart)
+            if (!existingProcess.isTerminated) {
+              if (!message) {
+                return existingProcess;
+              }
+              const result = await existingProcess.queueMessage(
+                message,
+                applied.selectionSwitched ? { allowSteer: false } : undefined,
+              );
+              if (result.success) {
+                return existingProcess;
+              }
+              // Failed to queue - process likely terminated, clean up and start fresh
+              this.unregisterProcess(existingProcess);
+            }
           }
         }
       }
@@ -936,6 +1110,9 @@ export class Supervisor {
     // Check if there's already a queued request for this session
     const existingQueued = this.workerQueue.findBySessionId(sessionId);
     if (existingQueued) {
+      if (admission?.requireImmediate) {
+        return { error: "immediate_start_unavailable" };
+      }
       if (rewind.hasRewind) {
         getLogger().info(
           {
@@ -961,76 +1138,80 @@ export class Supervisor {
 
     const projectId = encodeProjectId(projectPath);
 
-    // Check if at capacity
-    if (this.isAtCapacity()) {
-      // Try to preempt an idle worker
-      const preemptable = this.findPreemptableWorker();
-      if (preemptable) {
-        await this.preemptWorker(preemptable);
-        // Fall through to start session normally
-      } else {
-        // Queue the request
-        const result = this.workerQueue.enqueue({
-          type: "resume-session",
+    const releaseWorkerStart = await this.tryReserveWorkerStart();
+    if (!releaseWorkerStart) {
+      if (admission?.requireImmediate || !message) {
+        return { error: "immediate_start_unavailable" };
+      }
+      const result = this.workerQueue.enqueue({
+        type: "resume-session",
+        projectPath,
+        projectId,
+        sessionId,
+        message,
+        permissionMode,
+        modelSettings,
+        allowMissingRolloutReplacement:
+          admission?.allowMissingRolloutReplacement,
+      });
+      if (isQueueFullError(result)) return result;
+      return {
+        queued: true,
+        queueId: result.queueId,
+        position: result.position,
+      };
+    }
+
+    try {
+      const provider = this.resolveProvider(modelSettings);
+      if (provider) {
+        if (!message) {
+          const created = await this.createProviderSession(
+            projectPath,
+            projectId,
+            permissionMode,
+            modelSettings,
+            provider,
+            sessionId,
+          );
+          if (deferredToRestore.length > 0) {
+            created.restoreDeferredMessages(deferredToRestore);
+          }
+          return created;
+        }
+        const started = await this.startProviderSession(
           projectPath,
           projectId,
-          sessionId,
           message,
+          sessionId,
           permissionMode,
           modelSettings,
-        });
-        if (isQueueFullError(result)) {
-          return result;
+          provider,
+          {
+            allowMissingRolloutReplacement:
+              admission?.allowMissingRolloutReplacement,
+          },
+        );
+        if (deferredToRestore.length > 0) {
+          started.restoreDeferredMessages(deferredToRestore);
         }
-        return {
-          queued: true,
-          queueId: result.queueId,
-          position: result.position,
-        };
+        return started;
       }
-    }
-
-    // Resolve provider: use specified provider name, or fall back to default provider
-    // If executor is specified, we MUST use a provider (Claude) to enable remote execution
-    const provider = modelSettings?.providerName
-      ? getProvider(modelSettings.providerName)
-      : modelSettings?.executor
-        ? getProvider("claude") // Force Claude provider when executor is specified
-        : this.provider;
-
-    // Use provider if available (preferred)
-    if (provider) {
-      return this.startProviderSession(
+      if (!message) {
+        throw new Error(
+          "Resume without an initial message requires a resident provider",
+        );
+      }
+      return await this.startLegacySession(
         projectPath,
         projectId,
         message,
         sessionId,
         permissionMode,
-        modelSettings,
-        provider,
       );
+    } finally {
+      releaseWorkerStart();
     }
-
-    // Use real SDK if available
-    if (this.realSdk) {
-      return this.startRealSession(
-        projectPath,
-        projectId,
-        message,
-        sessionId,
-        permissionMode,
-        modelSettings,
-      );
-    }
-
-    // Fall back to legacy mock SDK
-    return this.startLegacySession(
-      projectPath,
-      projectId,
-      message,
-      sessionId,
-      permissionMode,
-    );
   }
 
   getProcess(processId: string): Process | undefined {
@@ -1057,11 +1238,20 @@ export class Supervisor {
     projectPath: string,
     message: UserMessage,
     permissionMode?: PermissionMode,
-    modelSettings?: ModelSettings,
+    requestedModelSettings?: ModelSettings,
+    admission?: {
+      requireImmediate?: boolean;
+      allowSteer?: boolean;
+      interruptBeforeSend?: boolean;
+      turnEnded?: boolean;
+    },
   ): Promise<
     | { success: true; process: Process; restarted: boolean }
     | { success: false; error: string }
   > {
+    if (this.isShuttingDown) {
+      return { success: false, error: "Runtime is shutting down" };
+    }
     const process = this.getProcessForSession(sessionId);
     if (!process) {
       return { success: false, error: "No active process for session" };
@@ -1071,18 +1261,256 @@ export class Supervisor {
       return { success: false, error: "Process terminated" };
     }
 
-    // Check if thinking/effort settings changed
-    const thinkingChanged =
-      process.thinking?.type !== (modelSettings?.thinking?.type ?? undefined);
-    const effortChanged = process.effort !== modelSettings?.effort;
+    const managedConfig = this.feishuMcpConfigs.get(process.id);
+    const modelSettings =
+      !requestedModelSettings?.feishuMcpConfig && managedConfig
+        ? { ...requestedModelSettings, feishuMcpConfig: managedConfig }
+        : requestedModelSettings;
+    if (
+      modelSettings?.feishuMcpConfig &&
+      JSON.stringify(modelSettings.feishuMcpConfig) !==
+        JSON.stringify(managedConfig)
+    ) {
+      if (process.state.type !== "idle" && !admission?.turnEnded)
+        return {
+          success: false,
+          error:
+            "Finish the current task before changing Feishu authorization.",
+        };
+      // Capture provenance before aborting: create-only Codex threads may not
+      // have a rollout yet when the first message installs Feishu MCP access.
+      const allowMissingRolloutReplacement =
+        process.provider === "codex" && process.isUnmaterializedSession;
+      const deferredEntries = process.takeDeferredMessages();
+      await process.abort();
+      this.unregisterProcess(process);
+      const next = await this.resumeSession(
+        sessionId,
+        projectPath,
+        message,
+        permissionMode,
+        modelSettings,
+        {
+          ...admission,
+          ...(allowMissingRolloutReplacement
+            ? { allowMissingRolloutReplacement: true }
+            : {}),
+        },
+      );
+      if ("id" in next) {
+        if (deferredEntries.length > 0) {
+          next.restoreDeferredMessages(deferredEntries);
+        }
+        return { success: true, process: next, restarted: true };
+      }
+      return {
+        success: false,
+        error: "Unable to apply Feishu MCP configuration immediately.",
+      };
+    }
 
-    if (thinkingChanged || effortChanged) {
+    const applied = await this.applyModelSettingsToExistingProcess(
+      process,
+      sessionId,
+      modelSettings,
+      {
+        allowRestartWhileBusy:
+          admission?.turnEnded === true ||
+          admission?.interruptBeforeSend === true,
+        source: "queue",
+      },
+    );
+    if (applied.outcome === "busy") {
+      return { success: false, error: "session_busy" };
+    }
+    if (applied.outcome === "restart") {
+      const allowMissingRolloutReplacement =
+        process.provider === "codex" && process.isUnmaterializedSession;
+      const deferredEntries = process.takeDeferredMessages();
+      await process.abort();
+      this.unregisterProcess(process);
+
+      const result = await this.resumeSession(
+        sessionId,
+        projectPath,
+        message,
+        permissionMode,
+        modelSettings,
+        {
+          ...admission,
+          ...(allowMissingRolloutReplacement
+            ? { allowMissingRolloutReplacement: true }
+            : {}),
+        },
+      );
+
+      if ("id" in result) {
+        if (deferredEntries.length > 0) {
+          result.restoreDeferredMessages(deferredEntries);
+        }
+        return { success: true, process: result, restarted: true };
+      }
+      if ("error" in result && result.error === "immediate_start_unavailable") {
+        return { success: false, error: result.error };
+      }
+      return { success: false, error: "Request was queued or failed" };
+    }
+
+    // Queue to existing process (dynamic thinking/model change already applied if needed)
+    if (permissionMode) {
+      await process.syncPermissionMode(permissionMode);
+    }
+
+    const result = await process.queueMessage(message, {
+      allowSteer: applied.selectionSwitched ? false : admission?.allowSteer,
+      interruptBeforeSend: admission?.interruptBeforeSend,
+      turnEnded: admission?.turnEnded,
+    });
+    if (result.success) {
+      return { success: true, process, restarted: false };
+    }
+
+    return { success: false, error: result.error ?? "Failed to queue message" };
+  }
+
+  private async dispatchDeferredMessage(
+    processHolder: { process: Process | null },
+    message: UserMessage,
+    modelSettings: ModelSettings,
+  ): Promise<ProcessQueueMessageResult> {
+    const process = processHolder.process;
+    if (!process) return { success: false, error: "Process not initialized" };
+    const result = await this.queueMessageToSession(
+      process.sessionId,
+      process.projectPath,
+      message,
+      process.permissionMode,
+      modelSettings,
+      { allowSteer: false, turnEnded: true },
+    );
+    if (!result.success) return { success: false, error: result.error };
+    return { success: true, position: 0 };
+  }
+
+  /**
+   * Apply composer model / reasoning-effort / thinking changes onto a live
+   * process when possible, or ask the caller to restart it (refusing to abort
+   * an active turn unless explicitly allowed).
+   */
+  private async applyModelSettingsToExistingProcess(
+    process: Process,
+    sessionId: string,
+    modelSettings: ModelSettings | undefined,
+    options: {
+      allowRestartWhileBusy: boolean;
+      source: "queue" | "resume";
+    },
+  ): Promise<{
+    outcome: "ready" | "restart" | "busy";
+    selectionSwitched: boolean;
+  }> {
+    const applyModelChange = modelSettings?.applyModelChange === true;
+    const applyEffortChange =
+      modelSettings?.applyReasoningEffortChange === true;
+    const requestedModel = modelSettings?.model;
+    const modelChanged =
+      applyModelChange &&
+      requestedModel !== undefined &&
+      requestedModel !== process.resolvedModel;
+
+    if (
+      modelChanged &&
+      !process.supportsSetModel &&
+      process.state.type !== "idle" &&
+      !options.allowRestartWhileBusy
+    ) {
+      return { outcome: "busy", selectionSwitched: false };
+    }
+
+    let modelSwitchNeedsRestart = false;
+    if (modelChanged) {
+      const previousModel = process.resolvedModel ?? null;
+      let switched = false;
+      if (process.supportsSetModel) {
+        try {
+          switched = await process.setModel(requestedModel);
+          if (switched && modelSettings?.reasoningEffort === undefined) {
+            // Switching onto a model without a reasoning effort clears the
+            // prior model's recorded effort so diffReasoningLaunchSettings
+            // below does not treat its absence as a restart trigger.
+            process.clearReasoningEffort();
+          }
+        } catch (err) {
+          getLogger().warn(
+            {
+              event:
+                options.source === "resume"
+                  ? "model_change_failed_resume"
+                  : "model_change_failed_queue",
+              sessionId,
+              processId: process.id,
+              provider: process.provider,
+              requestedModel,
+              err,
+            },
+            "Failed to change model dynamically, restarting process",
+          );
+        }
+      }
+      modelSwitchNeedsRestart = !switched;
+      getLogger().info(
+        {
+          event: "session_model_override_applied",
+          sessionId,
+          processId: process.id,
+          provider: process.provider,
+          previousModel,
+          requestedModel,
+          how: switched ? "dynamic" : "restart",
+        },
+        "Applying the composer model selection to the next turn",
+      );
+    }
+
+    const { thinkingChanged, effortChanged, reasoningEffortChanged } =
+      diffReasoningLaunchSettings(process, modelSettings);
+    const reasoningSettingsChanged =
+      thinkingChanged || effortChanged || reasoningEffortChanged;
+
+    if (reasoningSettingsChanged || modelSwitchNeedsRestart) {
+      let handledDynamically = !reasoningSettingsChanged;
       if (
+        reasoningEffortChanged &&
+        !thinkingChanged &&
+        !effortChanged &&
+        process.supportsReasoningEffortChange &&
+        modelSettings?.reasoningEffort
+      ) {
+        try {
+          handledDynamically = await process.setReasoningEffort(
+            modelSettings.reasoningEffort,
+          );
+        } catch (err) {
+          getLogger().warn(
+            {
+              event:
+                options.source === "resume"
+                  ? "reasoning_effort_change_failed_resume"
+                  : "reasoning_effort_change_failed_queue",
+              sessionId,
+              processId: process.id,
+              provider: process.provider,
+              err,
+            },
+            "Failed to change reasoning effort dynamically, restarting process",
+          );
+        }
+      } else if (
         thinkingChanged &&
         !effortChanged &&
+        !reasoningEffortChanged &&
         process.supportsThinkingModeChange
       ) {
-        // Toggle thinking dynamically via deprecated API (works for auto↔off)
         const tokens = modelSettings?.thinking?.type === "disabled" ? 0 : 1;
         const changed = await process.setMaxThinkingTokens(
           tokens === 0 ? undefined : tokens,
@@ -1093,61 +1521,75 @@ export class Supervisor {
             modelSettings?.effort,
           );
         } else {
-          const log = getLogger();
-          log.warn(
+          getLogger().warn(
             {
-              event: "thinking_mode_change_failed_queue",
+              event:
+                options.source === "resume"
+                  ? "thinking_mode_change_failed"
+                  : "thinking_mode_change_failed_queue",
               sessionId,
               processId: process.id,
             },
-            "Failed to change thinking mode dynamically on queue",
+            "Failed to change thinking mode dynamically",
           );
         }
-      } else {
-        // Effort changed or no dynamic support: restart process
-        const log = getLogger();
-        log.info(
+        handledDynamically = true;
+      }
+
+      if (!handledDynamically || modelSwitchNeedsRestart) {
+        if (
+          (applyModelChange || applyEffortChange) &&
+          process.state.type !== "idle" &&
+          !options.allowRestartWhileBusy
+        ) {
+          return { outcome: "busy", selectionSwitched: false };
+        }
+        getLogger().info(
           {
-            event: "thinking_mode_changed_queue_restart",
+            event:
+              options.source === "resume"
+                ? "thinking_mode_changed_restart"
+                : "thinking_mode_changed_queue_restart",
+            modelChanged: modelSwitchNeedsRestart,
             sessionId,
             processId: process.id,
+            provider: process.provider,
             oldThinking: process.thinking?.type,
             oldEffort: process.effort,
+            oldReasoningEffort: process.requestedReasoningEffort,
+            oldResolvedReasoningEffort: process.currentReasoningEffort,
             newThinking: modelSettings?.thinking?.type,
             newEffort: modelSettings?.effort,
+            newReasoningEffort: modelSettings?.reasoningEffort,
           },
-          "Thinking/effort changed on queue, restarting process",
+          "Thinking or reasoning effort changed, restarting process",
         );
-
-        await process.abort();
-        this.unregisterProcess(process);
-
-        const result = await this.resumeSession(
-          sessionId,
-          projectPath,
-          message,
-          permissionMode,
-          modelSettings,
-        );
-
-        if ("id" in result) {
-          return { success: true, process: result, restarted: true };
-        }
-        return { success: false, error: "Request was queued or failed" };
+        return { outcome: "restart", selectionSwitched: false };
       }
     }
 
-    // Queue to existing process (dynamic thinking change already applied if needed)
-    if (permissionMode) {
-      process.setPermissionMode(permissionMode);
+    if (modelChanged || reasoningEffortChanged) {
+      this.emitProcessConfigurationUpdated(process);
     }
+    const selectionSwitched = Boolean(
+      (applyModelChange && modelChanged) ||
+        ((applyEffortChange || applyModelChange) && reasoningEffortChanged),
+    );
+    return { outcome: "ready", selectionSwitched };
+  }
 
-    const result = process.queueMessage(message);
-    if (result.success) {
-      return { success: true, process, restarted: false };
-    }
-
-    return { success: false, error: result.error ?? "Failed to queue message" };
+  private emitProcessConfigurationUpdated(process: Process): void {
+    if (!this.eventBus) return;
+    const event: SessionUpdatedEvent = {
+      type: "session-updated",
+      sessionId: process.sessionId,
+      projectId: process.projectId,
+      model: process.resolvedModel,
+      reasoningEffort: process.resolvedReasoningEffort,
+      serviceTier: process.serviceTier,
+      timestamp: new Date().toISOString(),
+    };
+    this.eventBus.emit(event);
   }
 
   getAllProcesses(): Process[] {
@@ -1237,11 +1679,17 @@ export class Supervisor {
     this.eventBus.emit(event);
   }
 
-  private registerProcess(process: Process, isNewSession: boolean): void {
+  private registerProcess(
+    process: Process,
+    isNewSession: boolean,
+    resumedSessionId?: string,
+    forkParentSessionId?: string,
+  ): void {
     const log = getLogger();
     log.info(
       {
         event: "session_registered",
+        startupId: process.startupId,
         sessionId: process.sessionId,
         processId: process.id,
         projectId: process.projectId,
@@ -1265,7 +1713,7 @@ export class Supervisor {
 
     // Emit session created event for new sessions
     if (isNewSession) {
-      this.emitSessionCreated(process, ownership);
+      this.emitSessionCreated(process, ownership, forkParentSessionId);
       this.scheduleInitialSessionReconciliation(
         process.sessionId,
         process.projectId,
@@ -1275,24 +1723,22 @@ export class Supervisor {
     // Emit ownership change event
     this.emitOwnershipChange(process.sessionId, process.projectId, ownership);
 
-    // Emit initial agent activity (process starts in in-turn state)
+    // Emit initial agent activity when startup already owns an active turn.
     const initialState = process.state;
     if (
       initialState.type === "in-turn" ||
       initialState.type === "waiting-input"
     ) {
-      // Convert InputRequest.type to PendingInputType if waiting for input at start
-      let pendingInputType: PendingInputType | undefined;
-      if (initialState.type === "waiting-input") {
-        const requestType = initialState.request.type;
-        pendingInputType =
-          requestType === "tool-approval" ? "tool-approval" : "user-question";
-      }
+      const pendingInputType =
+        initialState.type === "waiting-input"
+          ? pendingInputTypeFromRequest(initialState.request)
+          : undefined;
       this.emitAgentActivityChange(
         process.sessionId,
         process.projectId,
         initialState.type,
         pendingInputType,
+        process.retryStatus,
       );
     }
 
@@ -1300,16 +1746,37 @@ export class Supervisor {
     this.emitWorkerActivity();
 
     // Listen for completion to auto-cleanup, and state changes for process state events
-    process.subscribe((event) => {
+    const handleEvent = (event: ProcessEvent) => {
       if (event.type === "complete") {
         this.unregisterProcess(process);
       } else if (event.type === "session-id-changed") {
+        const oldOwner = this.sessionToProcess.get(event.oldSessionId);
+        const newOwner = this.sessionToProcess.get(event.newSessionId);
+        if (
+          this.processes.get(process.id) !== process ||
+          oldOwner !== process.id ||
+          (newOwner !== undefined && newOwner !== process.id)
+        ) {
+          getLogger().warn(
+            {
+              event: "session_id_mapping_stale_update_ignored",
+              oldSessionId: event.oldSessionId,
+              newSessionId: event.newSessionId,
+              processId: process.id,
+              oldOwner: oldOwner ?? null,
+              newOwner: newOwner ?? null,
+            },
+            "Ignored a stale session ID mapping update from a replaced process",
+          );
+          return;
+        }
         // Update session→process mapping when temp ID is replaced by real ID from SDK
         // This is critical for ExternalSessionTracker to correctly identify owned sessions
         const log = getLogger();
         log.info(
           {
             event: "session_id_mapping_updated",
+            startupId: process.startupId,
             oldSessionId: event.oldSessionId,
             newSessionId: event.newSessionId,
             processId: process.id,
@@ -1324,6 +1791,37 @@ export class Supervisor {
         // The old temp ID mapping is retained (no delete)
         this.sessionToProcess.set(event.newSessionId, process.id);
         this.everOwnedSessions.add(event.newSessionId);
+
+        this.eventBus?.emit({
+          type: "session-id-changed",
+          oldSessionId: event.oldSessionId,
+          newSessionId: event.newSessionId,
+          projectId: process.projectId,
+          executor: process.executor,
+          timestamp: new Date().toISOString(),
+        });
+
+        // Session creation can return after Process.waitForSessionId() times
+        // out, leaving Yep metadata stored under the temporary UUID. Migrate
+        // that state as soon as the provider later supplies its durable ID.
+        if (this.onSessionIdChanged) {
+          this.onSessionIdChanged(
+            event.oldSessionId,
+            event.newSessionId,
+            process.projectId,
+          ).catch((error) => {
+            log.warn(
+              {
+                event: "session_id_metadata_migration_failed",
+                oldSessionId: event.oldSessionId,
+                newSessionId: event.newSessionId,
+                projectId: process.projectId,
+                error: error instanceof Error ? error.message : String(error),
+              },
+              "Failed to migrate metadata to the durable session ID",
+            );
+          });
+        }
 
         // Persist executor for remote execution resume support
         // This saves which SSH host was used so resume can reconnect to the same remote
@@ -1371,25 +1869,54 @@ export class Supervisor {
           event.state.type === "hold" ||
           event.state.type === "terminated"
         ) {
-          // Convert InputRequest.type to PendingInputType when waiting for input
-          // "tool-approval" stays as-is, "question" or "choice" becomes "user-question"
-          let pendingInputType: PendingInputType | undefined;
-          if (event.state.type === "waiting-input") {
-            const requestType = event.state.request.type;
-            pendingInputType =
-              requestType === "tool-approval"
-                ? "tool-approval"
-                : "user-question";
-          }
+          const pendingInputType =
+            event.state.type === "waiting-input"
+              ? pendingInputTypeFromRequest(event.state.request)
+              : undefined;
+          const pendingBackground =
+            event.state.type === "idle" && process.hasPendingBackgroundWork;
+          const backgroundWork = pendingBackground
+            ? process.backgroundWork
+            : undefined;
           this.emitAgentActivityChange(
             process.sessionId,
             process.projectId,
             event.state.type,
             pendingInputType,
+            process.retryStatus,
+            pendingBackground,
+            backgroundWork,
           );
         }
         // Emit worker activity on any state change (affects hasActiveWork)
         this.emitWorkerActivity();
+      } else if (event.type === "background-work-change") {
+        if (process.state.type === "idle") {
+          const backgroundWork = process.backgroundWork;
+          const pendingBackground =
+            backgroundWork.length > 0 || process.hasPendingBackgroundWork;
+          this.emitAgentActivityChange(
+            process.sessionId,
+            process.projectId,
+            "idle",
+            undefined,
+            process.retryStatus,
+            pendingBackground,
+            pendingBackground ? backgroundWork : undefined,
+          );
+          this.emitWorkerActivity();
+        }
+      } else if (event.type === "retry-status") {
+        // A retry keeps the turn open, so the activity does not change; this
+        // re-broadcasts the same activity carrying the new backoff state.
+        const activity = process.getInfo().state;
+        this.emitAgentActivityChange(
+          process.sessionId,
+          process.projectId,
+          activity,
+          undefined,
+          event.retryStatus,
+        );
       } else if (event.type === "terminated") {
         this.emitProcessTerminated(
           process.sessionId,
@@ -1399,7 +1926,26 @@ export class Supervisor {
           event.reason,
         );
       }
-    });
+    };
+    process.subscribe(handleEvent);
+
+    // Strict initialization can replace a provisional resume ID before this
+    // subscription exists. Reconcile it through the same migration path as a
+    // late init, retaining both IDs without taking over another process's ID.
+    // Forks deliberately omit resumedSessionId: their parent stays independent.
+    if (
+      resumedSessionId &&
+      resumedSessionId !== process.sessionId &&
+      !this.sessionToProcess.has(resumedSessionId)
+    ) {
+      this.sessionToProcess.set(resumedSessionId, process.id);
+      this.everOwnedSessions.add(resumedSessionId);
+      handleEvent({
+        type: "session-id-changed",
+        oldSessionId: resumedSessionId,
+        newSessionId: process.sessionId,
+      });
+    }
   }
 
   private unregisterProcess(process: Process): void {
@@ -1432,6 +1978,7 @@ export class Supervisor {
     this.addTerminatedProcess(terminatedInfo);
 
     this.processes.delete(process.id);
+    this.feishuMcpConfigs.delete(process.id);
 
     // Delete all session ID mappings that point to this process
     // This handles both temp and real session IDs
@@ -1453,8 +2000,11 @@ export class Supervisor {
     // Emit worker activity after unregistering (worker removed)
     this.emitWorkerActivity();
 
-    // Process queue when a worker becomes available
-    void this.processQueue();
+    // Runtime shutdown must not start replacement work after the control
+    // server begins closing.
+    if (!this.isShuttingDown) {
+      this.scheduleProcessQueue();
+    }
   }
 
   /**
@@ -1509,6 +2059,7 @@ export class Supervisor {
   private emitSessionCreated(
     process: Process,
     ownership: SessionOwnership,
+    forkParentSessionId?: string,
   ): void {
     if (!this.eventBus) return;
 
@@ -1516,6 +2067,7 @@ export class Supervisor {
     const optimistic = this.buildOptimisticSessionSeed(process);
     const session: SessionSummary = {
       id: process.sessionId,
+      ...(forkParentSessionId ? { forkParentSessionId } : {}),
       projectId: process.projectId,
       title: optimistic.title,
       fullTitle: optimistic.fullTitle,
@@ -1594,6 +2146,9 @@ export class Supervisor {
       messageCount: summary.messageCount,
       updatedAt: summary.updatedAt,
       contextUsage: summary.contextUsage,
+      cumulativeUsage: summary.cumulativeUsage,
+      compactCount: summary.compactCount,
+      compactEvents: summary.compactEvents,
       model: summary.model,
       reasoningEffort: summary.reasoningEffort,
       serviceTier: summary.serviceTier,
@@ -1607,6 +2162,9 @@ export class Supervisor {
     projectId: UrlProjectId,
     activity: AgentActivity,
     pendingInputType?: PendingInputType,
+    retryStatus?: SessionRetryStatus,
+    hasPendingBackgroundWork = false,
+    backgroundWork?: BackgroundWorkItem[],
   ): void {
     if (!this.eventBus) return;
 
@@ -1616,6 +2174,13 @@ export class Supervisor {
       projectId,
       activity,
       pendingInputType,
+      ...(retryStatus ? { retryStatus } : {}),
+      ...(hasPendingBackgroundWork ? { hasPendingBackgroundWork } : {}),
+      ...(hasPendingBackgroundWork &&
+      backgroundWork &&
+      backgroundWork.length > 0
+        ? { backgroundWork }
+        : {}),
       timestamp: new Date().toISOString(),
     };
     this.eventBus.emit(event);
@@ -1740,6 +2305,85 @@ export class Supervisor {
     }
   }
 
+  /**
+   * Release resident provider processes that stayed idle past the TTL.
+   *
+   * Process.startIdleTimer keeps live processes owned on purpose so a session
+   * stays warm between turns. Without an upper bound every session ever opened
+   * keeps its provider process (e.g. one Codex app-server each) until the
+   * runtime restarts. Only plain `idle` processes are eligible: in-turn,
+   * waiting-input and hold states are never reclaimed.
+   */
+  async reclaimExpiredIdleProcesses(now = Date.now()): Promise<number> {
+    if (this.isShuttingDown || this.residentIdleTtlMs <= 0) return 0;
+
+    const expired: Process[] = [];
+    for (const process of this.processes.values()) {
+      if (process.state.type !== "idle") continue;
+      if (this.preemptingProcessIds.has(process.id)) continue;
+      if (process.getDeferredQueueSummary().length > 0) continue;
+      // Stopping it would kill the background work and the turn it starts.
+      if (process.hasPendingBackgroundWork) continue;
+      const idleMs = now - process.state.since.getTime();
+      if (idleMs < this.residentIdleTtlMs) continue;
+      expired.push(process);
+    }
+
+    let reclaimed = 0;
+    for (const process of expired) {
+      // State may have changed while earlier reclaims were awaiting exit.
+      if (
+        this.isShuttingDown ||
+        this.processes.get(process.id) !== process ||
+        process.state.type !== "idle" ||
+        process.hasPendingBackgroundWork ||
+        this.preemptingProcessIds.has(process.id)
+      ) {
+        continue;
+      }
+
+      const idleMs = now - process.state.since.getTime();
+      this.preemptingProcessIds.add(process.id);
+      try {
+        getLogger().info(
+          {
+            event: "idle_resident_reclaimed",
+            sessionId: process.sessionId,
+            processId: process.id,
+            projectId: process.projectId,
+            provider: process.provider,
+            idleMs,
+            residentIdleTtlMs: this.residentIdleTtlMs,
+            processAlive: process.isProcessAlive,
+          },
+          `Releasing idle provider process: ${process.sessionId} (idle ${Math.round(idleMs / 60_000)}m)`,
+        );
+        // Same grace handling as an explicit abort, so files written while the
+        // provider shuts down are not mistaken for an external session.
+        this.emitSessionAborted(process.sessionId, process.projectId);
+        await process.abort();
+        if (this.processes.get(process.id) === process) {
+          this.unregisterProcess(process);
+        }
+        reclaimed += 1;
+      } catch (error) {
+        getLogger().warn(
+          {
+            event: "idle_resident_reclaim_failed",
+            sessionId: process.sessionId,
+            processId: process.id,
+            provider: process.provider,
+            error: error instanceof Error ? error.message : String(error),
+          },
+          `Failed to release idle provider process: ${process.sessionId}`,
+        );
+      } finally {
+        this.preemptingProcessIds.delete(process.id);
+      }
+    }
+    return reclaimed;
+  }
+
   // ============ Worker Pool Methods ============
 
   /**
@@ -1747,7 +2391,41 @@ export class Supervisor {
    */
   private isAtCapacity(): boolean {
     if (this.maxWorkers <= 0) return false; // 0 = unlimited
-    return this.processes.size >= this.maxWorkers;
+    return this.processes.size + this.pendingWorkerStarts >= this.maxWorkers;
+  }
+
+  /**
+   * Reserve capacity before the first asynchronous provider operation. Without
+   * this counter, concurrent callers can all observe one free worker slot and
+   * exceed maxWorkers before any Process is registered.
+   */
+  private async tryReserveWorkerStart(): Promise<(() => void) | null> {
+    let preemptable: Process | undefined;
+    if (this.isAtCapacity()) {
+      preemptable = this.findPreemptableWorker();
+      if (!preemptable) return null;
+      this.preemptingProcessIds.add(preemptable.id);
+    }
+
+    this.pendingWorkerStarts += 1;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      this.pendingWorkerStarts = Math.max(0, this.pendingWorkerStarts - 1);
+      if (!this.isShuttingDown) this.scheduleProcessQueue();
+    };
+
+    if (!preemptable) return release;
+    try {
+      await this.preemptWorker(preemptable);
+      return release;
+    } catch (error) {
+      release();
+      throw error;
+    } finally {
+      this.preemptingProcessIds.delete(preemptable.id);
+    }
   }
 
   /**
@@ -1763,6 +2441,8 @@ export class Supervisor {
     for (const process of this.processes.values()) {
       // Only preempt idle processes, not waiting-input
       if (process.state.type !== "idle") continue;
+      if (this.preemptingProcessIds.has(process.id)) continue;
+      if (process.hasPendingBackgroundWork) continue;
 
       const idleMs = now - process.state.since.getTime();
       if (idleMs >= this.idlePreemptThresholdMs && idleMs > oldestIdleTime) {
@@ -1786,9 +2466,18 @@ export class Supervisor {
    * Process the queue - called when a worker becomes available.
    */
   private async processQueue(): Promise<void> {
-    while (!this.workerQueue.isEmpty && !this.isAtCapacity()) {
+    while (
+      !this.isShuttingDown &&
+      !this.workerQueue.isEmpty &&
+      !this.isAtCapacity()
+    ) {
+      const releaseWorkerStart = await this.tryReserveWorkerStart();
+      if (!releaseWorkerStart) break;
       const request = this.workerQueue.dequeue();
-      if (!request) break;
+      if (!request) {
+        releaseWorkerStart();
+        break;
+      }
 
       try {
         let process: Process;
@@ -1801,6 +2490,7 @@ export class Supervisor {
             undefined,
             request.permissionMode,
             request.modelSettings,
+            request.allowMissingRolloutReplacement,
           );
           process = result;
         } else {
@@ -1811,8 +2501,19 @@ export class Supervisor {
             request.sessionId,
             request.permissionMode,
             request.modelSettings,
+            request.allowMissingRolloutReplacement,
           );
           process = result;
+        }
+
+        if (this.isShuttingDown) {
+          await process.abort();
+          this.unregisterProcess(process);
+          request.resolve({
+            status: "cancelled",
+            reason: "Runtime shutting down",
+          });
+          continue;
         }
 
         // Emit queue removed event
@@ -1831,8 +2532,27 @@ export class Supervisor {
           status: "cancelled",
           reason: error instanceof Error ? error.message : String(error),
         });
+      } finally {
+        releaseWorkerStart();
       }
     }
+  }
+
+  private scheduleProcessQueue(): void {
+    if (this.isShuttingDown || this.queueProcessingPromise) return;
+    const work = this.processQueue().finally(() => {
+      if (this.queueProcessingPromise === work) {
+        this.queueProcessingPromise = null;
+      }
+      if (
+        !this.isShuttingDown &&
+        !this.workerQueue.isEmpty &&
+        !this.isAtCapacity()
+      ) {
+        this.scheduleProcessQueue();
+      }
+    });
+    this.queueProcessingPromise = work;
   }
 
   /**
@@ -1846,12 +2566,9 @@ export class Supervisor {
     resumeSessionId?: string,
     permissionMode?: PermissionMode,
     modelSettings?: ModelSettings,
+    allowMissingRolloutReplacement?: boolean,
   ): Promise<Process> {
-    const provider = modelSettings?.providerName
-      ? getProvider(modelSettings.providerName)
-      : modelSettings?.executor
-        ? getProvider("claude")
-        : this.provider;
+    const provider = this.resolveProvider(modelSettings);
 
     // Use provider if available (preferred)
     if (provider) {
@@ -1863,18 +2580,7 @@ export class Supervisor {
         permissionMode,
         modelSettings,
         provider,
-      );
-    }
-
-    // Use real SDK if available
-    if (this.realSdk) {
-      return this.startRealSession(
-        projectPath,
-        projectId,
-        message,
-        resumeSessionId,
-        permissionMode,
-        modelSettings,
+        { allowMissingRolloutReplacement },
       );
     }
 
@@ -1889,6 +2595,31 @@ export class Supervisor {
   }
 
   // ============ Public Queue Methods ============
+
+  /**
+   * Stop accepting work, cancel queued requests, and terminate all processes.
+   * Process completion can race with explicit aborts, so this is idempotent.
+   */
+  async shutdown(): Promise<void> {
+    this.isShuttingDown = true;
+    clearInterval(this.staleCheckTimer);
+    this.workerQueue.cancelAll();
+    await this.queueProcessingPromise?.catch(() => {});
+
+    while (this.processes.size > 0) {
+      const processIds = [...this.processes.keys()];
+      await Promise.all(
+        processIds.map((processId) => this.abortProcess(processId)),
+      );
+    }
+    this.emitWorkerActivity();
+  }
+
+  private assertAcceptingWork(): void {
+    if (this.isShuttingDown) {
+      throw new Error("Runtime is shutting down");
+    }
+  }
 
   /**
    * Cancel a queued request.
@@ -1936,9 +2667,14 @@ export class Supervisor {
     queueLength: number;
     hasActiveWork: boolean;
   } {
-    const hasActiveWork = Array.from(this.processes.values()).some(
-      (p) => p.state.type === "in-turn" || p.state.type === "waiting-input",
-    );
+    const hasActiveWork =
+      this.workerQueue.length > 0 ||
+      Array.from(this.processes.values()).some(
+        (p) =>
+          p.state.type === "in-turn" ||
+          p.state.type === "waiting-input" ||
+          p.state.type === "hold",
+      );
     return {
       activeWorkers: this.processes.size,
       queueLength: this.workerQueue.length,

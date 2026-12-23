@@ -1,6 +1,9 @@
 import type {
   AgentActivity,
+  BackgroundWorkItem,
+  CodexAsyncMessage,
   CodexBranchState,
+  ContextCompactEvent,
   ContextCumulativeUsage,
   ContextUsage,
   EffortLevel,
@@ -10,8 +13,12 @@ import type {
   ProviderName,
   SessionBranchState,
   SessionCreatedBy,
+  SessionLastTurnStatus,
+  SessionOriginChannel,
   SessionQuestion,
+  SessionRetryStatus,
   SessionRuntime,
+  StoredUpload,
   ThinkingConfig,
   UrlProjectId,
 } from "@yep-anywhere/shared";
@@ -20,6 +27,13 @@ import type { PermissionMode, SDKMessage } from "../sdk/types.js";
 // Constants
 export const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
 export const DEFAULT_IDLE_PREEMPT_THRESHOLD_MS = 10 * 1000; // 10 seconds - workers idle longer than this can be preempted
+/**
+ * Resident provider processes (Codex app-server, Claude CLI, Pi RPC, ...)
+ * stay owned while they are alive. Once a session has been idle this long its
+ * provider process is released; the next message resumes it cold.
+ * 0 disables the cap.
+ */
+export const DEFAULT_RESIDENT_IDLE_TTL_MS = 60 * 60 * 1000; // 60 minutes
 
 // Re-export path utilities for backward compatibility
 // See packages/server/src/projects/paths.ts for full documentation on encoding schemes
@@ -31,6 +45,8 @@ export type {
   ContextUsage,
   InputRequest,
   PendingInputType,
+  SessionLastTurnStatus,
+  SessionRetryStatus,
 } from "@yep-anywhere/shared";
 
 // Project discovery
@@ -43,10 +59,17 @@ export interface Project {
   mergedSessionDirs?: string[]; // additional session dirs from cross-machine duplicates
   hasCodexSessions?: boolean; // whether this project also has Codex sessions
   hasGeminiSessions?: boolean; // whether this project also has Gemini sessions
+  hasPiSessions?: boolean; // whether this project also has Pi sessions
+  hasCursorSessions?: boolean; // whether this project also has Cursor ACP sessions
+  hasMcodeSessions?: boolean; // whether this project also has MiniMax Code sessions
+  hasAgySessions?: boolean; // whether this project also has Antigravity CLI sessions
+  hasDshSessions?: boolean; // whether this project also has read-only DeepSeek Harness sessions
   activeOwnedCount: number; // sessions owned by this server
   activeExternalCount: number; // sessions controlled by external processes
   lastActivity: string | null; // ISO timestamp of most recent session update
   provider: ProviderName; // which provider's sessions are in this project
+  /** Project lives under a configured remote executor's shared projects root. */
+  isRemoteProject?: boolean;
 }
 
 // Session ownership - who controls the session
@@ -80,6 +103,8 @@ export interface SessionSummary {
   updatedAt: string;
   messageCount: number;
   userQuestions?: SessionQuestion[];
+  /** Whether userQuestions covers the complete provider history. */
+  userQuestionCoverage?: "complete" | "partial";
   ownership: SessionOwnership;
   // Notification fields (added by enrichSessionsWithNotifications)
   /** Type of pending input if session needs user action */
@@ -97,8 +122,10 @@ export interface SessionSummary {
   aiTitle?: string;
   /** Whether the session is archived (hidden from default list) */
   isArchived?: boolean;
-  /** Whether the session is starred/favorited */
+  /** Whether the session is pinned (legacy field name) */
   isStarred?: boolean;
+  /** Whether the session is pinned in the native provider app (e.g. Cursor App), distinct from Yep's own pin */
+  isProviderPinned?: boolean;
   /** Context usage from the last assistant message */
   contextUsage?: ContextUsage;
   /** Cumulative input/output/cache token spend across the whole session.
@@ -106,18 +133,40 @@ export interface SessionSummary {
    *  "how much has this session cost in total" rather than "how full is
    *  the context window right now". */
   cumulativeUsage?: ContextCumulativeUsage;
+  /** Number of context compactions recorded in the active session history. */
+  compactCount?: number;
+  /** Best-effort details for each recorded context compaction. */
+  compactEvents?: ContextCompactEvent[];
   /** AI provider used for this session */
   provider: ProviderName;
+  /**
+   * For provider-native subagent sessions, the id of the session that spawned
+   * this one. Populated on the
+   * session detail but not on list summaries — subagent children are excluded
+   * from session lists and surfaced inline under their parent instead.
+   */
+  parentSessionId?: string;
+  /**
+   * Source session for a provider-native edit fork. Codex persists this as
+   * `forked_from_id`; other providers may use Yep metadata.
+   */
+  forkParentSessionId?: string;
+  /** Native branch members collapsed into this conversation in lists. */
+  forkFamilySessionIds?: string[];
   /** Model used for this session (extracted from JSONL, e.g. "claude-opus-4-5-20251101") */
   model?: string;
-  /** Provider-specific reasoning effort (e.g. "xhigh") */
+  /** Provider-specific reasoning effort (e.g. Claude "max", Codex "xhigh") */
   reasoningEffort?: string;
+  /** Codex model source (Codex `model_provider`) for this session, when known. */
+  codexModelProvider?: string;
   /** Provider-specific service tier / speed label (e.g. "fast") */
   serviceTier?: string;
   /** Launcher identifier from session metadata (e.g. "Codex Desktop", "yep-anywhere") */
   originator?: string;
   /** Explicit creation owner recorded by Yep metadata. */
   createdBy?: SessionCreatedBy;
+  /** Non-identifying inbound channel recorded by Yep metadata. */
+  originChannel?: SessionOriginChannel;
   /** CLI version from session metadata (e.g. "0.101.0") */
   cliVersion?: string;
   /** Session source from session metadata (e.g. "vscode", "exec") */
@@ -137,6 +186,12 @@ export interface SessionSummary {
    * session is not externally active.
    */
   interrupted?: boolean;
+  /** Terminal status of the most recent turn (bridge-reported). */
+  lastTurnStatus?: SessionLastTurnStatus;
+  /** Most recent provider error message, if the last turn failed. */
+  lastErrorMessage?: string;
+  /** Present while the provider is retrying a failed request. */
+  retryStatus?: SessionRetryStatus;
 }
 
 /**
@@ -172,6 +227,7 @@ export interface ContentBlock {
  * field contains the actual content. Use `type` for discrimination (user/assistant).
  */
 export interface Message {
+  codexAsyncMessage?: CodexAsyncMessage;
   type: string;
   uuid?: string;
   timestamp?: string;
@@ -212,6 +268,13 @@ export type ProcessState =
   | { type: "terminated"; reason: string; error?: Error };
 
 // Process info (for API responses)
+/** How a turn ended, as the owning process observed its closing `result`. */
+export interface ProcessTurnOutcome {
+  status: "completed" | "interrupted" | "failed";
+  /** Epoch ms when the result arrived. */
+  endedAt: number;
+}
+
 export interface ProcessInfo {
   id: string;
   sessionId: string;
@@ -233,16 +296,29 @@ export interface ProcessInfo {
   effort?: EffortLevel;
   /** Model used for this session (e.g., "claude-opus-4-5-20251101") */
   model?: string;
-  /** Provider-specific reasoning effort (e.g. "xhigh") */
+  /** Provider-specific reasoning effort (e.g. Claude "max", Codex "xhigh") */
   reasoningEffort?: string;
+  /** Exact reasoning effort requested when this process was started. */
+  requestedReasoningEffort?: string;
   /** Provider-specific service tier / speed label (e.g. "fast") */
   serviceTier?: string;
+  /** Present while the provider is retrying a failed request. */
+  retryStatus?: SessionRetryStatus;
   /** Context window usage from the last assistant message */
   contextUsage?: ContextUsage;
   /** SSH host for remote execution (undefined = local) */
   executor?: string;
   /** OS PID of the spawned agent child process */
   pid?: number;
+  /**
+   * Idle, but the provider still holds background work (an agy background
+   * command or timer) that will start a turn on its own.
+   */
+  hasPendingBackgroundWork?: boolean;
+  /** Structured details for active background work items, when available. */
+  backgroundWork?: BackgroundWorkItem[];
+  /** Outcome of the most recent turn, cleared when the next turn starts. */
+  lastTurnOutcome?: ProcessTurnOutcome;
 }
 
 // Process events for subscribers
@@ -254,9 +330,17 @@ export type ProcessEvent =
   | { type: "error"; error: Error }
   | { type: "complete" }
   | { type: "terminated"; reason: string; error?: Error }
+  | { type: "retry-status"; retryStatus?: SessionRetryStatus }
+  | { type: "background-work-change" }
   | {
       type: "deferred-queue";
-      messages: { tempId?: string; content: string; timestamp: string }[];
+      messages: {
+        tempId?: string;
+        content: string;
+        timestamp: string;
+        attachments?: StoredUpload[];
+        blocked?: boolean;
+      }[];
     };
 
 // Process options
@@ -273,6 +357,8 @@ export interface ProcessOptions {
   effort?: EffortLevel;
   /** Model used for this session (e.g., "claude-opus-4-5-20251101") */
   model?: string;
+  /** Exact provider reasoning effort requested for this process. */
+  reasoningEffort?: string;
   /** SSH host for remote execution (undefined = local) */
   executor?: string;
   /** Permission rules for tool filtering (deny/allow patterns) */

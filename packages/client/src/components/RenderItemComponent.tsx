@@ -1,39 +1,38 @@
+import { nonEmptyMessageId } from "@yep-anywhere/shared";
 import { memo, useCallback } from "react";
+import { useOptionalI18n } from "../i18n";
 import { getMessageId } from "../lib/mergeMessages";
+import { canEditPersistedUserPrompt } from "../lib/sessionBranching";
+import type { EditUserPromptRequest } from "../lib/userPromptContent";
 import type { RenderItem } from "../types/renderItems";
+import { DisplayArtifactCard } from "./blocks/DisplayArtifactCard";
+import { DisplayProcessRow } from "./blocks/DisplayProcessRow";
+import { DisplaySwarmCard } from "./blocks/DisplaySwarmCard";
+import { DisplayToolGroupRow } from "./blocks/DisplayToolGroupRow";
 import { SessionSetupBlock } from "./blocks/SessionSetupBlock";
 import { TextBlock } from "./blocks/TextBlock";
 import { ThinkingBlock } from "./blocks/ThinkingBlock";
 import { ToolCallRow } from "./blocks/ToolCallRow";
 import { UserPromptBlock } from "./blocks/UserPromptBlock";
+import { CodexNativeItemBlock } from "./blocks/codex/CodexNativeItemBlock";
 
 interface Props {
   item: RenderItem;
   isStreaming: boolean;
   thinkingExpanded: boolean;
-  toggleThinkingExpanded: () => void;
+  toggleThinkingExpanded: (itemId: string) => void;
   sessionProvider?: string;
   /**
    * When provided, user prompts show an edit button. Called with the prompt's
-   * parsed text plus its DAG identity so the parent can rewind/fork from here.
+   * parsed document plus its DAG identity so the parent can rewind/fork here.
    */
-  onEditUserPrompt?: (args: {
-    text: string;
-    uuid: string;
-    parentUuid: string | null;
-  }) => void;
+  onEditUserPrompt?: (args: EditUserPromptRequest) => void;
   /** Switch the rendered derived branch. */
   onSelectBranch?: (branchId: string) => void;
 }
 
 function getMessageIdLike(message: Record<string, unknown>): string {
-  if (typeof message.uuid === "string" && message.uuid.length > 0) {
-    return message.uuid;
-  }
-  if (typeof message.id === "string" && message.id.length > 0) {
-    return message.id;
-  }
-  return "<missing>";
+  return nonEmptyMessageId(message) ?? "<missing>";
 }
 
 function summarizeSourceMessages(messages: RenderItem["sourceMessages"]) {
@@ -141,6 +140,7 @@ export const RenderItemComponent = memo(function RenderItemComponent({
   onEditUserPrompt,
   onSelectBranch,
 }: Props) {
+  const i18n = useOptionalI18n();
   const handleClick = useCallback(
     (e: React.MouseEvent) => {
       // Don't interfere with text selection (important for mobile long-press)
@@ -173,7 +173,14 @@ export const RenderItemComponent = memo(function RenderItemComponent({
           <TextBlock
             text={item.text}
             isStreaming={item.isStreaming}
+            streamingMessageId={
+              item.sourceMessages[0]
+                ? getMessageId(item.sourceMessages[0])
+                : undefined
+            }
             augmentHtml={item.augmentHtml}
+            phase={item.phase}
+            asyncMessage={item.asyncMessage}
           />
         );
 
@@ -183,7 +190,8 @@ export const RenderItemComponent = memo(function RenderItemComponent({
             thinking={item.thinking}
             status={item.status}
             isExpanded={thinkingExpanded}
-            onToggle={toggleThinkingExpanded}
+            onToggle={() => toggleThinkingExpanded(item.id)}
+            {...(item.detail ? { detail: item.detail } : {})}
           />
         );
 
@@ -194,27 +202,63 @@ export const RenderItemComponent = memo(function RenderItemComponent({
             toolName={item.toolName}
             toolInput={item.toolInput}
             toolResult={item.toolResult}
+            sourceMessages={item.sourceMessages}
             status={item.status}
             sessionProvider={sessionProvider}
+            partialOutput={item.partialOutput}
           />
         );
+
+      case "display_tool_group":
+        return (
+          <DisplayToolGroupRow item={item} sessionProvider={sessionProvider} />
+        );
+
+      case "display_process":
+        return (
+          <DisplayProcessRow
+            item={item}
+            sessionProvider={sessionProvider}
+            renderItem={(child, childThinkingExpanded, toggleChildThinking) => (
+              <RenderItemComponent
+                item={child}
+                isStreaming={false}
+                thinkingExpanded={childThinkingExpanded}
+                toggleThinkingExpanded={toggleChildThinking}
+                sessionProvider={sessionProvider}
+                onSelectBranch={onSelectBranch}
+              />
+            )}
+          />
+        );
+
+      case "display_artifact":
+        return <DisplayArtifactCard item={item} />;
+
+      case "display_swarm":
+        return <DisplaySwarmCard item={item} />;
 
       case "user_prompt": {
         const src = item.sourceMessages[0];
         const uuid = src ? getMessageId(src) : "";
+        const canEdit = canEditPersistedUserPrompt(
+          sessionProvider,
+          src?._source,
+        );
         return (
           <UserPromptBlock
             content={item.content}
+            isPending={src?.isOptimistic === true && src?._source !== "jsonl"}
             timestamp={src?.timestamp}
             contextBefore={src?.contextBefore}
             branch={src?.branch}
             codexBranch={src?.codexBranch}
             onSelectBranch={onSelectBranch}
             onEdit={
-              onEditUserPrompt && uuid
-                ? (text) =>
+              onEditUserPrompt && uuid && canEdit
+                ? (prompt) =>
                     onEditUserPrompt({
-                      text,
+                      ...prompt,
                       uuid,
                       parentUuid: src?.parentUuid ?? null,
                     })
@@ -232,20 +276,28 @@ export const RenderItemComponent = memo(function RenderItemComponent({
         const isCompacting =
           item.subtype === "status" && item.status === "compacting";
         const isError = item.subtype === "error";
-        const icon = isError ? "!" : "⟳";
+        const isWarning = item.subtype === "warning";
+        const icon = isError ? "!" : isWarning ? "⚠" : "⟳";
         return (
           <div
-            className={`system-message ${isCompacting ? "system-message-compacting" : ""} ${isError ? "system-message-error" : ""}`}
+            className={`system-message ${isCompacting ? "system-message-compacting" : ""} ${isError ? "system-message-error" : ""} ${isWarning ? "system-message-warning" : ""}`}
           >
             <span
               className={`system-message-icon ${isCompacting ? "spinning" : ""}`}
             >
               {icon}
             </span>
-            <span className="system-message-text">{item.content}</span>
+            <span className="system-message-text">
+              {item.subtype === "compact_boundary"
+                ? (i18n?.t("sessionDisplayCompaction") ?? item.content)
+                : item.content}
+            </span>
           </div>
         );
       }
+
+      case "codex_native_item":
+        return <CodexNativeItemBlock item={item} />;
 
       default:
         return null;

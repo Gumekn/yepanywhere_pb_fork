@@ -49,14 +49,6 @@ export function getLocaleLabel(
       return t("localeNameEn");
     case "zh-CN":
       return t("localeNameZhCn");
-    case "es":
-      return t("localeNameEs");
-    case "fr":
-      return t("localeNameFr");
-    case "de":
-      return t("localeNameDe");
-    case "ja":
-      return t("localeNameJa");
   }
 }
 
@@ -69,18 +61,6 @@ export function getSettingsCategories(
       label: t("settingsAppearanceTitle"),
       icon: "🎨",
       description: t("settingsAppearanceDescription"),
-    },
-    {
-      id: "model",
-      label: t("settingsModelTitle"),
-      icon: "🧠",
-      description: t("settingsModelDescription"),
-    },
-    {
-      id: "agent-context",
-      label: t("settingsAgentContextTitle"),
-      icon: "📋",
-      description: t("settingsAgentContextDescription"),
     },
     {
       id: "library",
@@ -119,10 +99,10 @@ export function getSettingsCategories(
       description: t("settingsProvidersDescription"),
     },
     {
-      id: "remote-executors",
-      label: t("settingsRemoteExecutorsTitle"),
-      icon: "🖥️",
-      description: t("settingsRemoteExecutorsDescription"),
+      id: "feishu-authorization",
+      label: t("feishuAuthTitle"),
+      icon: "🔗",
+      description: t("feishuAuthDescription"),
     },
     {
       id: "source-control",
@@ -137,17 +117,6 @@ export function getSettingsCategories(
       description: t("settingsAboutDescription"),
     },
   ];
-}
-
-export function getEmulatorCategory(
-  t: (key: string) => string,
-): SettingsCategory {
-  return {
-    id: "emulator",
-    label: t("settingsEmulatorTitle"),
-    icon: "🤖",
-    description: t("settingsEmulatorDescription"),
-  };
 }
 
 export function getDevelopmentCategory(

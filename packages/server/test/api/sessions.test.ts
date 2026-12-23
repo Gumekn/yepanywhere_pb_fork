@@ -134,6 +134,39 @@ describe("Sessions API", () => {
       expect(json.processId).toBeDefined();
     });
 
+    it("starts the displayed Claude default with an explicit Sonnet model", async () => {
+      mockSdk.addScenario(createMockScenario("new-session", "Hello!"));
+      const { app, supervisor } = createApp({
+        sdk: mockSdk,
+        projectsDir: testDir,
+      });
+      const startSession = vi.spyOn(supervisor, "startSession");
+
+      const res = await app.request(`/api/projects/${projectId}/sessions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Yep-Anywhere": "true",
+        },
+        body: JSON.stringify({
+          message: "hello",
+          provider: "claude",
+          model: "default",
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      expect(startSession).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ text: "hello" }),
+        undefined,
+        expect.objectContaining({
+          model: "sonnet",
+          providerName: "claude",
+        }),
+      );
+    });
+
     it("accepts permission mode parameter", async () => {
       mockSdk.addScenario(createMockScenario("new-session", "Hello!"));
       const { app } = createApp({ sdk: mockSdk, projectsDir: testDir });
@@ -340,10 +373,15 @@ describe("Sessions API", () => {
       expect(json.processId).toBeDefined();
     });
 
-    it("passes Codex rollbackNumTurns when resuming an edited Codex prompt", async () => {
+    it("forks edited Codex prompts immediately and persists child lineage", async () => {
       const sessionMetadataService = {
         getProvider: vi.fn(() => "codex"),
         getExecutor: vi.fn(() => undefined),
+        getMetadata: vi.fn(() => undefined),
+        setEditForkMetadata: vi.fn(async () => undefined),
+        setProvider: vi.fn(async () => undefined),
+        setCreatedBy: vi.fn(async () => undefined),
+        setProjectLocation: vi.fn(async () => undefined),
       };
       const { app, supervisor } = createApp({
         sdk: mockSdk,
@@ -355,6 +393,7 @@ describe("Sessions API", () => {
         .spyOn(supervisor, "resumeSession")
         .mockResolvedValue({
           id: "process-codex",
+          sessionId: "thread-codex-child",
           permissionMode: "default",
           modeVersion: 0,
         } as unknown as Awaited<ReturnType<typeof supervisor.resumeSession>>);
@@ -370,11 +409,20 @@ describe("Sessions API", () => {
           body: JSON.stringify({
             message: "q2-1",
             rollbackNumTurns: 2,
+            rollbackTarget: {
+              messageId: "user-q2-turn-q2",
+              text: "q2",
+            },
           }),
         },
       );
 
       expect(res.status).toBe(200);
+      await expect(res.json()).resolves.toMatchObject({
+        sessionId: "thread-codex-child",
+        forkParentSessionId: "sess-existing",
+        processId: "process-codex",
+      });
       expect(resumeSpy).toHaveBeenCalledWith(
         "sess-existing",
         expect.any(String),
@@ -384,6 +432,14 @@ describe("Sessions API", () => {
           providerName: "codex",
           rollbackNumTurns: 2,
           resumeSessionAt: undefined,
+        }),
+        { requireImmediate: true },
+      );
+      expect(sessionMetadataService.setEditForkMetadata).toHaveBeenCalledWith(
+        "thread-codex-child",
+        expect.objectContaining({
+          forkParentSessionId: "sess-existing",
+          forkTargetMessageId: "user-q2-turn-q2",
         }),
       );
     });
@@ -434,6 +490,178 @@ describe("Sessions API", () => {
           rollbackNumTurns: undefined,
           resumeSessionAt: "parent-uuid",
         }),
+      );
+    });
+
+    it("returns 410 when persisted metadata names the retired provider", async () => {
+      const sessionMetadataService = {
+        getPersistedProvider: vi.fn(() => "opencode"),
+        getProvider: vi.fn(() => undefined),
+      };
+      const { app, supervisor } = createApp({
+        sdk: mockSdk,
+        projectsDir: testDir,
+        sessionMetadataService:
+          sessionMetadataService as unknown as SessionMetadataService,
+      });
+      const resumeSpy = vi
+        .spyOn(supervisor, "resumeSession")
+        .mockRejectedValue(new Error("must not start"));
+
+      const res = await app.request(
+        `/api/projects/${projectId}/sessions/sess-existing/resume`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Yep-Anywhere": "true",
+          },
+          body: JSON.stringify({
+            message: "continue legacy session",
+          }),
+        },
+      );
+
+      expect(res.status).toBe(410);
+      await expect(res.json()).resolves.toMatchObject({
+        error: "OpenCode provider has been retired",
+        code: "provider_retired",
+      });
+      expect(resumeSpy).not.toHaveBeenCalled();
+    });
+
+    it("returns the Pi fork id and records edit-fork lineage", async () => {
+      const sessionMetadataService = {
+        getProvider: vi.fn(() => "pi"),
+        getExecutor: vi.fn(() => undefined),
+        setProvider: vi.fn(async () => undefined),
+        setForkParentSessionId: vi.fn(async () => undefined),
+        setCreatedBy: vi.fn(async () => undefined),
+        setProjectLocation: vi.fn(async () => undefined),
+      };
+      const { app, supervisor } = createApp({
+        sdk: mockSdk,
+        projectsDir: testDir,
+        sessionMetadataService:
+          sessionMetadataService as unknown as SessionMetadataService,
+      });
+      const resumeSpy = vi
+        .spyOn(supervisor, "resumeSession")
+        .mockResolvedValue({
+          id: "process-pi-fork",
+          sessionId: "ses_pi_fork",
+          permissionMode: "acceptEdits",
+          modeVersion: 3,
+        } as unknown as Awaited<ReturnType<typeof supervisor.resumeSession>>);
+
+      const res = await app.request(
+        `/api/projects/${projectId}/sessions/sess-existing/resume`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Yep-Anywhere": "true",
+          },
+          body: JSON.stringify({
+            message: "edited Pi prompt",
+            mode: "acceptEdits",
+            resumeSessionAt: "msg_pi_user",
+          }),
+        },
+      );
+
+      expect(res.status).toBe(200);
+      await expect(res.json()).resolves.toMatchObject({
+        sessionId: "ses_pi_fork",
+        forkParentSessionId: "sess-existing",
+        processId: "process-pi-fork",
+      });
+      expect(resumeSpy).toHaveBeenCalledWith(
+        "sess-existing",
+        expect.any(String),
+        expect.objectContaining({ text: "edited Pi prompt" }),
+        "acceptEdits",
+        expect.objectContaining({
+          providerName: "pi",
+          resumeSessionAt: "msg_pi_user",
+          rollbackNumTurns: undefined,
+        }),
+        { requireImmediate: true },
+      );
+      expect(sessionMetadataService.setProvider).toHaveBeenCalledWith(
+        "ses_pi_fork",
+        "pi",
+      );
+      expect(
+        sessionMetadataService.setForkParentSessionId,
+      ).toHaveBeenCalledWith("ses_pi_fork", "sess-existing");
+    });
+
+    it("returns the Antigravity fork id and records the replaced prompt", async () => {
+      const sessionMetadataService = {
+        getProvider: vi.fn(() => "agy"),
+        getMetadata: vi.fn(() => ({ customTitle: "Pong family" })),
+        getExecutor: vi.fn(() => undefined),
+        setProvider: vi.fn(async () => undefined),
+        setEditForkMetadata: vi.fn(async () => undefined),
+        setCreatedBy: vi.fn(async () => undefined),
+        setProjectLocation: vi.fn(async () => undefined),
+      };
+      const { app, supervisor } = createApp({
+        sdk: mockSdk,
+        projectsDir: testDir,
+        sessionMetadataService:
+          sessionMetadataService as unknown as SessionMetadataService,
+      });
+      const resumeSpy = vi
+        .spyOn(supervisor, "resumeSession")
+        .mockResolvedValue({
+          id: "process-agy-fork",
+          sessionId: "agy-fork-conversation",
+          permissionMode: "default",
+          modeVersion: 1,
+        } as unknown as Awaited<ReturnType<typeof supervisor.resumeSession>>);
+      const boundary = "agy-sess-existing-step-8";
+
+      const res = await app.request(
+        `/api/projects/${projectId}/sessions/sess-existing/resume`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Yep-Anywhere": "true",
+          },
+          body: JSON.stringify({
+            message: "edited agy prompt",
+            resumeSessionAt: boundary,
+          }),
+        },
+      );
+
+      expect(res.status).toBe(200);
+      await expect(res.json()).resolves.toMatchObject({
+        sessionId: "agy-fork-conversation",
+        forkParentSessionId: "sess-existing",
+      });
+      expect(resumeSpy).toHaveBeenCalledWith(
+        "sess-existing",
+        expect.any(String),
+        expect.objectContaining({ text: "edited agy prompt" }),
+        undefined,
+        expect.objectContaining({
+          providerName: "agy",
+          resumeSessionAt: boundary,
+        }),
+        { requireImmediate: true },
+      );
+      expect(sessionMetadataService.setEditForkMetadata).toHaveBeenCalledWith(
+        "agy-fork-conversation",
+        {
+          forkParentSessionId: "sess-existing",
+          forkTargetMessageId: boundary,
+          forkFamilyTitle: "Pong family",
+          forkFamilyFullTitle: "Pong family",
+        },
       );
     });
 
@@ -697,6 +925,59 @@ describe("Sessions API", () => {
       expect(json.error).toBe("Invalid request ID or no pending request");
     });
 
+    it("rejects an unanswered question without consuming the pending request", async () => {
+      const requestId = `question-${Date.now()}`;
+      mockSdk.addScenario({
+        messages: [
+          { type: "system", subtype: "init", session_id: "sess-question" },
+          {
+            type: "system",
+            subtype: "input_request",
+            input_request: {
+              id: requestId,
+              type: "question",
+              prompt: "Choose an option",
+            },
+          },
+        ],
+        delayMs: 5,
+      });
+      const { app } = createApp({ sdk: mockSdk, projectsDir: testDir });
+      const startRes = await app.request(
+        `/api/projects/${projectId}/sessions`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Yep-Anywhere": "true",
+          },
+          body: JSON.stringify({ message: "hello" }),
+        },
+      );
+      const { sessionId } = await startRes.json();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      const unanswered = await app.request(`/api/sessions/${sessionId}/input`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Yep-Anywhere": "true",
+        },
+        body: JSON.stringify({ requestId, response: "approve" }),
+      });
+      expect(unanswered.status).toBe(400);
+      await expect(unanswered.json()).resolves.toEqual({
+        error: "Question response is missing 1 required answer",
+      });
+
+      const pending = await app.request(
+        `/api/sessions/${sessionId}/pending-input`,
+      );
+      await expect(pending.json()).resolves.toMatchObject({
+        request: { id: requestId, type: "question" },
+      });
+    });
+
     it("accepts approve response with correct requestId", async () => {
       const requestId = `req-${Date.now()}`;
       // Create a session with tool approval
@@ -837,6 +1118,94 @@ describe("Sessions API", () => {
       expect(Array.isArray(json.messages)).toBe(true);
       expect(json.messages.length).toBeGreaterThan(0);
       expect(json.status).toBe("completed");
+    });
+
+    it("augments Edit renderer data in a persisted agent transcript", async () => {
+      const { app } = createApp({ sdk: mockSdk, projectsDir: testDir });
+      const records = [
+        {
+          type: "user",
+          uuid: "agent-user",
+          parentUuid: null,
+          message: { role: "user", content: "Edit the file" },
+        },
+        {
+          type: "assistant",
+          uuid: "agent-edit",
+          parentUuid: "agent-user",
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "agent-edit-tool",
+                name: "Edit",
+                input: {
+                  file_path: "src/agent.ts",
+                  changes: [
+                    {
+                      path: "src/agent.ts",
+                      kind: "update",
+                      diff: "@@ -1 +1 @@\n-before\n+after",
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+        {
+          type: "user",
+          uuid: "agent-edit-result",
+          parentUuid: "agent-edit",
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "agent-edit-tool",
+                content: "ok",
+              },
+            ],
+          },
+        },
+        {
+          type: "assistant",
+          uuid: "agent-final",
+          parentUuid: "agent-edit-result",
+          message: { role: "assistant", content: "Done" },
+        },
+        {
+          type: "result",
+          uuid: "agent-result",
+          parentUuid: "agent-final",
+          result: { type: "result" },
+        },
+      ];
+      await writeFile(
+        join(sessionDir, "agent-edit-agent.jsonl"),
+        `${records.map((record) => JSON.stringify(record)).join("\n")}\n`,
+      );
+
+      const res = await app.request(
+        `/api/projects/${projectId}/sessions/sess-existing/agents/edit-agent`,
+      );
+      const json = await res.json();
+      const edit = json.messages
+        .flatMap((message: { message?: { content?: unknown } }) =>
+          Array.isArray(message.message?.content)
+            ? message.message.content
+            : [],
+        )
+        .find(
+          (block: { type?: string; name?: string }) =>
+            block.type === "tool_use" && block.name === "Edit",
+        );
+
+      expect(res.status).toBe(200);
+      expect(edit.input._rawPatch).toContain("-before");
+      expect(edit.input._structuredPatch).toHaveLength(1);
+      expect(edit.input._diffHtml).toContain('class="line line-deleted"');
     });
 
     it("returns 200 with empty messages for unknown agent", async () => {

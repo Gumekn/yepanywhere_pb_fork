@@ -1,25 +1,23 @@
 // Provider abstraction types for multi-provider support
 import type {
+  BackgroundWorkItem,
   CodexMcpMode,
+  CodexServiceTier,
   ContextStatusSdkPayload,
+  LlmGatewaySessionConfig,
   ModelInfo,
   PermissionMode,
+  ProviderName,
+  SessionRetryStatus,
   SlashCommand,
 } from "@yep-anywhere/shared";
+import type { FeishuMcpConfig } from "../../channels/feishu/user-auth/mcp-gateway.js";
+import type { SideConversationControl } from "../../side-conversations/session.js";
 import type { MessageQueue } from "../messageQueue.js";
 import type { CanUseTool, SDKMessage, UserMessage } from "../types.js";
+import type { CodexSessionControls } from "./codex-controls.js";
 
-/**
- * Provider names - extensible for future providers.
- */
-export type ProviderName =
-  | "claude"
-  | "claude-ollama"
-  | "codex"
-  | "codex-oss"
-  | "gemini"
-  | "gemini-acp"
-  | "opencode";
+export type { ProviderName } from "@yep-anywhere/shared";
 
 /**
  * Authentication status for a provider.
@@ -41,6 +39,8 @@ export interface AuthStatus {
  * Options for starting a new agent session.
  */
 export interface StartSessionOptions {
+  /** Correlates provider startup logs for one create/resume attempt. */
+  startupId?: string;
   /** Working directory for the session */
   cwd: string;
   /** Initial message to send (optional - session can wait for message) */
@@ -48,16 +48,23 @@ export interface StartSessionOptions {
   /** Session ID to resume (optional) */
   resumeSessionId?: string;
   /**
-   * Rewind/edit: resume only up to (and including) this message UUID, branching
-   * the conversation in place. Used with resumeSessionId. Maps to the SDK
+   * Internal provenance proof that `resumeSessionId` came from a create-only
+   * Codex process which never accepted a user turn. Only that narrow case may
+   * replace an exact `no rollout found` response with a fresh thread.
+   */
+  allowMissingRolloutReplacement?: boolean;
+  /**
+   * Provider-native edit boundary used with resumeSessionId. Claude resumes
+   * through the supplied ancestor UUID; Pi and Antigravity fork before the
+   * supplied native user message ID. Maps to the provider's
    * `resumeSessionAt` option.
    */
   resumeSessionAt?: string;
   /**
-   * Drop this many trailing user turns before continuing the same provider
-   * session. Currently used by Codex app-server `thread/rollback`; other
-   * providers should ignore it unless they expose equivalent same-thread
-   * history control.
+   * Legacy wire name for the number of trailing source turns excluded by a
+   * source-preserving Codex edit fork. The provider creates a new thread with
+   * stable `thread/fork.lastTurnId` (or a fresh thread for the first prompt)
+   * and never mutates the source thread.
    */
   rollbackNumTurns?: number;
   /** Permission mode for tool approvals */
@@ -68,23 +75,61 @@ export interface StartSessionOptions {
   thinking?: import("@yep-anywhere/shared").ThinkingConfig;
   /** Effort level for response quality (undefined = SDK default) */
   effort?: import("@yep-anywhere/shared").EffortLevel;
+  /** Exact provider reasoning effort / gateway model variant. */
+  reasoningEffort?: string;
+  /** Initial Codex service tier; omitted preserves the provider default. */
+  serviceTier?: CodexServiceTier;
   /** Codex MCP profile. Only consumed by the Codex provider. */
   codexMcpMode?: CodexMcpMode;
+  /** Codex model source (Codex `model_provider`). Only consumed by Codex. */
+  codexModelProvider?: string;
+  /**
+   * Codex account id (isolated `CODEX_HOME`). Only consumed by Codex;
+   * undefined / "default" uses the machine-wide `~/.codex` login.
+   */
+  codexAccountId?: string;
+  /** Optional stable account key for per-account Codex event-spine rollout. */
+  codexEventAccountId?: string;
+  feishuMcpConfig?: FeishuMcpConfig;
+  /** Optional stable project key recorded on canonical Codex event envelopes. */
+  codexEventProjectId?: string;
+  /** Provider-neutral managed gateway settings. */
+  llmGatewayConfig?: LlmGatewaySessionConfig;
+  /**
+   * Gateway API key id this session runs on (see the server's
+   * `llm-gateways/gateway-keys.ts`). Only consumed by Pi; undefined uses each
+   * channel's environment key.
+   */
+  llmGatewayKeyId?: string;
   /** Tool approval callback */
   onToolApproval?: CanUseTool;
-  /** SSH host for remote execution (undefined = local) */
+  /**
+   * Provider retry/backoff notification.
+   *
+   * A provider that retries a failed request internally keeps the turn open,
+   * so nothing in the message stream distinguishes "thinking" from "waiting to
+   * retry after a 429". Providers that expose retry events report them here;
+   * `undefined` clears the state. This is a side channel on purpose: the
+   * message stream is replayed into the transcript, and backoff state is
+   * transient status, not conversation.
+   */
+  onRetryStatus?: (status: SessionRetryStatus | undefined) => void;
+  /** Configured SSH host for Claude remote execution. */
   executor?: string;
-  /** Environment variables to set on remote (for testing: CLAUDE_SESSIONS_DIR) */
-  remoteEnv?: Record<string, string>;
-  /** Global instructions to append to system prompt (from server settings) */
-  globalInstructions?: string;
 }
 
 /**
  * Result of starting an agent session.
  * This is the common interface all providers must return.
  */
+/** Options for a provider-native manual context compaction. */
+export interface CompactOptions {
+  /** Extra guidance for the compaction summary (Pi `customInstructions`). */
+  customInstructions?: string;
+}
+
 export interface AgentSession {
+  sideConversations?: SideConversationControl;
   /** Async iterator yielding SDK messages */
   iterator: AsyncIterableIterator<SDKMessage>;
   /** Message queue for sending messages to the agent */
@@ -93,15 +138,29 @@ export interface AgentSession {
   abort: () => void;
   /** Check if the underlying CLI process is still alive (undefined = not available) */
   isProcessAlive?: () => boolean;
+  /**
+   * True while the agent has background work that will wake it later
+   * (agy background commands and timers). Such an idle process is kept:
+   * stopping it would kill that work and the turn it would start.
+   */
+  hasPendingBackgroundWork?: () => boolean;
+  /** Structured details for active background work items, when available. */
+  getPendingBackgroundWork?: () => BackgroundWorkItem[];
+  /** Optional listener invoked when background work changes while idle. */
+  onBackgroundWorkChange?: (listener: () => void) => () => void;
   /** OS PID of the spawned agent child process (undefined if not available) */
   pid?: number | (() => number | undefined);
   /** Session ID if available immediately (some providers provide later via messages) */
   sessionId?: string;
   /**
    * Steer an active turn with additional user input.
-   * Returns true when steered immediately, false when caller should enqueue instead.
+   * A structured result can carry the provider-native turn accepted by the
+   * steer operation. Boolean results remain supported for providers without a
+   * stable turn identity.
    */
-  steer?: (message: UserMessage) => Promise<boolean>;
+  steer?: (message: UserMessage) => Promise<AgentSteerResult>;
+  /** Stable, capability-gated Codex app-server controls for this session. */
+  codexControls?: CodexSessionControls;
   /**
    * Change max thinking tokens without restarting the session.
    * Pass null to disable thinking mode.
@@ -130,6 +189,42 @@ export interface AgentSession {
    */
   setModel?: (model?: string) => Promise<void>;
   /**
+   * Change the provider-native permission/session mode without restarting.
+   * Providers that do not expose a native mode API may omit this. May return
+   * the effective mode when the provider had to fall back (e.g. `auto` -> `default`).
+   */
+  setPermissionMode?:
+    | ((mode: PermissionMode) => Promise<PermissionMode>)
+    | ((mode: PermissionMode) => Promise<void>);
+  /**
+   * Trigger a provider-native context compaction for this session
+   * (e.g. Pi `compact`). Providers without a compact capability
+   * omit this. Resolves once the compaction has finished.
+   */
+  compact?: (options?: CompactOptions) => Promise<void>;
+  /**
+   * Change the provider-native reasoning effort / thought level mid-session
+   * (e.g. Pi `set_thinking_level`). Providers without a mid-session
+   * level API omit this. Implementations must fail closed when the level is
+   * not supported by the session's current model.
+   */
+  setReasoningEffort?: (effort: string) => Promise<void>;
+  /**
+   * Read the provider-native session goal status (e.g. Codex
+   * `thread/goal`). The `response` field is the
+   * provider-rendered status text.
+   */
+  getGoal?: () => Promise<import("@yep-anywhere/shared").ProviderGoalState>;
+  /**
+   * Run a provider-native goal lifecycle action. `set`/`replace` require an
+   * objective and may start a model turn immediately (startedTurn) — that is
+   * the intended behavior of an explicit user action.
+   */
+  goalAction?: (
+    action: import("@yep-anywhere/shared").ProviderGoalAction,
+    objective?: string,
+  ) => Promise<import("@yep-anywhere/shared").ProviderGoalState>;
+  /**
    * Live context-window breakdown: how many tokens system prompt, tools,
    * skills, MCP servers, memory files, etc. each consume.
    * Returns null if the provider/SDK does not support it.
@@ -147,6 +242,13 @@ export interface AgentSession {
   } | null>;
 }
 
+export type AgentSteerResult =
+  | boolean
+  | {
+      accepted: boolean;
+      turnId?: string;
+    };
+
 /**
  * Agent provider interface.
  * All providers (Claude, Codex, Gemini, local) implement this interface.
@@ -158,8 +260,22 @@ export interface AgentProvider {
   readonly displayName: string;
   /** Whether this provider supports permission modes (default: true) */
   readonly supportsPermissionMode: boolean;
+  /** Non-empty permission modes with distinct provider behavior. */
+  readonly permissionModes?: readonly PermissionMode[];
   /** Whether this provider supports extended thinking toggle (default: true) */
   readonly supportsThinkingToggle: boolean;
+  /**
+   * Whether `thinking`, `effort` and `reasoningEffort` from StartSessionOptions
+   * shape the running process (default: true). Providers that encode reasoning
+   * in the model id ignore them, so a difference must not restart the process.
+   */
+  readonly usesReasoningLaunchSettings?: boolean;
+  /**
+   * Whether input sent during a turn waits until that turn ends (no steering;
+   * the session loop reads its queue between turns). Such input is held as
+   * deferred instead of being published as an already-started prompt.
+   */
+  readonly defersInputDuringTurn?: boolean;
   /** Whether this provider supports slash commands (default: false) */
   readonly supportsSlashCommands: boolean;
 
@@ -191,6 +307,12 @@ export interface AgentProvider {
    * Get available models for this provider.
    * For local providers (Codex with Ollama), this queries the local model list.
    * For cloud providers (Claude, Gemini), this returns a static list.
+   *
+   * Listing endpoints may set `waitForRefresh` to false so providers backed by
+   * a slow remote catalog can return cached or fallback metadata immediately
+   * and refresh it in the background.
    */
-  getAvailableModels(): Promise<ModelInfo[]>;
+  getAvailableModels(options?: {
+    waitForRefresh?: boolean;
+  }): Promise<ModelInfo[]>;
 }

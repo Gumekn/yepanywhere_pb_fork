@@ -10,15 +10,19 @@ import {
   Route,
   Routes,
   useLocation,
-  useParams,
 } from "react-router-dom";
 import { App } from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { initializeFontSize } from "./hooks/useFontSize";
+import { installMobileSafeAreaInset } from "./hooks/useMobileViewport";
 import { initializeTabSize } from "./hooks/useTabSize";
 import { initializeTheme } from "./hooks/useTheme";
+import { I18nProvider } from "./i18n";
 import { NavigationLayout } from "./layouts";
+import { startSessionPrefetch } from "./lib/sessionPrefetch";
+import { matchShareRoute } from "./lib/sessionShareLinks";
 import { armSplashSafety } from "./lib/splash";
+import "katex/dist/katex.min.css";
 import "./styles/index.css";
 
 const ActivityPage = lazy(() =>
@@ -38,6 +42,11 @@ const ArchivePage = lazy(() =>
 );
 const FilePage = lazy(() =>
   import("./pages/FilePage").then((module) => ({ default: module.FilePage })),
+);
+const UploadsPage = lazy(() =>
+  import("./pages/UploadsPage").then((module) => ({
+    default: module.UploadsPage,
+  })),
 );
 const GlobalSessionsPage = lazy(() =>
   import("./pages/GlobalSessionsPage").then((module) => ({
@@ -79,9 +88,22 @@ const SessionPage = lazy(() =>
     default: module.SessionPage,
   })),
 );
+const SessionLocatorPage = lazy(() =>
+  import("./pages/SessionLocatorPage").then((module) => ({
+    default: module.SessionLocatorPage,
+  })),
+);
 const TerminalPage = lazy(() =>
   import("./pages/TerminalPage").then((module) => ({
     default: module.TerminalPage,
+  })),
+);
+const CurlPage = lazy(() =>
+  import("./pages/CurlPage").then((module) => ({ default: module.CurlPage })),
+);
+const SharePage = lazy(() =>
+  import("./pages/SharePage").then((module) => ({
+    default: module.SharePage,
   })),
 );
 const SettingsLayout = lazy(() =>
@@ -96,30 +118,14 @@ function RedirectWithSearch({ to }: { to: string }) {
 }
 
 function LegacyDeviceRedirect() {
-  const location = useLocation();
-  const { deviceId } = useParams<{ deviceId?: string }>();
-  const searchParams = new URLSearchParams(location.search);
-
-  if (deviceId) {
-    searchParams.set("deviceId", deviceId);
-  }
-
-  const search = searchParams.toString();
-  return (
-    <Navigate
-      to={{
-        pathname: "/settings/emulator",
-        search: search ? `?${search}` : "",
-      }}
-      replace
-    />
-  );
+  return <Navigate to="/settings" replace />;
 }
 
 // Apply saved preferences before React renders to avoid flash
 initializeTheme();
 initializeFontSize();
 initializeTabSize();
+installMobileSafeAreaInset();
 
 // SSE activity stream connection is managed by useActivityBusConnection hook
 // in App.tsx, which connects only when authenticated (or auth is disabled)
@@ -128,71 +134,114 @@ initializeTabSize();
 // Remove trailing slash for BrowserRouter basename
 const basename = import.meta.env.BASE_URL.replace(/\/$/, "") || undefined;
 
+// Opened directly on a session (PWA relaunch, notification, reload): start the
+// first-paint reads and the session chunk now instead of after the router and
+// the lazy page have loaded.
+if (startSessionPrefetch(window.location, basename)) {
+  void import("./pages/SessionPage").catch(() => undefined);
+}
+
 const rootElement = document.getElementById("root");
 if (!rootElement) {
   throw new Error("Root element not found");
 }
 
-createRoot(rootElement).render(
+// Share links are opened by people with no account on this server. Render them
+// outside <App>, whose auth gate, activity stream and onboarding all assume an
+// owner session.
+const shareToken = matchShareRoute(window.location.pathname, basename);
+
+const shareRoot = shareToken ? (
   <Wrapper>
-    <ErrorBoundary>
-      <BrowserRouter basename={basename}>
-        <App>
+    <I18nProvider>
+      <ErrorBoundary>
+        <BrowserRouter basename={basename}>
           <Suspense fallback={null}>
-            <Routes>
-              <Route path="/" element={<Navigate to="/projects" replace />} />
-              {/* Login page (no layout wrapper) */}
-              <Route path="/login" element={<LoginPage />} />
-              {/* IMPORTANT: Keep routes in sync with remote-main.tsx — adding a route here? Add it there too! */}
-              <Route element={<NavigationLayout />}>
-                <Route path="/projects" element={<ProjectsPage />} />
-                <Route path="/sessions" element={<GlobalSessionsPage />} />
-                <Route path="/archive" element={<ArchivePage />} />
-                <Route path="/search" element={<SearchPage />} />
-                <Route path="/reports" element={<ReportsPage />} />
-                <Route path="/agents" element={<AgentsPage />} />
-                <Route path="/inbox" element={<InboxPage />} />
-                <Route path="/settings" element={<SettingsLayout />} />
-                <Route
-                  path="/settings/:category"
-                  element={<SettingsLayout />}
-                />
-                {/* Project-scoped pages */}
-                <Route
-                  path="/projects/:projectId"
-                  element={<Navigate to="/sessions" replace />}
-                />
-                <Route
-                  path="/git-status"
-                  element={<RedirectWithSearch to="/settings/source-control" />}
-                />
-                <Route path="/devices" element={<LegacyDeviceRedirect />} />
-                <Route
-                  path="/devices/:deviceId"
-                  element={<LegacyDeviceRedirect />}
-                />
-                <Route path="/terminal" element={<TerminalPage />} />
-                <Route
-                  path="/terminal/:terminalId"
-                  element={<TerminalPage />}
-                />
-                <Route path="/new-session" element={<NewSessionPage />} />
-                <Route
-                  path="/projects/:projectId/sessions/:sessionId"
-                  element={<SessionPage />}
-                />
-              </Route>
-              {/* File page has its own layout (no sidebar) */}
-              <Route path="/projects/:projectId/file" element={<FilePage />} />
-              {/* Activity page has its own layout */}
-              <Route path="/activity" element={<ActivityPage />} />
-            </Routes>
+            <SharePage token={shareToken} />
           </Suspense>
-        </App>
-      </BrowserRouter>
-    </ErrorBoundary>
-  </Wrapper>,
+        </BrowserRouter>
+      </ErrorBoundary>
+    </I18nProvider>
+  </Wrapper>
+) : null;
+
+const appRoot = (
+  <Wrapper>
+    <I18nProvider>
+      <ErrorBoundary>
+        <BrowserRouter basename={basename}>
+          <App>
+            <Suspense fallback={null}>
+              <Routes>
+                <Route path="/" element={<Navigate to="/projects" replace />} />
+                {/* Login page (no layout wrapper) */}
+                <Route path="/login" element={<LoginPage />} />
+                {/* IMPORTANT: Keep routes in sync with remote-main.tsx — adding a route here? Add it there too! */}
+                <Route element={<NavigationLayout />}>
+                  <Route path="/projects" element={<ProjectsPage />} />
+                  <Route path="/sessions" element={<GlobalSessionsPage />} />
+                  <Route path="/archive" element={<ArchivePage />} />
+                  <Route path="/uploads" element={<UploadsPage />} />
+                  <Route path="/search" element={<SearchPage />} />
+                  <Route path="/reports" element={<ReportsPage />} />
+                  <Route path="/curl" element={<CurlPage />} />
+                  <Route path="/agents" element={<AgentsPage />} />
+                  <Route path="/inbox" element={<InboxPage />} />
+                  <Route path="/settings" element={<SettingsLayout />} />
+                  <Route
+                    path="/settings/:category"
+                    element={<SettingsLayout />}
+                  />
+                  {/* Project-scoped pages */}
+                  <Route
+                    path="/projects/:projectId"
+                    element={<Navigate to="/sessions" replace />}
+                  />
+                  <Route
+                    path="/git-status"
+                    element={
+                      <RedirectWithSearch to="/settings/source-control" />
+                    }
+                  />
+                  <Route path="/devices" element={<LegacyDeviceRedirect />} />
+                  <Route
+                    path="/devices/:deviceId"
+                    element={<LegacyDeviceRedirect />}
+                  />
+                  <Route path="/terminal" element={<TerminalPage />} />
+                  <Route
+                    path="/terminal/:terminalId"
+                    element={<TerminalPage />}
+                  />
+                  <Route path="/new-session" element={<NewSessionPage />} />
+                  <Route
+                    path="/projects/:projectId/sessions/:sessionId"
+                    element={<SessionPage />}
+                  />
+                  {/* Bare session id: resolve its project, then redirect. */}
+                  <Route
+                    path="/sessions/:sessionId"
+                    element={<SessionLocatorPage />}
+                  />
+                </Route>
+                {/* File page has its own layout (no sidebar) */}
+                <Route
+                  path="/projects/:projectId/file"
+                  element={<FilePage />}
+                />
+                <Route path="/file" element={<FilePage />} />
+                {/* Activity page has its own layout */}
+                <Route path="/activity" element={<ActivityPage />} />
+              </Routes>
+            </Suspense>
+          </App>
+        </BrowserRouter>
+      </ErrorBoundary>
+    </I18nProvider>
+  </Wrapper>
 );
+
+createRoot(rootElement).render(shareRoot ?? appRoot);
 
 // Arm the splash safety timeout (max 6s). The splash is dismissed by
 // whichever first-paint screen calls useHideSplashOnReady(); this is just

@@ -1,4 +1,10 @@
-import { type SessionKind, sessionMatchesKind } from "@yep-anywhere/shared";
+import {
+  type BackgroundWorkItem,
+  type SessionKind,
+  collapseEditForkFamilies,
+  getSessionArchiveBlock,
+  sessionMatchesKind,
+} from "@yep-anywhere/shared";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type GlobalSessionItem,
@@ -9,6 +15,7 @@ import {
 import {
   type ProcessStateEvent,
   type SessionCreatedEvent,
+  type SessionIdChangedEvent,
   type SessionMetadataChangedEvent,
   type SessionSeenEvent,
   type SessionStatusEvent,
@@ -78,6 +85,33 @@ function mergeFetchedSession(
   return incoming;
 }
 
+/**
+ * Move a card announced under a provider's temporary ID onto its durable ID.
+ * When the durable card already arrived on its own, the temporary card is a
+ * duplicate of the same session and only lends it a title it may still lack.
+ */
+export function renameSessionEntry(
+  sessions: GlobalSessionItem[],
+  oldSessionId: string,
+  newSessionId: string,
+): GlobalSessionItem[] {
+  if (oldSessionId === newSessionId) return sessions;
+  const old = sessions.find((session) => session.id === oldSessionId);
+  if (!old) return sessions;
+  if (sessions.some((session) => session.id === newSessionId)) {
+    return sessions
+      .filter((session) => session.id !== oldSessionId)
+      .map((session) =>
+        session.id === newSessionId
+          ? mergeFetchedSession(old, session)
+          : session,
+      );
+  }
+  return sessions.map((session) =>
+    session.id === oldSessionId ? { ...session, id: newSessionId } : session,
+  );
+}
+
 function isBusyActivity(activity: GlobalSessionItem["activity"]): boolean {
   return (
     activity === "in-turn" ||
@@ -86,59 +120,36 @@ function isBusyActivity(activity: GlobalSessionItem["activity"]): boolean {
   );
 }
 
-function getArchiveBlockForActivity(
-  ownership: GlobalSessionItem["ownership"],
-  activity: GlobalSessionItem["activity"],
-): Partial<
-  Pick<
-    NonNullable<GlobalSessionItem["runtime"]>,
-    "archiveBlockCode" | "archiveBlockReason"
-  >
-> {
-  if (activity === "waiting-input") {
-    return {
-      archiveBlockCode: "waiting_input",
-      archiveBlockReason:
-        "This session is waiting for input. Respond or stop it before archiving.",
-    };
-  }
-  if (activity === "hold") {
-    return {
-      archiveBlockCode: "agent_on_hold",
-      archiveBlockReason:
-        "This session is on hold. Resume or stop it before archiving.",
-    };
-  }
-  if (activity === "in-turn") {
-    return {
-      archiveBlockCode: "agent_in_turn",
-      archiveBlockReason:
-        "This session is currently running. Wait for it to finish or stop it before archiving.",
-    };
-  }
-  if (ownership.owner === "external") {
-    return {
-      archiveBlockCode: "external_active",
-      archiveBlockReason:
-        "This session is controlled by an active external process. Wait for it to finish before archiving.",
-    };
-  }
-  return {};
-}
-
 function updateRuntimeSnapshot(
   session: GlobalSessionItem,
   ownership: GlobalSessionItem["ownership"],
   activity: GlobalSessionItem["activity"],
+  hasPendingBackgroundWork = false,
+  backgroundWork?: BackgroundWorkItem[],
 ): GlobalSessionItem["runtime"] {
-  const isBusy = isBusyActivity(activity) || ownership.owner === "external";
-  const block = isBusy ? getArchiveBlockForActivity(ownership, activity) : {};
+  // Background work only counts for an owned process that is idle.
+  const background =
+    (hasPendingBackgroundWork || Boolean(backgroundWork?.length)) &&
+    ownership.owner === "self" &&
+    activity === "idle";
+  const isBusy =
+    isBusyActivity(activity) || ownership.owner === "external" || background;
+  const block = isBusy
+    ? getSessionArchiveBlock(ownership, activity, {
+        hasPendingBackgroundWork: background,
+      })
+    : {};
   return {
     ...session.runtime,
     ownership,
     activity,
     isBusy,
     hasResidentWorker: ownership.owner === "self" && activity === "idle",
+    hasPendingBackgroundWork: background || undefined,
+    backgroundWork:
+      background && backgroundWork && backgroundWork.length > 0
+        ? backgroundWork
+        : undefined,
     canArchive: !isBusy,
     archiveBlockCode: block.archiveBlockCode,
     archiveBlockReason: block.archiveBlockReason,
@@ -150,10 +161,16 @@ export interface UseGlobalSessionsOptions {
   searchQuery?: string;
   limit?: number;
   includeArchived?: boolean;
-  starred?: boolean;
   sessionKind?: SessionKind | null;
   excludeSessionKind?: SessionKind | null;
   includeStats?: boolean;
+  /** Append pinned sessions that fall outside the ordinary page limit. */
+  includePinned?: boolean;
+  /**
+   * Ask the server to keep at least one session per project that was active
+   * within the last N days, even when the global `limit` would drop it.
+   */
+  projectCoverageDays?: number;
   /** Skip initial fetch and live refetches while the consuming UI is hidden. */
   enabled?: boolean;
   /** Subscribe to live session activity and reconnect refreshes. */
@@ -178,10 +195,11 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
     searchQuery,
     limit,
     includeArchived,
-    starred,
     sessionKind,
     excludeSessionKind,
     includeStats = false,
+    includePinned = false,
+    projectCoverageDays,
     enabled = true,
     liveUpdates = true,
     metadataLiveUpdates = liveUpdates,
@@ -192,11 +210,19 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<Error | null>(null);
   const [hasMore, setHasMore] = useState(false);
+  const nextCursorRef = useRef<string | null>(null);
   const refetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingTitleRefetchTimersRef = useRef<
     Map<string, Set<ReturnType<typeof setTimeout>>>
   >(new Map());
   const latestFetchRef = useRef<(() => Promise<void>) | null>(null);
+  const latestRefreshSessionRef = useRef<
+    ((sessionId: string, projectId: string) => Promise<void>) | null
+  >(null);
+  const sessionRefreshTimersRef = useRef(
+    new Map<string, ReturnType<typeof setTimeout>>(),
+  );
+  const sessionRefreshesRef = useRef(new Map<string, { dirty: boolean }>());
   const latestRefreshStatsRef = useRef<(() => Promise<void>) | null>(null);
   const hasInitialLoadRef = useRef(false);
   const sessionsRef = useRef<GlobalSessionItem[]>([]);
@@ -210,10 +236,11 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
     searchQuery?: string;
     limit?: number;
     includeArchived?: boolean;
-    starred?: boolean;
     sessionKind?: SessionKind | null;
     excludeSessionKind?: SessionKind | null;
     includeStats?: boolean;
+    includePinned?: boolean;
+    projectCoverageDays?: number;
     enabled?: boolean;
   }>({});
 
@@ -255,10 +282,11 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
       lastFetchOptionsRef.current.projectId !== projectId ||
       lastFetchOptionsRef.current.searchQuery !== searchQuery ||
       lastFetchOptionsRef.current.includeArchived !== includeArchived ||
-      lastFetchOptionsRef.current.starred !== starred ||
       lastFetchOptionsRef.current.sessionKind !== sessionKind ||
       lastFetchOptionsRef.current.excludeSessionKind !== excludeSessionKind ||
       lastFetchOptionsRef.current.includeStats !== includeStats ||
+      lastFetchOptionsRef.current.includePinned !== includePinned ||
+      lastFetchOptionsRef.current.projectCoverageDays !== projectCoverageDays ||
       lastFetchOptionsRef.current.enabled !== enabled;
 
     if (optionsChanged) {
@@ -270,10 +298,11 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
       searchQuery,
       limit,
       includeArchived,
-      starred,
       sessionKind,
       excludeSessionKind,
       includeStats,
+      includePinned,
+      projectCoverageDays,
       enabled,
     };
 
@@ -289,10 +318,11 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
         q: searchQuery || undefined,
         limit,
         includeArchived,
-        starred,
         includeStats: false,
         kind: sessionKind ?? undefined,
         excludeKind: excludeSessionKind ?? undefined,
+        includePinned,
+        projectCoverageDays,
       });
 
       for (const session of data.sessions) {
@@ -329,6 +359,9 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
       }
 
       setHasMore(data.hasMore);
+      nextCursorRef.current = data.hasMore
+        ? (data.nextCursor ?? data.sessions.at(-1)?.updatedAt ?? null)
+        : null;
       if (!includeStats || projectId) {
         setStats(DEFAULT_STATS);
       }
@@ -343,129 +376,180 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
     searchQuery,
     limit,
     includeArchived,
-    starred,
     sessionKind,
     excludeSessionKind,
     includeStats,
+    includePinned,
+    projectCoverageDays,
     enabled,
     clearPendingTitleRefetch,
   ]);
   latestFetchRef.current = fetch;
 
-  const schedulePendingTitleRefetch = useCallback((sessionId: string) => {
-    if (pendingTitleRefetchTimersRef.current.has(sessionId)) return;
-
-    const timers = new Set<ReturnType<typeof setTimeout>>();
-    pendingTitleRefetchTimersRef.current.set(sessionId, timers);
-
-    for (const delayMs of PENDING_TITLE_REFETCH_DELAYS_MS) {
+  // Fixed windows coalesce bursts without postponing updates indefinitely.
+  // An in-flight request gets at most one follow-up when newer events arrive.
+  const queueSessionRefresh = useCallback(
+    (sessionId: string, refreshProjectId: string) => {
+      const pending = sessionRefreshesRef.current.get(sessionId);
+      if (pending) {
+        pending.dirty = true;
+        return;
+      }
+      if (sessionRefreshTimersRef.current.has(sessionId)) return;
       const timer = setTimeout(() => {
-        timers.delete(timer);
-        if (timers.size === 0) {
-          pendingTitleRefetchTimersRef.current.delete(sessionId);
-        }
-        void latestFetchRef.current?.();
-      }, delayMs);
-      timers.add(timer);
-    }
+        sessionRefreshTimersRef.current.delete(sessionId);
+        void latestRefreshSessionRef.current?.(sessionId, refreshProjectId);
+      }, REFETCH_DEBOUNCE_MS);
+      sessionRefreshTimersRef.current.set(sessionId, timer);
+    },
+    [],
+  );
+
+  const invalidateSessionRefresh = useCallback((sessionId: string) => {
+    const pending = sessionRefreshesRef.current.get(sessionId);
+    if (pending) pending.dirty = true;
   }, []);
+
+  const schedulePendingTitleRefetch = useCallback(
+    (sessionId: string, refreshProjectId: string) => {
+      if (pendingTitleRefetchTimersRef.current.has(sessionId)) return;
+
+      const timers = new Set<ReturnType<typeof setTimeout>>();
+      pendingTitleRefetchTimersRef.current.set(sessionId, timers);
+
+      for (const delayMs of PENDING_TITLE_REFETCH_DELAYS_MS) {
+        const timer = setTimeout(() => {
+          timers.delete(timer);
+          if (timers.size === 0) {
+            pendingTitleRefetchTimersRef.current.delete(sessionId);
+          }
+          void latestRefreshSessionRef.current?.(sessionId, refreshProjectId);
+        }, delayMs);
+        timers.add(timer);
+      }
+    },
+    [],
+  );
 
   const refreshSessionMetadata = useCallback(
     async (sessionId: string, refreshProjectId: string) => {
-      if (!enabled) return;
+      if (!enabled || (projectId && projectId !== refreshProjectId)) return;
+      if (searchQuery) {
+        await latestFetchRef.current?.();
+        return;
+      }
+      const pending = sessionRefreshesRef.current.get(sessionId);
+      if (pending) {
+        pending.dirty = true;
+        return;
+      }
+      const request = { dirty: false };
+      sessionRefreshesRef.current.set(sessionId, request);
 
       try {
         const data = await api.getSessionMetadata(refreshProjectId, sessionId);
+        // Hidden/unmounted lists and changed filters invalidate outstanding work.
+        // Never let a snapshot requested before a live event undo that event.
+        if (
+          sessionRefreshesRef.current.get(sessionId) !== request ||
+          request.dirty
+        )
+          return;
 
-        if (hasResolvedTitle(data.session)) {
+        // A temporary ID resolves to its durable session on the server.
+        const canonicalId = data.session.id || sessionId;
+        const aliased = canonicalId !== sessionId;
+        if (aliased || hasResolvedTitle(data.session)) {
           clearPendingTitleRefetch(sessionId);
         }
 
-        setSessions((prev) => {
-          let didUpdate = false;
-
-          const updated = prev.map((existing) => {
-            if (existing.id !== sessionId) return existing;
-            didUpdate = true;
-
-            const project = projectsRef.current.find(
-              (p) => p.id === data.session.projectId,
-            );
-            const refreshed: GlobalSessionItem = {
-              id: data.session.id,
-              title: data.session.title,
-              createdAt: data.session.createdAt,
-              updatedAt: data.session.updatedAt,
-              messageCount: data.session.messageCount,
-              userQuestions: data.session.userQuestions,
-              provider: data.session.provider,
-              projectId: data.session.projectId,
-              projectName:
-                existing.projectName ?? project?.name ?? data.session.projectId,
-              ownership: data.ownership,
-              runtime: data.runtime ?? data.session.runtime ?? existing.runtime,
-              pendingInputType:
-                data.session.pendingInputType ??
-                (data.ownership.owner === "none"
-                  ? undefined
-                  : existing.pendingInputType),
-              activity:
-                data.session.runtime?.activity ??
-                data.runtime?.activity ??
-                data.session.activity ??
-                (data.ownership.owner === "none"
-                  ? undefined
-                  : existing.activity),
-              hasUnread: data.session.hasUnread ?? existing.hasUnread,
-              customTitle: data.session.customTitle,
-              aiTitle: data.session.aiTitle,
-              isArchived: data.session.isArchived ?? false,
-              isStarred: data.session.isStarred ?? false,
-              executor: data.session.executor ?? existing.executor,
-              createdBy: data.session.createdBy ?? existing.createdBy,
-              originator: data.session.originator ?? existing.originator,
-              source: data.session.source ?? existing.source,
-              contextUsage: data.session.contextUsage ?? existing.contextUsage,
-              model: data.session.model ?? existing.model,
-              reasoningEffort:
-                data.session.reasoningEffort ?? existing.reasoningEffort,
-              serviceTier: data.session.serviceTier ?? existing.serviceTier,
-            };
-
-            return mergeFetchedSession(existing, refreshed);
-          });
-
-          if (!didUpdate) return prev;
-
-          return updated.filter((session) =>
-            matchesSessionKindFilters(session, {
+        setSessions((current) => {
+          const prev = aliased
+            ? renameSessionEntry(current, sessionId, canonicalId)
+            : current;
+          const existing = prev.find((session) => session.id === canonicalId);
+          const project = projectsRef.current.find(
+            (p) => p.id === data.session.projectId,
+          );
+          const refreshed: GlobalSessionItem = {
+            ...existing,
+            ...data.session,
+            projectName:
+              existing?.projectName ?? project?.name ?? data.session.projectId,
+            ownership: data.ownership,
+            customTitle: data.session.customTitle,
+            aiTitle: data.session.aiTitle,
+            runtime: data.runtime ?? data.session.runtime,
+            activity:
+              data.runtime?.activity ??
+              data.session.runtime?.activity ??
+              data.session.activity,
+            pendingInputType: data.session.pendingInputType,
+            hasUnread: data.session.hasUnread ?? existing?.hasUnread,
+            isArchived: data.session.isArchived ?? false,
+            isStarred: data.session.isStarred ?? false,
+            isProviderPinned: data.session.isProviderPinned,
+            lastTurnStatus: data.session.lastTurnStatus,
+            lastErrorMessage: data.session.lastErrorMessage,
+            retryStatus: data.session.retryStatus,
+          };
+          const next = existing
+            ? mergeFetchedSession(existing, refreshed)
+            : refreshed;
+          const matches =
+            (includeArchived || !next.isArchived) &&
+            matchesSessionKindFilters(next, {
               sessionKind,
               excludeSessionKind,
-            }),
+            });
+          if (!matches)
+            return existing
+              ? prev.filter((session) => session.id !== canonicalId)
+              : prev;
+          if (!existing) return collapseEditForkFamilies([next, ...prev]);
+          return collapseEditForkFamilies(
+            prev.map((session) =>
+              session.id === canonicalId ? next : session,
+            ),
           );
         });
       } catch {
-        void latestFetchRef.current?.();
+        // Keep the last usable card. A later event/title retry or explicit
+        // refresh can recover; a failed single lookup must not fan out globally.
+      } finally {
+        if (sessionRefreshesRef.current.get(sessionId) === request) {
+          sessionRefreshesRef.current.delete(sessionId);
+          if (request.dirty) queueSessionRefresh(sessionId, refreshProjectId);
+        }
       }
     },
-    [clearPendingTitleRefetch, enabled, excludeSessionKind, sessionKind],
+    [
+      clearPendingTitleRefetch,
+      enabled,
+      projectId,
+      searchQuery,
+      includeArchived,
+      excludeSessionKind,
+      sessionKind,
+      queueSessionRefresh,
+    ],
   );
+  latestRefreshSessionRef.current = refreshSessionMetadata;
 
   // Load more sessions (pagination)
   const loadMore = useCallback(async () => {
     if (!enabled || !hasMore || sessions.length === 0) return;
 
-    const lastSession = sessions[sessions.length - 1];
-    if (!lastSession) return;
+    const nextCursor = nextCursorRef.current;
+    if (!nextCursor) return;
 
     try {
       const data = await api.getGlobalSessions({
         project: projectId ?? undefined,
         q: searchQuery || undefined,
         limit,
-        after: lastSession.updatedAt,
+        after: nextCursor,
         includeArchived,
-        starred,
         includeStats: false,
         kind: sessionKind ?? undefined,
         excludeKind: excludeSessionKind ?? undefined,
@@ -475,10 +559,13 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
         // Deduplicate when appending
         const existingIds = new Set(prev.map((s) => s.id));
         const newSessions = data.sessions.filter((s) => !existingIds.has(s.id));
-        return [...prev, ...newSessions];
+        return collapseEditForkFamilies([...prev, ...newSessions]);
       });
 
       setHasMore(data.hasMore);
+      nextCursorRef.current = data.hasMore
+        ? (data.nextCursor ?? data.sessions.at(-1)?.updatedAt ?? null)
+        : null;
     } catch (err) {
       setError(err instanceof Error ? err : new Error(String(err)));
     }
@@ -489,7 +576,6 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
     searchQuery,
     limit,
     includeArchived,
-    starred,
     sessionKind,
     excludeSessionKind,
     enabled,
@@ -511,48 +597,108 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
   }, [fetch]);
 
   // Handle session ownership changes
-  const handleSessionStatusChange = useCallback((event: SessionStatusEvent) => {
-    setSessions((prev) =>
-      prev.map((session) => {
-        if (session.id !== event.sessionId) return session;
-        const activity =
-          event.ownership.owner === "none" ? undefined : session.activity;
-        return {
-          ...session,
-          ownership: event.ownership,
-          pendingInputType:
+  const handleSessionStatusChange = useCallback(
+    (event: SessionStatusEvent) => {
+      if (!enabled || (projectId && event.projectId !== projectId)) return;
+      invalidateSessionRefresh(event.sessionId);
+      if (
+        !sessionsRef.current.some((session) => session.id === event.sessionId)
+      ) {
+        if (searchQuery) debouncedRefetch();
+        else queueSessionRefresh(event.sessionId, event.projectId);
+        return;
+      }
+      if (event.ownership.owner === "none") {
+        queueSessionRefresh(event.sessionId, event.projectId);
+      }
+      setSessions((prev) =>
+        prev.map((session) => {
+          if (session.id !== event.sessionId) return session;
+          const activity =
             event.ownership.owner === "none"
               ? undefined
-              : session.pendingInputType,
-          activity,
-          runtime: updateRuntimeSnapshot(session, event.ownership, activity),
-        };
-      }),
-    );
-  }, []);
+              : (event.activity ?? session.activity);
+          return {
+            ...session,
+            ownership: event.ownership,
+            pendingInputType:
+              event.ownership.owner === "none"
+                ? undefined
+                : session.pendingInputType,
+            activity,
+            runtime: updateRuntimeSnapshot(
+              session,
+              event.ownership,
+              activity,
+              session.runtime?.hasPendingBackgroundWork,
+              session.runtime?.backgroundWork,
+            ),
+          };
+        }),
+      );
+    },
+    [
+      enabled,
+      projectId,
+      searchQuery,
+      debouncedRefetch,
+      invalidateSessionRefresh,
+      queueSessionRefresh,
+    ],
+  );
 
   // Handle process state changes
-  const handleProcessStateChange = useCallback((event: ProcessStateEvent) => {
-    setSessions((prev) =>
-      prev.map((session) => {
-        if (session.id !== event.sessionId) return session;
-        const pendingInputType =
-          event.activity === "waiting-input"
-            ? (event.pendingInputType ?? session.pendingInputType)
-            : undefined;
-        return {
-          ...session,
-          activity: event.activity,
-          pendingInputType,
-          runtime: updateRuntimeSnapshot(
-            session,
-            session.ownership,
-            event.activity,
-          ),
-        };
-      }),
-    );
-  }, []);
+  const handleProcessStateChange = useCallback(
+    (event: ProcessStateEvent) => {
+      if (!enabled || (projectId && event.projectId !== projectId)) return;
+      invalidateSessionRefresh(event.sessionId);
+      if (
+        !sessionsRef.current.some((session) => session.id === event.sessionId)
+      ) {
+        if (searchQuery) debouncedRefetch();
+        else queueSessionRefresh(event.sessionId, event.projectId);
+        return;
+      }
+      // A terminal activity event contains no updatedAt, usage or unread
+      // summary. Reconcile this card even when no session-updated event follows
+      // (notably with an external runtime). The queue coalesces duplicate ends.
+      if (event.activity === "idle" || event.activity === "terminated") {
+        queueSessionRefresh(event.sessionId, event.projectId);
+      }
+      setSessions((prev) =>
+        prev.map((session) => {
+          if (session.id !== event.sessionId) return session;
+          const pendingInputType =
+            event.activity === "waiting-input"
+              ? (event.pendingInputType ?? session.pendingInputType)
+              : undefined;
+          return {
+            ...session,
+            activity: event.activity,
+            pendingInputType,
+            lastTurnStatus: event.lastTurnStatus,
+            lastErrorMessage: event.lastErrorMessage,
+            retryStatus: event.retryStatus,
+            runtime: updateRuntimeSnapshot(
+              session,
+              session.ownership,
+              event.activity,
+              event.hasPendingBackgroundWork,
+              event.backgroundWork,
+            ),
+          };
+        }),
+      );
+    },
+    [
+      enabled,
+      projectId,
+      searchQuery,
+      debouncedRefetch,
+      invalidateSessionRefresh,
+      queueSessionRefresh,
+    ],
+  );
 
   // Handle new session created
   const handleSessionCreated = useCallback(
@@ -561,9 +707,6 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
 
       // If we have a project filter, only add sessions from that project
       if (projectId && event.session.projectId !== projectId) return;
-
-      // If we have a starred filter, only add starred sessions
-      if (starred && !event.session.isStarred) return;
 
       if (
         !matchesSessionKindFilters(event.session, {
@@ -580,8 +723,10 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
         return;
       }
 
+      invalidateSessionRefresh(event.session.id);
+      if (!includeArchived && event.session.isArchived) return;
       if (needsPendingTitleRefetch(event.session)) {
-        schedulePendingTitleRefetch(event.session.id);
+        schedulePendingTitleRefetch(event.session.id, event.session.projectId);
       }
 
       setSessions((prev) => {
@@ -599,6 +744,8 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
         // Convert SessionSummary to GlobalSessionItem
         const globalSession: GlobalSessionItem = {
           id: event.session.id,
+          forkParentSessionId: event.session.forkParentSessionId,
+          forkFamilySessionIds: event.session.forkFamilySessionIds,
           title: event.session.title,
           createdAt: event.session.createdAt,
           updatedAt: event.session.updatedAt,
@@ -615,34 +762,77 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
           aiTitle: event.session.aiTitle,
           isArchived: event.session.isArchived,
           isStarred: event.session.isStarred,
+          isProviderPinned: event.session.isProviderPinned,
           createdBy: event.session.createdBy,
           originator: event.session.originator,
           source: event.session.source,
           contextUsage: event.session.contextUsage,
+          cumulativeUsage: event.session.cumulativeUsage,
+          compactCount: event.session.compactCount,
+          compactEvents: event.session.compactEvents,
           model: event.session.model,
           reasoningEffort: event.session.reasoningEffort,
           serviceTier: event.session.serviceTier,
+          lastTurnStatus: event.session.lastTurnStatus,
+          lastErrorMessage: event.session.lastErrorMessage,
         };
 
-        return [globalSession, ...prev];
+        return collapseEditForkFamilies([globalSession, ...prev]);
       });
     },
     [
       projectId,
       searchQuery,
-      starred,
       sessionKind,
       excludeSessionKind,
+      includeArchived,
       enabled,
       debouncedRefetch,
       schedulePendingTitleRefetch,
+      invalidateSessionRefresh,
+    ],
+  );
+
+  // A provider replaced the temporary ID this session was announced under.
+  // Without this the temporary card stays next to the durable one, frozen in
+  // the activity it had when the ID changed, until a full reload.
+  const handleSessionIdChanged = useCallback(
+    (event: SessionIdChangedEvent) => {
+      const { oldSessionId, newSessionId } = event;
+      if (!enabled || !oldSessionId || !newSessionId) return;
+      if (oldSessionId === newSessionId) return;
+      if (projectId && event.projectId !== projectId) return;
+      clearPendingTitleRefetch(oldSessionId);
+      invalidateSessionRefresh(oldSessionId);
+      if (!sessionsRef.current.some((session) => session.id === oldSessionId))
+        return;
+      setSessions((prev) =>
+        renameSessionEntry(prev, oldSessionId, newSessionId),
+      );
+      if (searchQuery) debouncedRefetch();
+      else queueSessionRefresh(newSessionId, event.projectId);
+    },
+    [
+      enabled,
+      projectId,
+      searchQuery,
+      clearPendingTitleRefetch,
+      invalidateSessionRefresh,
+      debouncedRefetch,
+      queueSessionRefresh,
     ],
   );
 
   // Handle session metadata changes
   const handleSessionMetadataChange = useCallback(
     (event: SessionMetadataChangedEvent) => {
-      if (!enabled) return;
+      if (
+        !enabled ||
+        (projectId && event.projectId && event.projectId !== projectId)
+      )
+        return;
+      invalidateSessionRefresh(event.sessionId);
+      const pinned = event.pinned ?? event.starred;
 
       if (event.title?.trim() || event.aiTitle?.trim()) {
         clearPendingTitleRefetch(event.sessionId);
@@ -663,69 +853,95 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
             ...session,
             ...(event.title !== undefined && { customTitle: nextCustomTitle }),
             ...(event.aiTitle !== undefined && { aiTitle: nextAiTitle }),
+            ...(event.model !== undefined && {
+              model: event.model.trim() || undefined,
+            }),
             ...(event.archived !== undefined && { isArchived: event.archived }),
-            ...(event.starred !== undefined && { isStarred: event.starred }),
+            ...(pinned !== undefined && { isStarred: pinned }),
           };
         });
 
-        const filtered = updated.filter((session) =>
-          matchesSessionKindFilters(session, {
-            sessionKind,
-            excludeSessionKind,
-          }),
+        const filtered = updated.filter(
+          (session) =>
+            (includeArchived || !session.isArchived) &&
+            matchesSessionKindFilters(session, {
+              sessionKind,
+              excludeSessionKind,
+            }),
         );
-
-        // If this hook has a starred filter, remove sessions that are no longer starred
-        if (starred && event.starred === false) {
-          return filtered.filter((s) => s.id !== event.sessionId);
-        }
 
         return filtered;
       });
 
       if (searchQuery) {
         debouncedRefetch();
-      } else if (existingSession && refreshProjectId) {
-        void refreshSessionMetadata(event.sessionId, refreshProjectId);
-      } else if (sessionKind || excludeSessionKind) {
+      } else if (refreshProjectId) {
+        queueSessionRefresh(event.sessionId, refreshProjectId);
+      } else if (
+        (includePinned && pinned !== undefined) ||
+        sessionKind ||
+        excludeSessionKind
+      ) {
         debouncedRefetch();
       }
     },
     [
-      starred,
+      includePinned,
+      includeArchived,
+      projectId,
       sessionKind,
       excludeSessionKind,
       searchQuery,
       enabled,
       debouncedRefetch,
       clearPendingTitleRefetch,
-      refreshSessionMetadata,
+      invalidateSessionRefresh,
+      queueSessionRefresh,
     ],
   );
 
   // Handle session seen events
-  const handleSessionSeen = useCallback((event: SessionSeenEvent) => {
-    setSessions((prev) =>
-      prev.map((session) => {
-        if (session.id !== event.sessionId) return session;
+  const handleSessionSeen = useCallback(
+    (event: SessionSeenEvent) => {
+      invalidateSessionRefresh(event.sessionId);
+      setSessions((prev) =>
+        prev.map((session) => {
+          if (session.id !== event.sessionId) return session;
 
-        return {
-          ...session,
-          hasUnread: event.timestamp === "",
-        };
-      }),
-    );
-  }, []);
+          return {
+            ...session,
+            hasUnread: event.timestamp === "",
+          };
+        }),
+      );
+    },
+    [invalidateSessionRefresh],
+  );
 
   // Handle session content updates (auto-generated title, messageCount, contextUsage)
   const handleSessionUpdated = useCallback(
     (event: SessionUpdatedEvent) => {
-      if (!enabled) return;
+      if (!enabled || (projectId && event.projectId !== projectId)) return;
+      invalidateSessionRefresh(event.sessionId);
+      if (searchQuery) {
+        debouncedRefetch();
+      } else if (
+        !sessionsRef.current.some(
+          (session) => session.id === event.sessionId,
+        ) ||
+        Object.keys(event).every((key) =>
+          ["type", "sessionId", "projectId", "timestamp", "trigger"].includes(
+            key,
+          ),
+        )
+      ) {
+        queueSessionRefresh(event.sessionId, event.projectId);
+      }
 
       if (event.title?.trim()) {
         clearPendingTitleRefetch(event.sessionId);
       } else if (event.title === null || event.messageCount === 0) {
-        schedulePendingTitleRefetch(event.sessionId);
+        schedulePendingTitleRefetch(event.sessionId, event.projectId);
       }
 
       setSessions((prev) => {
@@ -749,12 +965,27 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
             ...(event.contextUsage !== undefined && {
               contextUsage: event.contextUsage,
             }),
+            ...(event.cumulativeUsage !== undefined && {
+              cumulativeUsage: event.cumulativeUsage,
+            }),
+            ...(event.compactCount !== undefined && {
+              compactCount: event.compactCount,
+            }),
+            ...(event.compactEvents !== undefined && {
+              compactEvents: event.compactEvents,
+            }),
             ...(event.model !== undefined && { model: event.model }),
             ...(event.reasoningEffort !== undefined && {
               reasoningEffort: event.reasoningEffort,
             }),
             ...(event.serviceTier !== undefined && {
               serviceTier: event.serviceTier,
+            }),
+            ...(event.lastTurnStatus !== undefined && {
+              lastTurnStatus: event.lastTurnStatus ?? undefined,
+            }),
+            ...(event.lastErrorMessage !== undefined && {
+              lastErrorMessage: event.lastErrorMessage ?? undefined,
             }),
           };
         });
@@ -766,14 +997,14 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
           }),
         );
       });
-
-      if (sessionKind || excludeSessionKind) {
-        debouncedRefetch();
-      }
     },
     [
       clearPendingTitleRefetch,
       schedulePendingTitleRefetch,
+      invalidateSessionRefresh,
+      queueSessionRefresh,
+      projectId,
+      searchQuery,
       sessionKind,
       excludeSessionKind,
       enabled,
@@ -786,14 +1017,15 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
     enabled: enabled && (liveUpdates || metadataLiveUpdates),
     onSessionStatusChange: liveUpdates ? handleSessionStatusChange : undefined,
     onSessionCreated: liveUpdates ? handleSessionCreated : undefined,
+    onSessionIdChanged: liveUpdates ? handleSessionIdChanged : undefined,
     onProcessStateChange: liveUpdates ? handleProcessStateChange : undefined,
     onSessionMetadataChange: metadataLiveUpdates
       ? handleSessionMetadataChange
       : undefined,
-    // Seen/unread is a metadata-level change (like title/starred), not a
+    // Seen/unread is a metadata-level change (like title/pinned), not a
     // high-frequency process activity. Bind it to metadataLiveUpdates so the
-    // sidebar (liveUpdates=false, metadataLiveUpdates=true) still clears the
-    // unread dot via a single-item update instead of waiting for a full refetch.
+    // metadata-only consumers still clear the unread dot via a single-item
+    // update instead of waiting for a full refetch.
     onSessionSeen: metadataLiveUpdates ? handleSessionSeen : undefined,
     onSessionUpdated: liveUpdates ? handleSessionUpdated : undefined,
     onReconnect: liveUpdates ? handleReconnect : undefined,
@@ -814,9 +1046,14 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
     void refreshStats();
   }, [refreshStats]);
 
-  // Cleanup debounce timer
+  // Cancel work belonging to the old visible list, including late responses.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: these options define the lifetime of queued requests.
   useEffect(() => {
     return () => {
+      for (const timer of sessionRefreshTimersRef.current.values())
+        clearTimeout(timer);
+      sessionRefreshTimersRef.current.clear();
+      sessionRefreshesRef.current.clear();
       if (refetchTimerRef.current) {
         clearTimeout(refetchTimerRef.current);
       }
@@ -827,7 +1064,14 @@ export function useGlobalSessions(options: UseGlobalSessionsOptions = {}) {
       }
       pendingTitleRefetchTimersRef.current.clear();
     };
-  }, []);
+  }, [
+    enabled,
+    projectId,
+    searchQuery,
+    sessionKind,
+    excludeSessionKind,
+    includeArchived,
+  ]);
 
   return {
     sessions,
