@@ -40,6 +40,17 @@ function childEnv(environment: Record<string, string> = {}) {
   if (!("YEP_ANYWHERE_DATA_DIR" in environment)) {
     inherited.YEP_ANYWHERE_DATA_DIR = undefined;
   }
+  if (
+    !environment.USERDOMAIN &&
+    !environment.COMPUTERNAME &&
+    inherited.USERDOMAIN &&
+    inherited.COMPUTERNAME &&
+    inherited.USERDOMAIN.toUpperCase() !== inherited.COMPUTERNAME.toUpperCase()
+  ) {
+    // SSH local-account sessions report USERDOMAIN=WORKGROUP; task harnesses
+    // match the account against the machine's COMPUTERNAME domain.
+    inherited.USERDOMAIN = inherited.COMPUTERNAME;
+  }
   return { ...inherited, ...environment };
 }
 
