@@ -32,6 +32,16 @@ function psLiteral(value: string) {
   return `'${value.replaceAll("'", "''")}'`;
 }
 
+function childEnv(environment: Record<string, string> = {}) {
+  const inherited: NodeJS.ProcessEnv = { ...process.env };
+  // Vitest setup-env points YEP_ANYWHERE_DATA_DIR at an isolated temp dir;
+  // these Windows fixtures model a machine without deployment env overrides.
+  if (!("YEP_ANYWHERE_DATA_DIR" in environment)) {
+    inherited.YEP_ANYWHERE_DATA_DIR = undefined;
+  }
+  return { ...inherited, ...environment };
+}
+
 function runPowerShell(
   command: string,
   environment: Record<string, string> = {},
@@ -49,7 +59,7 @@ function runPowerShell(
         ],
         {
           cwd: repoRoot,
-          env: { ...process.env, ...environment },
+          env: childEnv(environment),
           stdio: ["ignore", "pipe", "pipe"],
         },
       );
@@ -2838,7 +2848,8 @@ function pnpm {
   if ($Arguments -contains 'build:bundle') {
     [IO.Directory]::CreateDirectory((Join-Path $env:YEP_BUNDLE_OUTPUT_DIR 'dist')) | Out-Null
     [IO.File]::WriteAllText((Join-Path $env:YEP_BUNDLE_OUTPUT_DIR 'dist/cli.js'), 'new')
-    [IO.File]::WriteAllText((Join-Path $env:YEP_BUNDLE_OUTPUT_DIR 'build-info.json'), '{"buildId":"build-new","gitCommit":"new"}')
+    $buildBasePath = if ($env:BASE_PATH) { $env:BASE_PATH } else { '' }
+    [IO.File]::WriteAllText((Join-Path $env:YEP_BUNDLE_OUTPUT_DIR 'build-info.json'), ('{"buildId":"build-new","gitCommit":"new","basePath":"' + $buildBasePath + '"}'))
     if ($env:YEP_TEST_SCENARIO -eq 'build-failure') { & cmd.exe /c exit 7; return }
   }
   & cmd.exe /c exit 0

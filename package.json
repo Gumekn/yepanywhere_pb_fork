@@ -47,7 +47,7 @@
     "bundle:verify": "tsx scripts/verify-runtime-bundle.ts",
     "bundle:verify:test": "node --test scripts/verify-runtime-bundle.test.mjs",
     "build:stable": "corepack pnpm --filter client build:stable",
-    "typecheck": "corepack pnpm --filter shared build && corepack pnpm -r --filter '!@yep-anywhere/mobile' exec tsc --noEmit",
+    "typecheck": "corepack pnpm --filter shared build && corepack pnpm -r --filter \"!@yep-anywhere/mobile\" exec tsc --noEmit",
     "test": "corepack pnpm -r test",
     "test:e2e": "corepack pnpm --filter client test:e2e",
     "test:codex-app-server-smoke": "tsx --conditions source scripts/smoke-codex-app-server.ts",

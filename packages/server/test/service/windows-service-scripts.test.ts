@@ -35,6 +35,14 @@ type CommandResult = {
   stderr: string;
 };
 
+function childEnv(environment: Record<string, string> = {}) {
+  const inherited: NodeJS.ProcessEnv = { ...process.env };
+  if (!("YEP_ANYWHERE_DATA_DIR" in environment)) {
+    inherited.YEP_ANYWHERE_DATA_DIR = undefined;
+  }
+  return { ...inherited, ...environment };
+}
+
 function psLiteral(value: string) {
   return `'${value.replaceAll("'", "''")}'`;
 }
@@ -55,7 +63,7 @@ function runPowerShellCommand(
       ],
       {
         cwd: repoRoot,
-        env: { ...process.env, ...environment },
+        env: childEnv(environment),
         stdio: ["ignore", "pipe", "pipe"],
       },
     );
@@ -324,55 +332,12 @@ Write-Output ('${marker}' + ($result | ConvertTo-Json -Compress))
     },
   );
 
-  it("交互菜单逐项分发全部选择并在 q 后退出", async () => {
-    const stateDir = await mkdtemp(path.join(tmpdir(), "yep-menu-dispatch-"));
-    tempDirs.push(stateDir);
-    const markerPath = path.join(stateDir, "menu.log");
-    const harness = `
-. ${psLiteral(yepScript)} help
-$global:choices = @('1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'd', 'h', 'q')
-$global:choiceIndex = 0
-function Add-MenuMarker([string]$value) {
-  [IO.File]::AppendAllText($env:YEP_TEST_MENU_MARKER, $value + [Environment]::NewLine)
-}
-function Read-Host { $choice = $global:choices[$global:choiceIndex]; $global:choiceIndex++; return $choice }
-function Cmd-StartDev { Add-MenuMarker 'start-dev'; return $true }
-function Cmd-StopDev { Add-MenuMarker 'stop-dev'; return $true }
-function Cmd-RestartDev { Add-MenuMarker 'restart-dev'; return $true }
-function Cmd-StartProd { Add-MenuMarker 'start-prod'; return $true }
-function Cmd-StopProd { Add-MenuMarker 'stop-prod'; return $true }
-function Cmd-RestartProd { Add-MenuMarker 'restart-prod'; return $true }
-function Cmd-Stop { Add-MenuMarker 'stop'; return $true }
-function Cmd-Status { Add-MenuMarker 'status'; return $true }
-function Cmd-Rebuild { Add-MenuMarker 'rebuild'; return $true }
-function Cmd-EnableAutostart { Add-MenuMarker 'enable-autostart'; return $true }
-function Cmd-DisableAutostart { Add-MenuMarker 'disable-autostart'; return $true }
-function Show-Help { Add-MenuMarker 'help' }
-Show-Menu
-Add-MenuMarker 'returned'
-`;
-
-    const result = await runPowerShellCommand(harness, {
-      YEP_TEST_MENU_MARKER: markerPath,
-    });
-    const markers = (await readFile(markerPath, "utf8")).trim().split(/\r?\n/);
+  it("无参数调用只显示帮助，不进入交互菜单", async () => {
+    const result = await runPowerShellCommand(`& ${psLiteral(yepScript)}`);
 
     expect(result.code, result.stderr || result.stdout).toBe(0);
-    expect(markers).toEqual([
-      "start-dev",
-      "stop-dev",
-      "restart-dev",
-      "start-prod",
-      "stop-prod",
-      "restart-prod",
-      "stop",
-      "status",
-      "rebuild",
-      "enable-autostart",
-      "disable-autostart",
-      "help",
-      "returned",
-    ]);
+    expect(result.stdout).toContain("服务进程管理");
+    expect(result.stdout).toContain("start-prod");
   });
 
   it("stop-dev 拒绝结束无法确认身份的端口占用进程", async () => {
@@ -2148,4 +2113,56 @@ function pnpm {
     );
     expect(result.stdout).not.toContain("__STOPPED__");
   });
+
+  it.each([
+    { name: "default-root", env: {}, expected: "/" },
+    {
+      name: "custom-base-path",
+      env: { YEP_DEPLOY_BASE_PATH: "/sub" },
+      expected: "/sub",
+    },
+  ])(
+    "暂存构建把 $name BasePath 作为 BASE_PATH 传给 pnpm build:bundle",
+    async ({ name, env, expected }) => {
+      const stateDir = await mkdtemp(
+        path.join(tmpdir(), `yep-deploy-basepath-${name}-`),
+      );
+      tempDirs.push(stateDir);
+      const harness = `
+function Test-Path { param($Path) return ([string]$Path -ne $env:YEP_SERVICE_CONFIG_PATH) }
+function Remove-Item { param($LiteralPath, [switch]$Recurse, [switch]$Force, $ErrorAction, $Path) }
+function netstat { Write-Output '  TCP    0.0.0.0:8022    0.0.0.0:0    LISTENING    4242' }
+function Get-Process { param($Id, $ErrorAction) return [pscustomobject]@{ Id = $Id; ProcessName = 'fake-prod' } }
+function Stop-Process { param($Id, [switch]$Force, $ErrorAction) Write-Output "__STOPPED__$Id" }
+function Start-Sleep { }
+function node {
+  Write-Output '0.4.29'
+  & cmd.exe /c exit 0
+}
+function pnpm {
+  param([Parameter(ValueFromRemainingArguments = $true)]$Arguments)
+  if ($Arguments -contains 'build:bundle') {
+    Write-Host "__BUILD_BASE_PATH__$env:BASE_PATH"
+    & cmd.exe /c exit 7
+  } else {
+    & cmd.exe /c exit 0
+  }
+}
+& ${psLiteral(deployScript)} --server-only --skip-checks
+`;
+      const result = await runPowerShellCommand(harness, {
+        ...env,
+        YEP_SERVICE_CONFIG_PATH: path.join(stateDir, "service-config.json"),
+      });
+      const outputLine = result.stdout
+        .split(/\r?\n/)
+        .find((line) => line.startsWith("__BUILD_BASE_PATH__"));
+      const buildBasePath =
+        outputLine?.slice("__BUILD_BASE_PATH__".length) ?? "";
+
+      expect(result.code).not.toBe(0);
+      expect(buildBasePath).toBe(expected);
+      expect(result.stdout).not.toContain("__STOPPED__");
+    },
+  );
 });

@@ -1087,43 +1087,6 @@ function Show-Help {
 "@
 }
 
-function Show-Menu {
-  while ($true) {
-    Write-Host ""
-    Write-Host "Yep Anywhere Windows 服务进程管理" -ForegroundColor Cyan
-    Write-Host "  1) 启动开发模式"
-    Write-Host "  2) 停止开发模式"
-    Write-Host "  3) 重启开发模式"
-    Write-Host "  4) 启动生产模式"
-    Write-Host "  5) 停止生产模式"
-    Write-Host "  6) 重启生产模式"
-    Write-Host "  7) 停止全部运行模式"
-    Write-Host "  8) 查看状态"
-    Write-Host "  9) 重构建生产模式"
-    Write-Host "  a) 启用登录自启动"
-    Write-Host "  d) 关闭登录自启动"
-    Write-Host "  h) 帮助"
-    Write-Host "  q) 退出"
-    $choice = Read-Host "请选择"
-    switch ($choice) {
-      "1" { Cmd-StartDev | Out-Null }
-      "2" { Cmd-StopDev | Out-Null }
-      "3" { Cmd-RestartDev | Out-Null }
-      "4" { Cmd-StartProd | Out-Null }
-      "5" { Cmd-StopProd | Out-Null }
-      "6" { Cmd-RestartProd | Out-Null }
-      "7" { Cmd-Stop | Out-Null }
-      "8" { Cmd-Status | Out-Null }
-      "9" { Cmd-Rebuild | Out-Null }
-      "a" { Cmd-EnableAutostart | Out-Null }
-      "d" { Cmd-DisableAutostart | Out-Null }
-      "h" { Show-Help }
-      "q" { return }
-      default { Write-WarningMessage "未知选项：$choice" }
-    }
-  }
-}
-
 $command = if ($args.Count -gt 0) { [string]$args[0] } else { "" }
 $commandArgs = if ($args.Count -gt 1) { @($args[1..($args.Count - 1)]) } else { @() }
 $success = $true
@@ -1141,7 +1104,7 @@ switch ($command) {
   "enable-autostart" { $success = Cmd-EnableAutostart }
   "disable-autostart" { $success = Cmd-DisableAutostart }
   "help" { Show-Help }
-  "" { Show-Menu }
+  "" { Show-Help }
   default {
     Write-ErrorMessage "未知命令：$command"
     Write-Host "可用命令：start-dev stop-dev restart-dev start-prod stop-prod restart-prod stop status rebuild enable-autostart disable-autostart help"

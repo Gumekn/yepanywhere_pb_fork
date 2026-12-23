@@ -99,8 +99,6 @@ $ProdStateFile = Join-Path $ProdLogDir "prod-process.json"
 $DoBuild = $true
 $DoRestart = $true
 $RunChecks = $true
-$RequestedServerWork = $true
-$ApkRequested = $false
 
 function Write-Info($message) { Write-Host "==> $message" -ForegroundColor Green }
 function Write-WarningMessage($message) { Write-Host "警告：$message" -ForegroundColor Yellow }
@@ -111,51 +109,30 @@ function Show-Usage {
   Write-Host @"
 Yep Anywhere Windows 部署
 
+部署 BasePath 取 YEP_DEPLOY_BASE_PATH 或 service-config.json 的 BasePath（默认 /）；
+暂存构建会把同一值作为 BASE_PATH 传给 pnpm build:bundle，保持前端资源路径一致。
+
 参数：
-  --server-only       完整检查、暂存构建、交换并重启生产模式
-  --restart-only      不构建，只通过计划任务重启现有生产 Bundle
+  --server-only       完整检查、暂存构建、交换并重启生产模式（默认行为）
+  --restart-only      不构建，只重启现有生产 Bundle
   --server-build-only 暂存构建并交换，但不启动生产模式
   --no-restart        构建后不启动生产模式
   --skip-checks       跳过 lint/typecheck（仍构建并校验 Bundle）
-  --codex-bridge-only / --claude-bridge-only
-                      兼容参数；为保持单一生命周期，将重启完整生产任务
+  -h, --help          显示帮助
 "@
 }
 
 foreach ($arg in $args) {
   switch ($arg) {
-    "--server-only" { $RequestedServerWork = $true }
+    "--server-only" { }
     "--restart-only" { $DoBuild = $false; $DoRestart = $true; $RunChecks = $false }
     "--server-build-only" { $DoBuild = $true; $DoRestart = $false }
     "--no-restart" { $DoRestart = $false }
     "--skip-checks" { $RunChecks = $false }
-    "--no-server" { $RequestedServerWork = $false }
-    "--codex-bridge-only" { $RequestedServerWork = $true; $DoBuild = $false; $DoRestart = $true; $RunChecks = $false }
-    "--claude-bridge-only" { $RequestedServerWork = $true; $DoBuild = $false; $DoRestart = $true; $RunChecks = $false }
-    "--restart-codex-bridge" { $RequestedServerWork = $true; $DoRestart = $true }
-    "--restart-claude-bridge" { $RequestedServerWork = $true; $DoRestart = $true }
-    "--preserve-codex-bridge" { }
-    "--no-apk" { $ApkRequested = $false }
-    "--apk-only" { $RequestedServerWork = $false; $ApkRequested = $true }
-    "--debug" { $ApkRequested = $true }
-    "--release" { $ApkRequested = $true }
-    "--no-install" { }
-    "--no-build" { $ApkRequested = $true }
-    "--device" { $ApkRequested = $true }
-    "--git-pull" { }
-    "-s" { $ApkRequested = $true }
     "-h" { Show-Usage; exit 0 }
     "--help" { Show-Usage; exit 0 }
     default { Write-ErrorMessage "未知参数：$arg"; exit 2 }
   }
-}
-
-if ($ApkRequested) {
-  Write-WarningMessage "Windows 工具链不支持本脚本构建 APK；已跳过。"
-}
-if (-not $RequestedServerWork) {
-  Write-Info "没有需要执行的服务端部署操作。"
-  exit 0
 }
 
 function Assert-LastExitCode($commandName) {
@@ -282,12 +259,14 @@ function Build-StagedBundle($stagingDir) {
 
   Push-Location $RepoRoot
   $previousOutput = $env:YEP_BUNDLE_OUTPUT_DIR
+  $previousBasePath = $env:BASE_PATH
   try {
     $version = node -p "require('./package.json').version"
     Assert-LastExitCode "读取项目版本"
     $env:NPM_VERSION = $version
     $env:YEP_BUNDLE_OUTPUT_DIR = $safeStaging
-    Write-Info "构建完整暂存 Bundle：$safeStaging"
+    $env:BASE_PATH = if ([string]::IsNullOrEmpty($ServerBasePath)) { "/" } else { $ServerBasePath }
+    Write-Info "构建完整暂存 Bundle：$safeStaging（BASE_PATH=$($env:BASE_PATH)）"
     & pnpm build:bundle | Out-Host
     Assert-LastExitCode "pnpm build:bundle"
   } finally {
@@ -296,12 +275,26 @@ function Build-StagedBundle($stagingDir) {
     } else {
       $env:YEP_BUNDLE_OUTPUT_DIR = $previousOutput
     }
+    if ($null -eq $previousBasePath) {
+      Remove-Item Env:\BASE_PATH -ErrorAction SilentlyContinue
+    } else {
+      $env:BASE_PATH = $previousBasePath
+    }
     Pop-Location
   }
 
   $stagingCli = Join-Path $safeStaging "dist/cli.js"
   if (-not (Test-Path $stagingCli)) {
     throw "暂存 Bundle 缺少 CLI：$stagingCli"
+  }
+  $stagingBuildInfo = Join-Path $safeStaging "build-info.json"
+  if (-not (Test-Path -LiteralPath $stagingBuildInfo)) {
+    throw "暂存 Bundle 缺少 build-info.json：$stagingBuildInfo"
+  }
+  $builtBasePath = [string](Get-Content -LiteralPath $stagingBuildInfo -Raw -Encoding UTF8 | ConvertFrom-Json).basePath
+  $expectedBasePath = if ([string]::IsNullOrEmpty($ServerBasePath)) { "/" } else { $ServerBasePath }
+  if ($builtBasePath -ne $expectedBasePath) {
+    throw "暂存 Bundle 的 basePath（$builtBasePath）与部署 BasePath（$expectedBasePath）不一致。"
   }
 
   Write-Info "在暂存 Bundle 安装锁定的生产依赖……"
