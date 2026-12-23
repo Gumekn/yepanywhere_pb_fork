@@ -5,6 +5,7 @@ import {
   useSearchParams,
 } from "react-router-dom";
 import { FileViewer } from "../components/FileViewer";
+import { useHideSplashOnReady } from "../hooks/useHideSplashOnReady";
 import { useI18n } from "../i18n";
 import { type FileRef, filePageRoute } from "../lib/fileRef";
 
@@ -16,6 +17,7 @@ import { type FileRef, filePageRoute } from "../lib/fileRef";
  */
 export function FilePage() {
   const { t } = useI18n();
+  useHideSplashOnReady(true);
   const navigate = useNavigate();
   const params = useParams<{ projectId: string }>();
   const [searchParams] = useSearchParams();
