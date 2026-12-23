@@ -133,8 +133,6 @@ const CODEX_MCP_MODE_ORDER: CodexMcpMode[] = ["clear", "standard", "full"];
 const NEW_SESSION_COMMAND_AVAILABILITY: AgentCommandAvailability = {
   scope: "new-session",
 };
-const DEFAULT_CODEX_MODEL = "gpt-5.6-sol";
-
 const NEW_SESSION_PROVIDER_ACCENTS = {
   claude: "var(--provider-claude)",
   "claude-ollama": "var(--provider-claude)",

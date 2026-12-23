@@ -60,9 +60,6 @@ export default defineConfig({
   clearScreen: false,
   base: basePath,
   build: {
-    // Mermaid and document previews are lazy-loaded, but a few of their
-    // minified chunks legitimately exceed Vite's generic 500 kB default.
-    chunkSizeWarningLimit: 750,
     // Keep font files (including small KaTeX .woff2 fonts like Size3) emitted
     // as separate assets instead of data: URIs so CSP `font-src 'self'` allows them.
     assetsInlineLimit(filePath) {
@@ -88,16 +85,7 @@ export default defineConfig({
             return "vendor-router";
           }
           if (id.includes("/zod/")) return "vendor-zod";
-          if (
-            id.includes("/xlsx/") ||
-            id.includes("/docx-preview/") ||
-            id.includes("/papaparse/")
-          ) {
-            return "preview-libs";
-          }
-          // Let Rollup keep dependencies that are only reached through a
-          // dynamic import out of the eager application vendor graph.
-          return;
+          return "vendor";
         },
       },
     },

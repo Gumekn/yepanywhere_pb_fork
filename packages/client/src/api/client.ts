@@ -2062,28 +2062,6 @@ export const api = {
       { method: "POST" },
     ),
 
-  getProcessModels: (processId: string) =>
-    fetchJSON<{
-      models: Array<{
-        id: string;
-        name: string;
-        description?: string;
-        /** Per-model reasoning levels. */
-        supportedReasoningEfforts?: Array<{ reasoningEffort: string }>;
-        defaultReasoningEffort?: string;
-      }>;
-    }>(`/processes/${processId}/models`),
-
-  setProcessModel: (processId: string, model?: string) =>
-    fetchJSON<{
-      success: boolean;
-      model?: string;
-      reasoningEffort?: string;
-    }>(`/processes/${processId}/model`, {
-      method: "POST",
-      body: JSON.stringify({ model }),
-    }),
-
   /**
    * Trigger a provider-native context compaction (e.g. Pi compact). Resolves
    * once the compaction has finished.
@@ -2110,13 +2088,6 @@ export const api = {
     fetchJSON<{ success: true; sessionId: string; processId: string }>(
       `/projects/${projectId}/sessions/${sessionId}/compact`,
       { method: "POST", body: JSON.stringify(options ?? {}) },
-    ),
-
-  /** Change the provider-native reasoning effort mid-session. */
-  setProcessReasoningEffort: (processId: string, effort: string) =>
-    fetchJSON<{ success: boolean; effort: string }>(
-      `/processes/${processId}/reasoning-effort`,
-      { method: "POST", body: JSON.stringify({ effort }) },
     ),
 
   /**
@@ -2220,8 +2191,6 @@ export const api = {
       title?: string;
       archived?: boolean;
       pinned?: boolean;
-      /** Preset model for the next session start; empty string clears it. */
-      model?: string;
       /** @deprecated Use `pinned`; accepted for older callers. */
       starred?: boolean;
     },

@@ -39,10 +39,6 @@ export interface SafeMarkdownOptions {
    *   document's directory and no preview click handler resolves them.
    */
   linkStyle?: "message" | "document";
-  /** Preserve Mermaid fences as inert client-rendered diagram containers. */
-  renderMermaid?: boolean;
-  /** Add stable heading ids and anchors for document-preview navigation. */
-  headingAnchors?: boolean;
 }
 
 interface ParsedLocalTarget {
@@ -327,24 +323,6 @@ function renderTextWithFileLinks(
     .join("");
 }
 
-const headingSlugs = new Map<string, number>();
-
-function slugifyHeading(text: string): string {
-  const cleaned = text
-    .replace(/[`*_~]/g, "")
-    .replace(/<[^>]+>/g, "")
-    .trim()
-    .toLowerCase()
-    .replace(/[^\w一-鿿\s-]/g, "")
-    .replace(/\s+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "");
-  return cleaned || "section";
-}
-
-const MERMAID_BLOCK_RE =
-  /<pre><code class="language-mermaid(?:\s[^"]*)?">([\s\S]*?)<\/code><\/pre>/g;
-
 /** Inline code that is exactly one file path becomes a preview link. */
 function renderCodespan(
   text: string,
@@ -365,6 +343,7 @@ function renderCodespan(
   }
   return renderDetectedPathLink(only.match, only.filePath, code);
 }
+
 const MARKDOWN_SANITIZE_OPTIONS = {
   allowedTags: [
     "a",
@@ -413,12 +392,6 @@ const MARKDOWN_SANITIZE_OPTIONS = {
     code: ["class"],
     details: ["class", "open"],
     div: ["class", "tabindex"],
-    h1: ["id", "class"],
-    h2: ["id", "class"],
-    h3: ["id", "class"],
-    h4: ["id", "class"],
-    h5: ["id", "class"],
-    h6: ["id", "class"],
     img: ["src", "alt", "title"],
     input: ["type", "checked", "disabled"],
     ol: ["start"],
@@ -632,20 +605,6 @@ function createRenderer(
       const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
       return `<img src="${escapedSrc}"${altAttr}${titleAttr}>`;
     },
-    heading(
-      this: RendererThis<string, string>,
-      { tokens, depth, text }: Tokens.Heading,
-    ) {
-      const inner = this.parser.parseInline(tokens);
-      if (!options.headingAnchors) {
-        return `<h${depth}>${inner}</h${depth}>\n`;
-      }
-      const base = slugifyHeading(text);
-      const count = headingSlugs.get(base) ?? 0;
-      const id = count === 0 ? base : `${base}-${count + 1}`;
-      headingSlugs.set(base, count + 1);
-      return `<h${depth} id="${escapeHtml(id)}" class="md-heading">${inner}<a class="md-heading-anchor" href="#${escapeHtml(id)}" aria-hidden="true" tabindex="-1">#</a></h${depth}>\n`;
-    },
   };
 }
 
@@ -730,8 +689,7 @@ const documentMarkdownRenderer = createMarkdownRenderer({
 });
 
 function rendererFor(options: SafeMarkdownOptions): Marked {
-  if (options.resolveImageUrl || options.headingAnchors)
-    return createMarkdownRenderer(options);
+  if (options.resolveImageUrl) return createMarkdownRenderer(options);
   return options.linkStyle === "document"
     ? documentMarkdownRenderer
     : messageMarkdownRenderer;
@@ -773,7 +731,6 @@ export function renderSafeMarkdown(
   markdown: string,
   options: SafeMarkdownOptions = {},
 ): string {
-  headingSlugs.clear();
   const renderer = rendererFor(options);
   const { markdown: markdownWithPlaceholders, replacements } =
     extractDetailsBlocks(markdown, 0, options);
@@ -784,9 +741,7 @@ export function renderSafeMarkdown(
     const html = typeof rendered === "string" ? rendered : "";
     return sanitizeHtml(html, MARKDOWN_SANITIZE_OPTIONS);
   });
-  return promoteMermaidBlocks(
-    restoreDetailsBlocks(sanitized, replacements),
-  ).trim();
+  return restoreDetailsBlocks(sanitized, replacements).trim();
 }
 
 function renderSafeMarkdownNested(
@@ -808,9 +763,7 @@ function renderSafeMarkdownNested(
     const html = typeof rendered === "string" ? rendered : "";
     return sanitizeHtml(html, MARKDOWN_SANITIZE_OPTIONS);
   });
-  return promoteMermaidBlocks(
-    restoreDetailsBlocks(sanitized, replacements),
-  ).trim();
+  return restoreDetailsBlocks(sanitized, replacements).trim();
 }
 
 function renderSafeMarkdownWithoutDetails(
@@ -818,20 +771,11 @@ function renderSafeMarkdownWithoutDetails(
   options: SafeMarkdownOptions,
 ): string {
   const renderer = rendererFor(options);
-  return promoteMermaidBlocks(
-    withSafeMathPlaceholders(markdown, () => {
-      const rendered = renderer.parse(markdown, { async: false });
-      const html = typeof rendered === "string" ? rendered : "";
-      return sanitizeHtml(html, MARKDOWN_SANITIZE_OPTIONS);
-    }).trim(),
-  );
-}
-
-function promoteMermaidBlocks(html: string): string {
-  return html.replace(
-    MERMAID_BLOCK_RE,
-    (_match, code: string) => `<div class="mermaid">${code}</div>`,
-  );
+  return withSafeMathPlaceholders(markdown, () => {
+    const rendered = renderer.parse(markdown, { async: false });
+    const html = typeof rendered === "string" ? rendered : "";
+    return sanitizeHtml(html, MARKDOWN_SANITIZE_OPTIONS);
+  }).trim();
 }
 
 export function renderSafeInlineMarkdown(

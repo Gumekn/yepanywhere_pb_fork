@@ -59,14 +59,16 @@ const shrinkwrap = readJson<PackageLock>(shrinkwrapPath);
 const expectedDependencies = getRuntimeDependencies();
 
 assertRuntimeLockMatchesDependencies();
+const sortedEntries = (value: Record<string, string>) =>
+  Object.entries(value).sort(([a], [b]) => a.localeCompare(b));
 assertEqual(
-  packageJson.dependencies,
-  expectedDependencies,
+  sortedEntries(packageJson.dependencies ?? {}),
+  sortedEntries(expectedDependencies),
   "Bundle package.json 的运行时依赖与服务端清单不一致",
 );
 assertEqual(
-  shrinkwrap.packages?.[""]?.dependencies,
-  expectedDependencies,
+  sortedEntries(shrinkwrap.packages?.[""]?.dependencies ?? {}),
+  sortedEntries(expectedDependencies),
   "Bundle npm-shrinkwrap.json 的直接依赖与 package.json 不一致",
 );
 

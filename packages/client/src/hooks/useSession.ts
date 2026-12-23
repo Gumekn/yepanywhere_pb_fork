@@ -251,9 +251,7 @@ export function mergeSessionMetadataChange(
   if (
     !session ||
     event.sessionId !== expectedSessionId ||
-    (event.title === undefined &&
-      event.aiTitle === undefined &&
-      event.model === undefined)
+    (event.title === undefined && event.aiTitle === undefined)
   ) {
     return session;
   }
@@ -265,9 +263,6 @@ export function mergeSessionMetadataChange(
     }),
     ...(event.aiTitle !== undefined && {
       aiTitle: normalizeMetadataTitle(event.aiTitle),
-    }),
-    ...(event.model !== undefined && {
-      model: normalizeMetadataTitle(event.model),
     }),
   };
 }

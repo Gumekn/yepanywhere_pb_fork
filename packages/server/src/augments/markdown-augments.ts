@@ -74,11 +74,7 @@ export async function renderMarkdownToHtml(
     return "";
   }
   const normalized = normalizeWrappingTextFence(markdown);
-  if (
-    options?.resolveImageUrl ||
-    options?.renderMermaid ||
-    options?.headingAnchors
-  ) {
+  if (options?.resolveImageUrl) {
     return renderMarkdownToHtmlUncached(normalized, options);
   }
   return options?.linkStyle === "document"
@@ -90,11 +86,7 @@ export async function renderMarkdownToHtml(
 export function renderMarkdownDocumentToHtml(
   markdown: string,
 ): Promise<string> {
-  return renderMarkdownToHtml(markdown, {
-    linkStyle: "document",
-    headingAnchors: true,
-    renderMermaid: true,
-  });
+  return renderMarkdownToHtml(markdown, { linkStyle: "document" });
 }
 
 /**

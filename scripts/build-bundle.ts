@@ -149,7 +149,7 @@ function createBuildInfo() {
     gitDirty: gitStatus !== null ? gitStatus.length > 0 : null,
     builtAt: BUILD_DATE,
     buildProfile: process.env.YEP_BUILD_PROFILE ?? "production",
-    basePath: normalizeBasePath(process.env.BASE_PATH ?? "/"),
+    basePath: normalizeBasePath(process.env.BASE_PATH ?? "/yep"),
   };
 }
 
@@ -245,8 +245,12 @@ await step("Build shared package", async () => {
 // children even on failure so a retry cannot race a leftover compiler.
 const compilationResults = await Promise.allSettled([
   step("Build client", async () => {
-    // Vite's `base` must match the service's BASE_PATH.
-    const clientBasePath = process.env.BASE_PATH ?? "/";
+    // Vite's `base` is baked into asset URLs at build time. The server starts with
+    // BASE_PATH=/yep (see scripts/redeploy-server.sh) so the two must match;
+    // otherwise index.html references /assets/* while the server only serves
+    // /yep/assets/*, and the SPA fails to bootstrap. Honor an explicit BASE_PATH
+    // override but default to /yep to match the deployed Caddy route.
+    const clientBasePath = process.env.BASE_PATH ?? "/yep";
     log(
       `Building @yep-anywhere/client (Vite production build, BASE_PATH=${clientBasePath || "/"})...`,
     );

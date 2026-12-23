@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { reconcileRestoredCodexArchives } from "../packages/server/src/archive/codex-archive-migration.js";
 
@@ -32,4 +33,3 @@ console.log(
     2,
   ),
 );
-import { readFile } from "node:fs/promises";
