@@ -7,6 +7,8 @@ and this independent release line uses calendar versions in `YYYY.M.N` format.
 
 ## [Unreleased]
 
+## [2026.12.0] - 2026-12-23
+
 ### Added
 - Markdown 渲染接入 KaTeX 数学公式支持：服务端 `safe-markdown` 与流式分块器 `BlockDetector` 统一支持块级公式（`$$...$$`、`\[...\]`，含多行与段落/列表项内嵌写法）和行内公式（`$...$`、`\(...\)`），在 Markdown 解析前保护 LaTeX 反斜杠转义（如 `\!`、`\;`、`y_{i,<t}`）并通过安全占位符保留 `sanitize-html` 对非公式 HTML 的严格过滤，同时避开货币金额（如 `$5-$10`）、环境变量（如 `$HOME/$PATH`）与代码块误判；客户端引入 KaTeX 样式表与独立字体资源（兼容生产 CSP `font-src 'self'`），支持长公式横向滚动并随全局与报告字号缩放。
 - 报告文档阅读页（`ReportsPage`）新增右侧目录收起、阅读排版调节（正文字号与行间距）以及划词一键触发 AI 分析功能：
