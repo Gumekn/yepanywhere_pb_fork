@@ -31,13 +31,13 @@ describe("createAuthMiddleware basePath compatibility", () => {
     app.all("/api/auth/login", (c) => c.text("login-ok"));
     app.all("/api/projects", (c) => c.text("projects-ok"));
 
-    const loginRes = await app.request("/api/auth/login");
+    const loginRes = await app.request("/api/auth/login", undefined, {});
     expect(loginRes.status).toBe(200);
 
-    const healthRes = await app.request("/health");
+    const healthRes = await app.request("/health", undefined, {});
     expect(healthRes.status).toBe(200);
 
-    const projectsRes = await app.request("/api/projects");
+    const projectsRes = await app.request("/api/projects", undefined, {});
     expect(projectsRes.status).toBe(401);
   });
 
@@ -49,13 +49,13 @@ describe("createAuthMiddleware basePath compatibility", () => {
     app.all("/api/auth/login", (c) => c.text("login-ok"));
     app.all("/api/projects", (c) => c.text("projects-ok"));
 
-    const loginRes = await root.request("/yep/api/auth/login");
+    const loginRes = await root.request("/yep/api/auth/login", undefined, {});
     expect(loginRes.status).toBe(200);
 
-    const healthRes = await root.request("/yep/health");
+    const healthRes = await root.request("/yep/health", undefined, {});
     expect(healthRes.status).toBe(200);
 
-    const projectsRes = await root.request("/yep/api/projects");
+    const projectsRes = await root.request("/yep/api/projects", undefined, {});
     expect(projectsRes.status).toBe(401);
   });
 });
