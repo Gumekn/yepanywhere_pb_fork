@@ -38,9 +38,7 @@ describe("Local file routes", () => {
       content: "# Agent Rules\n\nUse rg first.",
       lineNumber: 3,
     });
-    expect(json.renderedMarkdownHtml).toContain(
-      '<h1 id="agent-rules" class="md-heading">Agent Rules',
-    );
+    expect(json.renderedMarkdownHtml).toContain("<h1>Agent Rules</h1>");
   });
 
   it("reads documents across directories without project or session metadata", async () => {

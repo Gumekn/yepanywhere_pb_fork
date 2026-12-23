@@ -34,7 +34,6 @@ import { SideConversationPanel } from "../components/SideConversationPanel";
 import { SubagentDetailProvider } from "../components/SubagentDetailProvider";
 import { TranscriptRendererProvider } from "../components/TranscriptRendererProvider";
 import { SwarmBoardProvider } from "../components/blocks/DisplaySwarmCard";
-import { FileTabOpenerContext } from "../contexts/FileTabOpenerContext";
 import {
   StreamingMarkdownProvider,
   useStreamingMarkdownContext,
@@ -2003,19 +2002,6 @@ function SessionPageContent({
     }
   };
 
-  const handleModelChanged = useCallback(
-    (model?: string, reasoningEffort?: string) => {
-      setSessionModel(model, reasoningEffort);
-      showToast(
-        t("sessionSwitchedModel", {
-          model: model ?? t("inspectorModelDefault"),
-        }),
-        "success",
-      );
-    },
-    [setSessionModel, showToast, t],
-  );
-
   const modelPicker = useMemo<SessionModelPickerProps | undefined>(
     () =>
       !effectiveProvider
@@ -2042,13 +2028,6 @@ function SessionPageContent({
       session?.reasoningEffort,
       setPendingModelSelection,
     ],
-  );
-
-  const handleReasoningEffortChanged = useCallback(
-    (effort: string | null) => {
-      setSessionModel(session?.model, effort);
-    },
-    [session?.model, setSessionModel],
   );
 
   const handleCustomCommand = useCallback(
@@ -3040,201 +3019,195 @@ function SessionPageContent({
           </div>
         )}
 
-        <FileTabOpenerContext.Provider
-          value={{ openFileTab: openOrFocusFileTab }}
+        <div
+          className="editor-tabbar"
+          role="tablist"
+          aria-label={t("editorTabs" as never)}
         >
-          <div
-            className="editor-tabbar"
-            role="tablist"
-            aria-label={t("editorTabs" as never)}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeWorkbenchTab === "chat"}
+            className={`editor-tab${activeWorkbenchTab === "chat" ? " is-active" : ""}`}
+            onClick={() => setActiveWorkbenchTab("chat")}
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeWorkbenchTab === "chat"}
-              className={`editor-tab${activeWorkbenchTab === "chat" ? " is-active" : ""}`}
-              onClick={() => setActiveWorkbenchTab("chat")}
-            >
-              <span className="editor-tab-label">
-                {t("editorTabChat" as never)}
-              </span>
-            </button>
-            {openFileTabs.map((path) => (
-              <div
-                key={path}
-                role="presentation"
-                className={`editor-tab editor-tab--file${activeWorkbenchTab === path ? " is-active" : ""}`}
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeWorkbenchTab === path}
-                  className="editor-tab-main"
-                  onClick={() => setActiveWorkbenchTab(path)}
-                  title={path}
-                >
-                  <TabFileIcon />
-                  <span className="editor-tab-label">
-                    {path.split("/").pop() ?? path}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="editor-tab-close"
-                  onClick={() => closeFileTab(path)}
-                  aria-label={t("editorClose" as never)}
-                  title={t("editorClose" as never)}
-                >
-                  ×
-                </button>
-              </div>
-            ))}
-          </div>
-
-          <div
-            className={`session-workbench-chat${activeWorkbenchTab === "chat" ? "" : " workbench-hidden"}`}
-            style={
-              activeWorkbenchTab === "chat"
-                ? { display: "contents" }
-                : { display: "none" }
-            }
-          >
-            <SessionTranscript
-              loading={loading}
-              projectId={projectId}
-              projectPath={project?.path ?? null}
-              sessionId={sessionId}
-              actualSessionId={actualSessionId}
-              provider={session?.provider}
-              messages={messages}
-              renderItems={renderItems}
-              isProcessing={
-                status.owner === "self" && processState === "in-turn"
-              }
-              latestTurnUsesUpdateTime={
-                status.owner === "external" ||
-                (status.owner === "self" && processState === "waiting-input")
-              }
-              lastActivityAt={lastStreamActivityAt}
-              isCompacting={
-                isCompacting ||
-                isStartingCodexCompaction ||
-                piCompactionRequest === "starting"
-              }
-              scrollTrigger={scrollTrigger + activeWindowTrimRevision}
-              pendingMessages={pendingMessages}
-              deferredMessages={deferredMessages}
-              markdownAugments={markdownAugments}
-              activeToolApproval={activeToolApproval}
-              hasOlderMessages={
-                displayPage
-                  ? Boolean(displayPage.nextCursor)
-                  : pagination?.hasOlderMessages
-              }
-              hasNewerMessages={pagination?.hasNewerMessages}
-              loadingOlder={loadingOlder}
-              loadingNewer={loadingNewer}
-              loadingTargetMessage={loadingTargetMessage}
-              onLoadOlderMessages={loadOlderMessages}
-              onLoadNewerMessages={loadNewerMessages}
-              onLoadTargetMessage={loadTargetMessageWindow}
-              onFollowingBottomChange={updateActiveWindowFollowingBottom}
-              onEditUserPrompt={
-                !isViewingHistoricalBranch &&
-                supportsHistoricalMessageEditing(session?.provider)
-                  ? handleEditUserPrompt
-                  : undefined
-              }
-              onSelectBranch={handleSelectBranch}
-              focusBranchId={pendingBranchFocusId}
-              onBranchFocused={handleBranchFocused}
-              targetMessageId={targetMessageId}
-              targetOccurrence={targetOccurrence}
-              searchQuery={isSessionSearchOpen ? sessionSearchQuery : null}
-              onTargetFocused={handleTargetFocused}
-              transcriptKey={`${sessionId}:${selectedBranchId ?? ""}`}
-              agentContent={agentContent}
-              setAgentContent={setAgentContent}
-              toolUseToAgent={toolUseToAgent}
-              toolUseToAgentIds={toolUseToAgentIds}
-              displayActivity={displayActivity}
-              displayRevision={displayPage?.revision}
-              sessionUpdatesConnected={sessionUpdatesConnected}
-              selectedBranchId={selectedBranchId}
-              hasSideConversation={hasSideConversation}
-              openSideConversation={openSideConversation}
-              onCloseSideConversation={side.close}
-              sideConversationBusy={side.busy}
-            />
-            <SessionComposer
-              sessionConnectionStatus={sessionConnectionStatus}
-              pendingInputRequest={pendingInputRequest}
-              actualSessionId={actualSessionId}
-              sessionId={sessionId}
-              projectId={projectId}
-              isAskUserQuestion={isAskUserQuestion}
-              isPersistedInputRequest={isPersistedInputRequest}
-              hasSideConversation={hasSideConversation}
-              sideVisible={sideVisible}
-              openSideConversation={openSideConversation}
-              approvalAgentName={approvalAgentName}
-              provider={effectiveProvider}
-              approvalCollapsed={approvalCollapsed}
-              setApprovalCollapsed={setApprovalCollapsed}
-              permissionMode={permissionMode}
-              setPermissionMode={setPermissionMode}
-              holdModeEnabled={holdModeEnabled}
-              isHeld={isHeld}
-              setHold={setHold}
-              supportsPermissionMode={supportsPermissionMode}
-              permissionModes={permissionModes}
-              supportsThinkingToggle={supportsThinkingToggle}
-              contextUsage={session?.contextUsage}
-              status={status}
-              processState={processState}
-              onAbort={abortTurn}
-              turnHealth={turnHealth}
-              retryActionLink={retryActionLink}
-              isRestoringEdit={isRestoringEdit}
-              onCancelEdit={handleCancelEdit}
-              historyRewritePending={historyRewritePending}
-              onSend={sendMessage}
-              onQueue={queueMessage}
-              editRewindActive={Boolean(editRewind)}
-              attachments={attachments}
-              onAttach={uploads.attach}
-              onAttachExisting={uploads.attachExisting}
-              onRemoveAttachment={(id) => uploads.remove([id])}
-              onRestoreAttachment={uploads.restoreFile}
-              attachmentOrder={uploads.orderRef.current}
-              uploadProgress={uploads.uploadProgress}
-              commandButtons={commandButtons}
-              onCommandMenuOpen={refreshCommandListing}
-              onCustomCommand={handleCustomCommand}
-              modelPicker={modelPicker}
-              onDraftControlsReady={handleDraftControlsReady}
-              onQuestionSubmit={handleQuestionSubmit}
-              onDeny={handleDeny}
-              onApprove={handleApprove}
-              onApproveAcceptEdits={handleApproveAcceptEdits}
-              onApproveForSession={handleApproveForSession}
-              onApproveStrictAutoReview={handleApproveStrictAutoReview}
-              onApproveAlways={handleApproveAlways}
-              onDenyWithFeedback={handleDenyWithFeedback}
-            />
-          </div>
+            <span className="editor-tab-label">
+              {t("editorTabChat" as never)}
+            </span>
+          </button>
           {openFileTabs.map((path) => (
             <div
               key={path}
-              className={`file-panel${activeWorkbenchTab === path ? " is-active" : ""}`}
+              role="presentation"
+              className={`editor-tab editor-tab--file${activeWorkbenchTab === path ? " is-active" : ""}`}
             >
-              <FileViewer
-                fileRef={{ path, projectId }}
-                onClose={() => closeFileTab(path)}
-              />
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeWorkbenchTab === path}
+                className="editor-tab-main"
+                onClick={() => setActiveWorkbenchTab(path)}
+                title={path}
+              >
+                <TabFileIcon />
+                <span className="editor-tab-label">
+                  {path.split("/").pop() ?? path}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="editor-tab-close"
+                onClick={() => closeFileTab(path)}
+                aria-label={t("editorClose" as never)}
+                title={t("editorClose" as never)}
+              >
+                ×
+              </button>
             </div>
           ))}
-        </FileTabOpenerContext.Provider>
+        </div>
+
+        <div
+          className={`session-workbench-chat${activeWorkbenchTab === "chat" ? "" : " workbench-hidden"}`}
+          style={
+            activeWorkbenchTab === "chat"
+              ? { display: "contents" }
+              : { display: "none" }
+          }
+        >
+          <SessionTranscript
+            loading={loading}
+            projectId={projectId}
+            projectPath={project?.path ?? null}
+            sessionId={sessionId}
+            actualSessionId={actualSessionId}
+            provider={session?.provider}
+            messages={messages}
+            renderItems={renderItems}
+            isProcessing={status.owner === "self" && processState === "in-turn"}
+            latestTurnUsesUpdateTime={
+              status.owner === "external" ||
+              (status.owner === "self" && processState === "waiting-input")
+            }
+            lastActivityAt={lastStreamActivityAt}
+            isCompacting={
+              isCompacting ||
+              isStartingCodexCompaction ||
+              piCompactionRequest === "starting"
+            }
+            scrollTrigger={scrollTrigger + activeWindowTrimRevision}
+            pendingMessages={pendingMessages}
+            deferredMessages={deferredMessages}
+            markdownAugments={markdownAugments}
+            activeToolApproval={activeToolApproval}
+            hasOlderMessages={
+              displayPage
+                ? Boolean(displayPage.nextCursor)
+                : pagination?.hasOlderMessages
+            }
+            hasNewerMessages={pagination?.hasNewerMessages}
+            loadingOlder={loadingOlder}
+            loadingNewer={loadingNewer}
+            loadingTargetMessage={loadingTargetMessage}
+            onLoadOlderMessages={loadOlderMessages}
+            onLoadNewerMessages={loadNewerMessages}
+            onLoadTargetMessage={loadTargetMessageWindow}
+            onFollowingBottomChange={updateActiveWindowFollowingBottom}
+            onEditUserPrompt={
+              !isViewingHistoricalBranch &&
+              supportsHistoricalMessageEditing(session?.provider)
+                ? handleEditUserPrompt
+                : undefined
+            }
+            onSelectBranch={handleSelectBranch}
+            focusBranchId={pendingBranchFocusId}
+            onBranchFocused={handleBranchFocused}
+            targetMessageId={targetMessageId}
+            targetOccurrence={targetOccurrence}
+            searchQuery={isSessionSearchOpen ? sessionSearchQuery : null}
+            onTargetFocused={handleTargetFocused}
+            transcriptKey={`${sessionId}:${selectedBranchId ?? ""}`}
+            agentContent={agentContent}
+            setAgentContent={setAgentContent}
+            toolUseToAgent={toolUseToAgent}
+            toolUseToAgentIds={toolUseToAgentIds}
+            displayActivity={displayActivity}
+            displayRevision={displayPage?.revision}
+            sessionUpdatesConnected={sessionUpdatesConnected}
+            selectedBranchId={selectedBranchId}
+            hasSideConversation={hasSideConversation}
+            openSideConversation={openSideConversation}
+            onCloseSideConversation={side.close}
+            sideConversationBusy={side.busy}
+          />
+          <SessionComposer
+            sessionConnectionStatus={sessionConnectionStatus}
+            pendingInputRequest={pendingInputRequest}
+            actualSessionId={actualSessionId}
+            sessionId={sessionId}
+            projectId={projectId}
+            isAskUserQuestion={isAskUserQuestion}
+            isPersistedInputRequest={isPersistedInputRequest}
+            hasSideConversation={hasSideConversation}
+            sideVisible={sideVisible}
+            openSideConversation={openSideConversation}
+            approvalAgentName={approvalAgentName}
+            provider={effectiveProvider}
+            approvalCollapsed={approvalCollapsed}
+            setApprovalCollapsed={setApprovalCollapsed}
+            permissionMode={permissionMode}
+            setPermissionMode={setPermissionMode}
+            holdModeEnabled={holdModeEnabled}
+            isHeld={isHeld}
+            setHold={setHold}
+            supportsPermissionMode={supportsPermissionMode}
+            permissionModes={permissionModes}
+            supportsThinkingToggle={supportsThinkingToggle}
+            contextUsage={session?.contextUsage}
+            status={status}
+            processState={processState}
+            onAbort={abortTurn}
+            turnHealth={turnHealth}
+            retryActionLink={retryActionLink}
+            isRestoringEdit={isRestoringEdit}
+            onCancelEdit={handleCancelEdit}
+            historyRewritePending={historyRewritePending}
+            onSend={sendMessage}
+            onQueue={queueMessage}
+            editRewindActive={Boolean(editRewind)}
+            attachments={attachments}
+            onAttach={uploads.attach}
+            onAttachExisting={uploads.attachExisting}
+            onRemoveAttachment={(id) => uploads.remove([id])}
+            onRestoreAttachment={uploads.restoreFile}
+            attachmentOrder={uploads.orderRef.current}
+            uploadProgress={uploads.uploadProgress}
+            commandButtons={commandButtons}
+            onCommandMenuOpen={refreshCommandListing}
+            onCustomCommand={handleCustomCommand}
+            modelPicker={modelPicker}
+            onDraftControlsReady={handleDraftControlsReady}
+            onQuestionSubmit={handleQuestionSubmit}
+            onDeny={handleDeny}
+            onApprove={handleApprove}
+            onApproveAcceptEdits={handleApproveAcceptEdits}
+            onApproveForSession={handleApproveForSession}
+            onApproveStrictAutoReview={handleApproveStrictAutoReview}
+            onApproveAlways={handleApproveAlways}
+            onDenyWithFeedback={handleDenyWithFeedback}
+          />
+        </div>
+        {openFileTabs.map((path) => (
+          <div
+            key={path}
+            className={`file-panel${activeWorkbenchTab === path ? " is-active" : ""}`}
+          >
+            <FileViewer
+              fileRef={{ path, projectId }}
+              onClose={() => closeFileTab(path)}
+            />
+          </div>
+        ))}
       </div>
       {!embedded && (
         <SideConversationPanel
@@ -3309,10 +3282,6 @@ function SessionPageContent({
               sessionMenuProps={sessionMenuProps}
               onSelectMessage={handleSelectMessage}
               onOpenFile={openOrFocusFileTab}
-              processId={status.owner === "self" ? status.processId : undefined}
-              providers={providers}
-              onModelChanged={handleModelChanged}
-              onReasoningEffortChanged={handleReasoningEffortChanged}
             />
           ) : null
         ) : (
@@ -3353,10 +3322,6 @@ function SessionPageContent({
             sessionMenuProps={sessionMenuProps}
             onSelectMessage={handleSelectMessage}
             onOpenFile={openOrFocusFileTab}
-            processId={status.owner === "self" ? status.processId : undefined}
-            providers={providers}
-            onModelChanged={handleModelChanged}
-            onReasoningEffortChanged={handleReasoningEffortChanged}
           />
         ))}
     </div>

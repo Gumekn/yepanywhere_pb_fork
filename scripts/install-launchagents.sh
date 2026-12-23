@@ -114,15 +114,12 @@ Options:
   --external-runtime           Install the agent runtime LaunchAgent alongside the
                                server and point the server at it
   --no-start                   Write plist file(s) without unloading or starting LaunchAgents
-  --server-plist PATH          Write the server definition to PATH
   --skip-sync                  With --no-start, only write definitions; the caller
                                publishes the bundle during the later cutover
 
 Environment overrides:
   YEP_DEPLOY_PORT              Main server port (default: 8022)
-  YEP_DEPLOY_BASE_PATH         Main server base path (default: /)
-  ALLOWED_IMAGE_PATHS          Extra local media paths for /api/local-image
-                               (default: /tmp,$HOME/Downloads)
+  YEP_DEPLOY_BASE_PATH         Main server base path (default: /yep)
   YEP_REPORTS_DIR              Absolute or repository-relative Reports directory
                                (default: sibling research_tasks directory)
   RESEARCH_TASKS_DIR           Legacy fallback when YEP_REPORTS_DIR is unset
@@ -182,14 +179,6 @@ while [[ $# -gt 0 ]]; do
     --no-start)
       START_NOW=false
       shift
-      ;;
-    --server-plist)
-      if [[ $# -lt 2 || -z "$2" ]]; then
-        err "--server-plist requires a path"
-        exit 2
-      fi
-      SERVER_PLIST_PATH="$2"
-      shift 2
       ;;
     --skip-sync)
       SKIP_SYNC=true
@@ -408,8 +397,6 @@ write_header() {
     printf '%s\n' '  <key>Label</key>'
     printf '  <string>%s</string>\n' "$(xml_escape "$label")"
     printf '%s\n' '  <key>RunAtLoad</key>'
-    printf '%s\n' '  <true/>'
-    printf '%s\n' '  <key>KeepAlive</key>'
     printf '%s\n' '  <true/>'
     printf '%s\n' '  <key>WorkingDirectory</key>'
     printf '  <string>%s</string>\n' "$(xml_escape "$LAUNCHD_RUNTIME_DIR")"
@@ -630,7 +617,6 @@ write_server_plist() {
   local env_args=(
     "NODE_ENV" "production"
     "PATH" "$LAUNCHD_PATH"
-    "YEP_DEPLOY_PORT" "$SERVER_PORT"
     "BASE_PATH" "$SERVER_BASE_PATH"
     "YEP_DEPLOY_REPO_ROOT" "$REPO_ROOT"
     "YEP_REPORTS_DIR" "$SERVER_REPORTS_DIR"
@@ -668,13 +654,6 @@ write_server_plist() {
     if [[ -n "$DEPLOY_RUNTIME_TOKEN_FILE" ]]; then
       env_args+=("YEP_RUNTIME_TOKEN_FILE" "$DEPLOY_RUNTIME_TOKEN_FILE")
     fi
-  fi
-
-  if [[ -n "${YEP_ANYWHERE_PROFILE:-}" ]]; then
-    env_args+=("YEP_ANYWHERE_PROFILE" "$YEP_ANYWHERE_PROFILE")
-  fi
-  if [[ -n "${YEP_ANYWHERE_DATA_DIR:-}" ]]; then
-    env_args+=("YEP_ANYWHERE_DATA_DIR" "$YEP_ANYWHERE_DATA_DIR")
   fi
 
   if [[ -n "$FCM_SERVICE_ACCOUNT_FILE" ]]; then

@@ -11,16 +11,6 @@ export const RUNTIME_LOCK_PATH = path.join(
   "scripts/runtime-package-lock.json",
 );
 
-export function resolveBundleOutputDir(
-  environment: Record<string, string | undefined> = process.env,
-  repoRoot = ROOT_DIR,
-): string {
-  const configuredOutput = environment.YEP_BUNDLE_OUTPUT_DIR;
-  return configuredOutput !== undefined
-    ? path.resolve(configuredOutput)
-    : path.join(repoRoot, "dist", "npm-package");
-}
-
 type Dependencies = Record<string, string>;
 
 interface PackageJson {
@@ -49,19 +39,6 @@ export function getRuntimeDependencies(): Dependencies {
   );
 }
 
-export function getRuntimeAllowScripts(): Record<string, boolean> {
-  const lock = getRuntimeLock();
-  return Object.fromEntries(
-    ["bcrypt", "node-pty"].map((name) => {
-      const version = lock.packages?.[`node_modules/${name}`]?.version;
-      if (!version) {
-        throw new Error(`Missing locked runtime dependency: ${name}`);
-      }
-      return [`${name}@${version}`, true];
-    }),
-  );
-}
-
 export function getRuntimeLock(): PackageLock {
   if (!fs.existsSync(RUNTIME_LOCK_PATH)) {
     throw new Error(
@@ -76,7 +53,13 @@ export function assertRuntimeLockMatchesDependencies(
   lock = getRuntimeLock(),
 ): void {
   const lockedDependencies = lock.packages?.[""]?.dependencies ?? {};
-  if (JSON.stringify(lockedDependencies) !== JSON.stringify(dependencies)) {
+  const lockedEntries = Object.entries(lockedDependencies).sort(([a], [b]) =>
+    a.localeCompare(b),
+  );
+  const expectedEntries = Object.entries(dependencies).sort(([a], [b]) =>
+    a.localeCompare(b),
+  );
+  if (JSON.stringify(lockedEntries) !== JSON.stringify(expectedEntries)) {
     throw new Error(
       "Bundle 运行时锁与 packages/server/package.json 不一致，请运行 pnpm bundle:lock",
     );

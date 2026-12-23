@@ -35,6 +35,9 @@ function parseArgs(argv) {
         break;
       case "--maintenance-url":
         args.maintenanceUrl = argv[++index];
+        if (!args.maintenanceUrl) {
+          throw new Error("--maintenance-url requires a value");
+        }
         break;
       case "-h":
         usage();
@@ -55,10 +58,6 @@ function parseArgs(argv) {
   if (!args.buildInfo) {
     throw new Error("--build-info requires a value");
   }
-  if (args.maintenanceUrl === "") {
-    throw new Error("--maintenance-url requires a value");
-  }
-
   args.baseUrl = args.baseUrl.replace(/\/+$/, "");
   if (args.maintenanceUrl) {
     args.maintenanceUrl = args.maintenanceUrl.replace(/\/+$/, "");

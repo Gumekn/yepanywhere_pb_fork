@@ -717,15 +717,12 @@ export class SessionMetadataService {
     await this.save();
   }
 
-  /** Update user-controlled session metadata. */
+  /**
+   * Update metadata for a session (title, archived, pinned compatibility bit).
+   */
   async updateMetadata(
     sessionId: string,
-    updates: {
-      title?: string;
-      archived?: boolean;
-      starred?: boolean;
-      model?: string;
-    },
+    updates: { title?: string; archived?: boolean; starred?: boolean },
   ): Promise<void> {
     this.updateSessionMetadata(sessionId, (metadata) => {
       const result = { ...metadata };
@@ -744,10 +741,6 @@ export class SessionMetadataService {
       // Handle starred
       if (updates.starred !== undefined) {
         result.isStarred = updates.starred || undefined;
-      }
-
-      if (updates.model !== undefined) {
-        result.model = updates.model.trim() || undefined;
       }
 
       return result;
