@@ -55,6 +55,9 @@ docs/investigations/
 # Yep Anywhere local data
 .yep-anywhere/
 
+# Generated local code knowledge graph & dashboard
+.yep-graph/
+
 # Codex sample sessions (local dev data)
 codex-sample-sessions/
 
