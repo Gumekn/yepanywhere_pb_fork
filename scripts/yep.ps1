@@ -1075,8 +1075,7 @@ function Show-Help {
   start-prod        通过 YepAnywhereServer 计划任务启动生产模式
   stop-prod         停止生产模式，不改变登录自启动
   restart-prod      通过同一计划任务重启生产模式
-  logs              查看开发和生产日志位置
-  stop / stop-all   停止开发和生产模式，不改变登录自启动
+  stop              停止开发和生产模式，不改变登录自启动
   status            查看开发、生产和登录自启动三类状态
   rebuild           暂存构建、验证、交换并重启生产模式
   enable-autostart  启用生产模式登录自启动，不启动当前实例
@@ -1125,51 +1124,8 @@ function Show-Menu {
   }
 }
 
-function Write-DryRun($Action) {
-  $profileName = if ($ProductionProfile) { $ProductionProfile } else { "default" }
-  $dataDir = if ($ProductionDataDir) { $ProductionDataDir } else { Join-Path $env:USERPROFILE ".yep-anywhere" }
-  $ensureTask = switch ($Action) {
-    "enable-autostart" { "logon" }
-    { $_ -in "start-prod", "restart-prod", "rebuild", "disable-autostart" } { "on-demand" }
-    default { $null }
-  }
-  $report = [ordered]@{
-    action = $Action
-    platform = "windows"
-    taskName = $TaskName
-    profile = $profileName
-    dataDir = [IO.Path]::GetFullPath($DataDir)
-    logDir = [IO.Path]::GetFullPath($ProdLogDir)
-    effects = [ordered]@{
-      ensureTask = $ensureTask
-      startTask = $Action -in "start-prod", "restart-prod", "rebuild"
-      stopTask = $Action -in "stop-prod", "restart-prod", "rebuild", "stop", "stop-all"
-      changeAutostart = $Action -in "enable-autostart", "disable-autostart"
-      terminateVerifiedOnly = $Action -in "start-prod", "stop-prod", "restart-prod", "stop-dev", "restart-dev", "rebuild", "stop", "stop-all"
-    }
-    ports = [ordered]@{
-      prod = [int]$ServerPort
-      codexBridge = [int]$CodexPort
-      claudeBridge = [int]$ClaudePort
-      dev = [int]$DevMainPort
-      devMaintenance = [int]$DevMaintPort
-      devVite = [int]$DevVitePort
-    }
-  }
-  Write-Output "[yep-dry-run] $($report | ConvertTo-Json -Compress -Depth 4)"
-}
-
 $command = if ($args.Count -gt 0) { [string]$args[0] } else { "" }
 $commandArgs = if ($args.Count -gt 1) { @($args[1..($args.Count - 1)]) } else { @() }
-if ($env:YEP_SERVICE_MANAGER_DRY_RUN -eq "1") {
-  if ($command -notin @(
-    "status", "start-prod", "stop-prod", "restart-prod", "start-dev",
-    "stop-dev", "restart-dev", "enable-autostart", "disable-autostart",
-    "rebuild", "logs", "stop-all", "stop", "help"
-  )) { exit 2 }
-  Write-DryRun $command
-  exit 0
-}
 $success = $true
 switch ($command) {
   "__run-dev" { Cmd-RunDev }
@@ -1180,8 +1136,6 @@ switch ($command) {
   "stop-prod" { $success = Cmd-StopProd }
   "restart-prod" { $success = Cmd-RestartProd }
   "stop" { $success = Cmd-Stop }
-  "stop-all" { $success = Cmd-Stop }
-  "logs" { Write-Detail "开发日志：$LogDir；生产日志：$ProdLogDir" }
   "status" { $success = Cmd-Status }
   "rebuild" { $success = Cmd-Rebuild }
   "enable-autostart" { $success = Cmd-EnableAutostart }

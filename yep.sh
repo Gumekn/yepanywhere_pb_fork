@@ -696,11 +696,6 @@ status() {
         fi
     fi
 
-    show_logs "$active_plist"
-}
-
-show_logs() {
-    local active_plist="${1:-$(preferred_plist)}"
     echo "  开发日志: $DEV_LOG_FILE"
     echo "  生产输出日志: $(effective_prod_log_path "$active_plist" StandardOutPath "$LOG_DIR/server-launchd.out.log")"
     echo "  生产错误日志: $(effective_prod_log_path "$active_plist" StandardErrorPath "$LOG_DIR/server-launchd.err.log")"
@@ -842,8 +837,7 @@ Yep Anywhere 服务进程管理（macOS）
   start-prod         通过 launchd 启动生产服务
   stop-prod          停止当前生产实例，保留自启动配置
   restart-prod       重启生产服务
-  logs               查看开发和生产日志位置
-  stop / stop-all    停止开发和生产实例，不改变自启动配置
+  stop               停止开发和生产实例，不改变自启动配置
   status             显示安装、加载、运行、自启动、PID、端口和日志
   rebuild            暂存构建、安装依赖、校验后交换并重启生产
   enable-autostart   安装或修复登录自启动，不启动当前实例
@@ -905,8 +899,7 @@ main() {
         start-prod) start_prod "$@" ;;
         stop-prod) stop_prod "$@" ;;
         restart-prod) restart_prod "$@" ;;
-        stop|stop-all) stop_all "$@" ;;
-        logs) show_logs ;;
+        stop) stop_all "$@" ;;
         status) status "$@" ;;
         rebuild) rebuild "$@" ;;
         enable-autostart|enable-launchd) enable_autostart "$@" ;;

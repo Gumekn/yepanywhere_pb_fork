@@ -29,7 +29,6 @@
     "win:restart": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/yep.ps1 restart-prod",
     "win:rebuild": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/yep.ps1 rebuild",
     "yep": "node yep.mjs",
-    "test:service-manager": "node --test scripts/service-manager.test.mjs",
     "predev": "corepack pnpm codex:protocol:sync",
     "dev": "node scripts/dev.js",
     "predev:8022": "corepack pnpm codex:protocol:sync",
